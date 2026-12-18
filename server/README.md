@@ -2,8 +2,31 @@
 
 The authoritative C# server. Listens on UDP 37337.
 
+## Start a standalone server
+
+The server process needs `OPENWORLD_DATA_KEY` to encrypt and decrypt player
+accounts. The normal offline client does not need this variable.
+
+- **New local or test server:** generate a unique long random secret, save it
+  securely, and set `OPENWORLD_DATA_KEY` before the first launch. Reuse the
+  same key every time you start that server.
+- **Existing server or copied player saves:** use the exact key already used
+  for those saves. Ask the authorized host administrator to set it through the
+  deployment's secret settings. Do not generate a replacement to get past the
+  startup error; it will not open the old saves.
+
+Set the variable in the shell or service that starts the server. Do not put the actual value in shell
+history, committed files, chat, issue reports, or screenshots. The server
+reads its process environment; a `.env` file alone is not loaded.
+
 ```sh
-OPENWORLD_DATA_KEY="<a long random secret>" dotnet run --project src/OpenWorld.Server
+# Bash, from the repository root after setting the variable from your secret store:
+dotnet run --project src/OpenWorld.Server
+```
+
+```powershell
+# PowerShell, from the repository root after setting $env:OPENWORLD_DATA_KEY securely:
+dotnet run --project src/OpenWorld.Server
 ```
 
 - Accounts: one AES-256-GCM `.plinfo` per player in `server/players/`

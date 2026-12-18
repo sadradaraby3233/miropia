@@ -1862,6 +1862,8 @@ File.WriteAllText(Path.Combine(drag, "world.map"), """
     wall 1 -7 1 -7 0 6 standard a wall
     door 0 -6 0 -6 0 6 door1 a narrow door
     wall 24 6 31 6 0 4 standard a testing wall
+    wall 24 4 24 6 0 4 standard a testing side wall
+    wall 26 4 26 6 0 4 standard a testing side wall
     """);
 Directory.CreateDirectory(Path.Combine(drag, "items"));
 File.Copy(Path.Combine("server", "items", "bike.json"), Path.Combine(drag, "items", "bike.json"));
@@ -1964,8 +1966,9 @@ Check(propGame.Items.ById(tripProp.Id) is null && propWalker.Carrying.CountOf("b
 LooseItem? testBalanceBall = null;
 long StepOntoTestBall(int x)
 {
-    // The exact contact frame differs across Jolt's native platform builds.
-    // Use real straight approaches with three run-up lengths, not one fixed step phase.
+    // The back and side walls hold the football in a narrow lane so a small native
+    // contact offset cannot roll it clear before the leading foot reaches it. The
+    // open-field case above still proves a side shove does not start balancing.
     var misses = new List<string>();
     for (int start = 2; start >= 0; start--)
     {
