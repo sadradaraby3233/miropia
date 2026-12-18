@@ -1,0 +1,19 @@
+{
+  "name": "wood",
+  "description": "A split length of dry wood, about as long as your forearm. Good for fires or crafting and more.",
+  "class": "material",
+  "weight": 1.5,
+  "flags": [
+    "throwable",
+    "heavy"
+  ],
+  "contains": [],
+  "burns": {
+    "for": 180
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "wood"
+  }
+}

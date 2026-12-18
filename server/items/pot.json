@@ -1,0 +1,25 @@
+{
+  "name": "pot",
+  "description": "Fired clay, round-bellied, with a lip to pour from.",
+  "class": "container",
+  "weight": 1.4,
+  "flags": [
+    "heatable"
+  ],
+  "contains": [],
+  "holds": {
+    "water": 10,
+    "boiled_water": 10
+  },
+  "use": {
+    "does": "drink",
+    "consumes": "water",
+    "amount": 1,
+    "thirst_restore": 30
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "metal"
+  }
+}

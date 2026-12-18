@@ -1,0 +1,173 @@
+[
+  {
+    "id": "park_report",
+    "title": "Choose a parks inspection route",
+    "summary": "Meet at the fountain. Pick the park path or hospital garden, record what you find there, and bring your report to City Hall.",
+    "pay": 9,
+    "cooldownSeconds": 90,
+    "start": {
+      "label": "the west edge of Eastgate fountain",
+      "x": 129,
+      "y": 24,
+      "z": 0,
+      "approach": "From Hospital Avenue at the civic plaza, walk west to the fountain, then along its west edge."
+    },
+    "steps": [
+      {
+        "id": "select_route",
+        "at": {
+          "label": "the west edge of Eastgate fountain",
+          "x": 129,
+          "y": 24,
+          "z": 0,
+          "approach": "From Hospital Avenue at the civic plaza, walk west to the fountain, then along its west edge."
+        },
+        "action": "Choose which route to walk",
+        "result": "You take a route card.",
+        "choices": [
+          {
+            "label": "Take the park path",
+            "next": "walk_park",
+            "result": "The route card sends you to the upper park path."
+          },
+          {
+            "label": "Check the hospital garden",
+            "next": "walk_garden",
+            "result": "The route card sends you around the east side of the hospital."
+          }
+        ]
+      },
+      {
+        "id": "walk_park",
+        "at": {
+          "label": "the upper end of the park path",
+          "x": 95,
+          "y": 43,
+          "z": 0,
+          "approach": "Follow the gravel path north past the small park sign."
+        },
+        "action": "Record the park path condition",
+        "result": "You note how the gravel path sounds underfoot.",
+        "next": "report"
+      },
+      {
+        "id": "walk_garden",
+        "at": {
+          "label": "the hospital garden walk",
+          "x": 178,
+          "y": 45,
+          "z": 0,
+          "approach": "Walk around the east side of the hospital and follow the garden path north."
+        },
+        "action": "Record the garden path condition",
+        "result": "You note where the garden path needs clearing.",
+        "next": "report"
+      },
+      {
+        "id": "report",
+        "at": {
+          "label": "the City Hall records counter",
+          "x": 95,
+          "y": 59,
+          "z": 0,
+          "approach": "Cross the park heading north and enter City Hall from its south doors."
+        },
+        "action": "File the completed inspection report",
+        "result": "City Hall takes your notes."
+      }
+    ]
+  },
+  {
+    "id": "reading_swap",
+    "title": "Community reading shelf",
+    "summary": "Check the returns desk for a request. Walk to the shelter and contribute a book from your bag to the reading shelf.",
+    "pay": 6,
+    "cooldownSeconds": 90,
+    "start": {
+      "label": "the library returns desk",
+      "x": 126,
+      "y": 4,
+      "z": 0,
+      "approach": "Use the library doors on Main Street, then go south between the shelves."
+    },
+    "steps": [
+      {
+        "id": "get_request",
+        "at": {
+          "label": "the library returns desk",
+          "x": 126,
+          "y": 4,
+          "z": 0,
+          "approach": "Use the library doors on Main Street, then go south between the shelves."
+        },
+        "action": "Read what the shelf needs",
+        "result": "The reading corner at the transit shelter is short of books."
+      },
+      {
+        "id": "leave_book",
+        "at": {
+          "label": "the Eastgate shelter noticeboard",
+          "x": 159,
+          "y": 5,
+          "z": 0,
+          "approach": "Go east from Hospital Avenue, south of Main Street, then stop just north of the shelter wall."
+        },
+        "action": "Put your book in the reading corner",
+        "result": "A new book is on the shelf for the next visitor.",
+        "item": "book"
+      }
+    ]
+  },
+  {
+    "id": "market_orientation",
+    "title": "Market to fountain wayfinding",
+    "summary": "Walk between three Eastgate landmarks. This free route shows how activity guidance works.",
+    "pay": 0,
+    "cooldownSeconds": 90,
+    "start": {
+      "label": "the market dispatch counter",
+      "x": 101,
+      "y": 5,
+      "z": 0,
+      "approach": "Enter Eastgate Market Hall at its north doors from Main Street."
+    },
+    "steps": [
+      {
+        "id": "market_entry",
+        "at": {
+          "label": "the market dispatch counter",
+          "x": 101,
+          "y": 5,
+          "z": 0,
+          "approach": "Enter Eastgate Market Hall at its north doors from Main Street."
+        },
+        "action": "Check where you are starting",
+        "result": "You are in the market, just south of Main Street."
+      },
+      {
+        "id": "path_entry",
+        "at": {
+          "label": "the entrance to Eastgate Park",
+          "x": 95,
+          "y": 24,
+          "z": 0,
+          "approach": "Walk west from the civic plaza and take the gravel path north into the park."
+        },
+        "action": "Find the start of the gravel path",
+        "result": "You have found the park entrance."
+      },
+      {
+        "id": "water_edge",
+        "at": {
+          "label": "the west edge of Eastgate fountain",
+          "x": 129,
+          "y": 24,
+          "z": 0,
+          "approach": "From Hospital Avenue at the civic plaza, walk west to the fountain, then along its west edge."
+        },
+        "action": "Listen at the plaza fountain",
+        "result": "You have connected the market, park and fountain."
+      }
+    ]
+  }
+]

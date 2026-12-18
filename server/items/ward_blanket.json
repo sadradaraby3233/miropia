@@ -1,0 +1,12 @@
+{
+  "name": "ward_blanket",
+  "description": "A neatly folded hospital blanket.",
+  "weight": 0.8,
+  "class": "tool",
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  },
+  "display": "clean blanket"
+}

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\OpenWorld.Engine\OpenWorld.Engine.csproj" />
+    <!-- Sound: FMOD (the shipping backend) via FmodAudio, the pure-.NET
+         wrapper for the FMOD Core API (github.com/sunkin351/FmodAudio).
+         FMOD's own licence forbids redistributing its native binaries, so
+         fmod.dll / libfmod.so must be placed beside the game by the build
+         (downloaded from fmod.com); FmodBackend reports Unavailable and
+         the client falls back to the SDL stereo mixer without them.
+         Speech: Prism via Refractor (github.com/trypsynth/refractor,
+         wrapping github.com/ethindp/prism) — NVDA/JAWS/VoiceOver/Orca/
+         SAPI/OneCore/UIA behind one API, screen reader first. -->
+    <PackageReference Include="FmodAudio" Version="2.2.5" />
+    <PackageReference Include="Refractor" Version="0.1.0-preview.2" />
+    <PackageReference Include="Ultz.Native.SDL" Version="2.32.10" />
+    <ProjectReference Include="../OpenWorld.Stereo/OpenWorld.Stereo.csproj" />
+    <InternalsVisibleTo Include="OpenWorld.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,15 @@
+{
+  "name": "clay",
+  "description": "Grey and dense, and it takes a thumbprint and keeps it. You can make some pritty cool stuf with this, like... a pot! is what comes to your mind first.",
+  "class": "material",
+  "weight": 1.0,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "dirt"
+  }
+}

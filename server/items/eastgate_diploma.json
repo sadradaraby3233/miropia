@@ -1,0 +1,7 @@
+{
+  "name": "eastgate_diploma",
+  "display": "Eastgate University diploma",
+  "description": "A paper diploma, signed and stamped by the Eastgate University registrar.",
+  "weight": 0.06,
+  "class": "paper"
+}

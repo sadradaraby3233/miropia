@@ -1,0 +1,12 @@
+{
+  "name": "clinic_chart",
+  "description": "A patient chart clipped into a folder.",
+  "weight": 0.2,
+  "class": "tool",
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "wood"
+  },
+  "display": "patient chart"
+}

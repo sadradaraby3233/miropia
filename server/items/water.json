@@ -1,0 +1,19 @@
+{
+  "name": "water",
+  "description": "Cold and clear, and it tastes of the stone it came over.",
+  "class": "liquid",
+  "weight": 0.02,
+  "flags": [],
+  "contains": [],
+  "cooks": {
+    "into": "boiled_water",
+    "burns_into": "boiled_water",
+    "cook_ticks": 600,
+    "burn_ticks": 100000
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

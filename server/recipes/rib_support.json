@@ -1,0 +1,7 @@
+{
+  "recipe": "rib_support",
+  "category": "First aid",
+  "requires": {
+    "sack": 2
+  }
+}

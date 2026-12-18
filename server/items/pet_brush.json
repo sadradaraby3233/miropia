@@ -1,0 +1,7 @@
+{
+  "name": "pet_brush",
+  "display": "dog brush",
+  "description": "A brush for grooming your own dog.",
+  "weight": 0.16,
+  "class": "tool"
+}

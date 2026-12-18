@@ -1,0 +1,10 @@
+{
+  "name": "head_support",
+  "description": "A padded support that helps a skull fracture mend faster.",
+  "weight": 1.0,
+  "use": {
+    "does": "support_skull"
+  },
+  "class": "tool",
+  "display": "head support"
+}

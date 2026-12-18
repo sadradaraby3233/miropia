@@ -1,0 +1,74 @@
+
+
+# Build output. dist/ holds the shipped docs, which ARE tracked -- the in-game
+# changelog and readme menus read them at runtime -- so only built binaries go.
+/build/
+/dist/*.exe
+/dist/*.apk
+/dist/sounds.opw
+*.exe
+*.app
+*.apk
+
+# Sound assets under client/sounds/ ARE tracked -- they are source, not build
+# output. Only the built pack is ignored; rebuild it with tools/build_pack.py
+*.opw
+
+# Server runtime data. Live player data, ban lists and logs are never
+# committed -- they are state, and .plinfo files are personal data.
+server/players/*
+!server/players/README.md
+server/logs/*
+!server/logs/README.md
+
+# sets the working directory to the running script's folder.
+client/logs/
+server/tempbans.dat
+server/permabans.dat
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Compiled game builds
+client/*.zip
+client/main.exe
+
+# obfuscation, not a secret (see tools/generate_key.py).
+
+
+# Test output written by the harness for console-less interpreters
+tests/_testout.txt
+client/crash.txt
+client/trace.txt
+client/dumps/
+
+# C# build output
+[Bb]in/
+[Oo]bj/
+src/OpenWorld.sln.user
+
+# C# cut-over (Phase 5): per-machine settings key, packed sound vault,
+# and the retired loose keys (tracked copies remain until Phase 7 solely
+# so the legacy build still runs; they are treated as known/compromised).
+settings.key
+sounds.owv
+
+# Legacy key files are retired: keys come from the environment now.
+datakey.txt
+packkey.txt
+
+# The build workers' output folder (build.sh / build.bat)
+/dist/OpenWorld/
+
+/release-stage/
+/release-output/

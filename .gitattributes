@@ -1,0 +1,30 @@
+# Line endings, settled once so nobody has to chase them.
+#
+# Without this, editing a file with a tool that writes LF turns every line of
+# it into a diff, and the fix people reach for is a normalisation pass after
+# every edit. That pass is noise. Git does the job at commit time if it is told
+# what these files are.
+* text=auto
+
+# Pinned to CRLF: the map, item and recipe files are read by the engine's own
+# somebody happens to be on.
+*.map text eol=crlf
+*.json text eol=crlf
+*.txt text eol=crlf
+*.md text eol=crlf
+*.py text eol=crlf
+*.ps1 text eol=crlf
+
+# Shell scripts stay LF: CRLF in a shebang line breaks them.
+*.sh text eol=lf
+
+# Sound assets and built packs are bytes, not text.
+*.ogg binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.opw binary
+*.plinfo binary
+*.dat binary
+
+

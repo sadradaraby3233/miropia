@@ -1,0 +1,8 @@
+{
+  "recipe": "arm_splint",
+  "category": "First aid",
+  "requires": {
+    "wood": 1,
+    "clay": 1
+  }
+}

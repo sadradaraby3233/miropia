@@ -1,0 +1,48 @@
+{
+  "id": "mara",
+  "name": "Mara",
+  "at": {
+    "x": 24,
+    "y": 24
+  },
+  "goes": [
+    {
+      "hour": 7,
+      "x": 24,
+      "y": 24
+    },
+    {
+      "hour": 9,
+      "x": 6,
+      "y": 18
+    },
+    {
+      "hour": 18,
+      "x": 40,
+      "y": 36
+    },
+    {
+      "hour": 22,
+      "x": 24,
+      "y": 24
+    }
+  ],
+  "says": {
+    "returning": "Back again? It is good to have company for a minute.",
+    "thanks_again": "I still remember what you brought me. It was good of you.",
+    "default": "Morning. Cold out, is it not.",
+    "work": "I dig on the east side most days. The earth there is good.",
+    "dirt": "Everyone needs dirt for something.",
+    "gift": "Ha. Well, I will not say no."
+  },
+  "buys": {
+    "dirt": 2,
+    "stone": 5
+  },
+  "job": {
+    "resource": "dirt",
+    "count": 5,
+    "pay": 20,
+    "pitch": "I need earth for the beds."
+  }
+}

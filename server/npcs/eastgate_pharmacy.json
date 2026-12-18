@@ -1,0 +1,31 @@
+{
+  "id": "eastgate_pharmacy",
+  "name": "Sam at the hospital pharmacy",
+  "at": {
+    "x": 162,
+    "y": 60
+  },
+  "goes": [
+    {
+      "hour": 8,
+      "x": 162,
+      "y": 60
+    },
+    {
+      "hour": 20,
+      "x": 166,
+      "y": 59
+    }
+  ],
+  "says": {
+    "default": "I have health pills, leg braces, head supports, arm splints and rib supports. For a cheaper option, get crafting materials from Eastgate Market and open the recipe book with E.",
+    "shop": "A health pill restores health. A brace, splint or support helps only its matching fracture mend faster."
+  },
+  "sells": {
+    "health_pill": 8,
+    "leg_brace": 24,
+    "head_support": 26,
+    "arm_splint": 22,
+    "rib_support": 32
+  }
+}

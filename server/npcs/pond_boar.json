@@ -1,0 +1,13 @@
+{
+  "id": "pond_boar",
+  "name": "A pond boar",
+  "at": {
+    "x": 56,
+    "y": 34
+  },
+  "animal": {
+    "species": "boar",
+    "hunger": 40,
+    "thirst": 55
+  }
+}

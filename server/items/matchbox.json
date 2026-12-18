@@ -1,0 +1,15 @@
+{
+  "name": "matchbox",
+  "description": "A card box with a strip of grit down each side. It rattles.",
+  "class": "tool",
+  "weight": 0.05,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "board"
+  }
+}

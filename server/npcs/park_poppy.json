@@ -1,0 +1,13 @@
+{
+  "id": "park_poppy",
+  "name": "Poppy the dog",
+  "at": {
+    "x": 98,
+    "y": 37
+  },
+  "animal": {
+    "species": "dog",
+    "hunger": 34,
+    "thirst": 36
+  }
+}

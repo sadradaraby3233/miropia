@@ -1,0 +1,14 @@
+{
+  "name": "towel",
+  "description": "A bath towel. Use it to dry yourself.",
+  "class": "tool",
+  "weight": 0.5,
+  "use": {
+    "does": "dry"
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  }
+}

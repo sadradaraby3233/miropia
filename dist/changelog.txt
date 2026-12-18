@@ -1,0 +1,815 @@
+The newest changes are at the top. This is written for you, the player, so
+it says what you will notice, not what changed in the code.
+
+
+UNRELEASED
+
+You can hear the bike again. Mounting, pedalling, coasting and braking
+have distinct sounds, and the rolling sound follows your speed. A stopped
+bike stays quiet; a crash sounds distinct and ends the rolling sound.
+
+Animal locator and pet care
+
+Press A to hear nearby animals as you walk, Shift+A to pick an animal to
+track, and Alt+P for the pet menu. Q now steps left. Thirsty dogs can walk
+to dropped bottles, filled mugs and fountains. Roaming dogs can get food
+from the baker. Dogs get hungry and thirsty while their owners are offline.
+
+Alt+D replaces F8 for building. Developers can switch systems and
+world keys on or off mid-game, create maps and edit authored files.
+
+F12 opens the activity board. Visit a site, choose a route or hand in an
+item. Staff can create and publish activities while everyone is playing.
+If your route changes mid-run, you return to its start and get half pay.
+
+Worldwrights and Keystones can open the live editor from F8, hear the
+proposed change and apply it while everyone keeps playing. Edit item
+details, dialogue, recipes and world rules, or place things on the map.
+
+F11 opens the help desk. File a private ticket and check it for replies.
+Staff can take a ticket, reply and close it even if the reporter is offline.
+Our staff ranks are Wayfinder, Worldwright and Keystone.
+
+Eastgate now has changing seasons and weather. Rain has a different sound
+on roofs, and it leaves puddles that can make you slip if you run through
+them. Snow builds up outdoors and slows you down. Press F10 for the
+season, current conditions and the next forecast.
+
+You can adopt Milo, Poppy or Finn. Press F9 to find a dog, then walk up
+and choose Adopt in F7. F9 lets you check needs, feed, water, brush, pet,
+play fetch, ask it to follow or stay, and send it to the home bed.
+Fill its bowls outside the bedroom and call your dog with the whistle.
+
+People walk together and chat in Eastgate. You hear their names and how far
+away they sound. Walk away or put a wall between you and the sound stops.
+Walk right up to a person and face them to hear a greeting. If you cycle
+straight toward somebody, they can call out before you hit them.
+
+You can work your way from helper to doctor. Borrow the anatomy book, read
+it, pass the exam, collect your diploma at Eastgate University, and bring
+it to hospital reception. Doctors have their own paid cases: review a
+patient's findings, choose and fetch a support, treat them, and sign off.
+
+Press J to browse paid work in Eastgate. Carry packages to the library,
+City Hall's destinations, transit or the hospital. Help at Eastgate General.
+Follow Orderly Darya to practice with Nurse Roya and a mannequin. Then
+go fetch the charts and supplies the doctors ask for, then bring patients
+water, food or blankets. Sign off to collect coins. Your work and wages
+are saved, and completing jobs unlocks longer assignments.
+
+F7 lists nearby animals and tells you where they are. Offer food or water,
+check how they are doing, or attack. Some animals defend themselves while
+others flee. Hold the whistle and press Space to call a nearby dog.
+Thirsty animals can find and drink from the new Eastgate plaza fountain.
+
+The game is now called Miropia.
+
+Maps can play their own music again. The same track can get louder or quieter
+across areas without starting over. The starting map still has no soundtrack.
+
+If a world disconnects, the game tells you and stops its background audio.
+You can reconnect from the main menu.
+
+F5 changes the chat language again and remembers your choice. Persian is
+available. Long messages no longer cut a letter’s accent or emoji in half.
+
+Signing out now saves what is in your hands and inside any held container.
+On return, the game tells you what you are holding.
+
+Press question mark in the world for a short controls menu with separate
+topics. It now gives the controls that are actually in this build.
+
+Only designated fuel is consumed when feeding a fire. Pots and pans can cook
+at a lit fire as well as a stove; cooking stops when the fire goes out.
+
+Mara, Rell and Tomas remember meeting you. If you give one of them a gift,
+they can remember that the next time you talk, even after signing out.
+
+Menus read their title or instructions together with the first choice, so the
+choice no longer cuts off the information you need.
+
+You can hear a nearby fire burn and settle as it runs low. Walls muffle it,
+and walking away does not make it sound as though it went out.
+
+The bedroom and bathroom have their own room tone again. Outside you hear the
+wind. Those sounds stop when you leave the world.
+
+You can hear nearby people walking their daily routes. When a wall blocks the
+direct route, they can walk around it instead of getting stuck.
+
+Tomas trades from 8:00 to 20:00 in game time. Press X near him after
+closing to hear when he opens again. You can still give him a gift.
+
+Fixed
+
+Jumping works. You used to land on the instant you jumped, so you never left the
+ground.
+
+Dropping two things from your bag in a row no longer crashes the game.
+
+The bathroom floor makes a sound when you walk on it. It never did.
+
+Moving through your bag sounds like moving through a list, not like rearranging
+one.
+
+Tracked things are announced in fewer words: "ahead left" rather than "in front
+and a ways off to the left".
+
+Sound
+
+You hear when you enter the world, when somebody else arrives or leaves, and
+when the connection drops -- and losing the connection sounds different from
+somebody logging off, because they are different things.
+
+Chat now has sounds: opening the box, sending, closing it, and a line arriving.
+
+Moving between buffers is panned and pitched by which one you are on, so you can
+hear where you are in the list without being told "three of seven".
+
+Digging something up no longer says anything. You pressed the key and you can
+hear what you picked up, so being told "you take some dirt, you have one" every
+single time was noise. If it cannot be done -- your hands are full, or there is
+nothing there to take -- you are still told why.
+
+Trying to jump on a broken leg no longer plays the sound of jumping before
+telling you that you cannot. You just hear that you cannot.
+
+Pressing a second arrow while holding one used to knock you sideways: hold up,
+press right, and you took a single step due right and then carried on north, so
+the press did nothing except put you off course. Now the two combine, as they
+were always meant to. Press right while walking north and you walk north-east
+straight away, and keep going that way.
+
+Food that is starting to burn now sounds like burning.
+
+New features
+
+Doors work properly now. A door that is three steps wide gives you three steps
+you can actually walk through, all the way across, instead of one lane in the
+middle that you had to find. Walk through any part of it.
+
+You will also be told where you are correctly. Standing in a doorway says you
+are in the doorway and names both rooms it joins. Standing on ordinary floor
+near a door says you are in the room, which is what you are -- it used to
+announce the door you were merely standing beside.
+
+There are new settings, under a tab called Values. Sizing Metric chooses whether
+sizes and distances are said in metres, centimetres, feet and inches, or
+coordinate units. Weight Metric chooses kilograms or pounds. Your bag now tells
+you what each thing weighs, so you can find out that a bicycle is heavy before
+you pick it up rather than after.
+
+You are tougher, on a scale of a thousand rather than a hundred. Nothing hits
+you harder or softer than before -- the same fall takes the same share of you.
+
+Below half health you can hear your own heartbeat. It gets faster the worse you
+are, from very slow at half health to fast and close together when you are
+nearly out. Nothing is announced; you just know. Press H if you want the number.
+
+Falling now sounds like falling. The world goes dull and far away while you are
+in the air and comes back the instant you land. If you black out, it closes in
+almost completely over a few seconds. Menus and music are not muffled, so you
+can still hear what you are doing.
+
+
+New features
+
+You can step off a bicycle that is still moving, and the game will let you. You
+will not stop neatly. You leave it at whatever speed you were doing, you hit the
+ground, and you slide until the ground has taken the speed back off you. It
+hurts, and it hurts more the faster you were going.
+
+The bicycle does not stop either. It carries on without you, and because a bike
+on its side slides more easily than a person does, it pulls away from you while
+you are both still going. You can hear it leaving.
+
+Changes
+
+A bicycle is never in your bag. Picking one up puts it in a hand, and you need
+a hand free for it. Double tap that hand key and you set it down where you are
+standing, which is how you leave it somewhere. Getting off one puts it back in
+a hand, or stands it beside you if both are full.
+
+The game has stopped telling you things you can already hear. Picking something
+up, putting it away, taking it out, dropping it, sitting down and standing up
+all have a sound of their own, and that is now the whole of what you get. You
+are still told the things you could not work out for yourself, like how many of
+something you have gathered.
+
+New features
+
+Things weigh something, and your hands feel it. Anything you would normally
+carry in a hand to use it costs you nothing, but a crate is enough to notice and
+a bicycle in your hands will roughly halve your walking pace. Your bag does not
+weigh you down, only your hands do, so putting a load away gives your pace
+straight back.
+
+You hear it rather than being told it: your footsteps slow down. The game says
+something at the moment it starts and at the moment it stops, and nothing in
+between. Press 3 and it will tell you if what you are holding is slowing you.
+
+Bug fixes
+
+Your bed was sitting across the bedroom doorway, so there was no way out of the
+room at all. It has moved to the other side of the door.
+
+A new character started in the wrong corner of the bedroom, because the map's
+starting point was only ever used when you woke up after passing out.
+
+The note about the towel hung too high on the wall to be read. You can read it
+from anywhere in the bathroom now.
+
+New features
+
+Things have a size now. A bicycle is a metre tall and nearly two metres long,
+so you walk into one and hear it rather than walking over it. A match is a few
+centimetres of wood, so you walk straight over it.
+
+Small things underfoot do not always survive. Stand on a match and it snaps
+into a broken match, and stand on an egg and it breaks. Walking over either is
+fine, so it is standing on them that does it.
+
+Doorways are places you can be, and they say so. Step into one and you hear the
+doorway of your bedroom, or the doorway between your bedroom and the bathroom,
+instead of the wall beside it. Every door in the world has one.
+
+There is a bathroom now, through a door on the far side of your bedroom. It has
+a bath along the far wall and a sink behind the door.
+
+Tomas the grocer sells bottled water, juice boxes and tinned tuna as well as
+bread and a sack.
+
+Changes
+
+Picking something up is exact. The thing has to be one step in front of you and
+you have to be facing it, so you cannot pick up something behind you, or the
+wrong one of two things lying together, or whatever you happen to be standing
+on. Putting something down lays it in front of you for the same reason.
+
+Taking hold of something to drag it works the same way: face it, one step away.
+
+Something you put down that is too big to carry needs somewhere to go, and if
+there is nowhere it will say so rather than leaving you stuck inside it.
+
+People cannot walk through walls any more. Somebody whose day takes them across
+a building now walks round it, and somebody idling near their post stays on
+their own side of a closed door.
+
+Bug fixes
+
+Shift and M to mute a buffer, and shift and C to copy a line, never worked at
+all. Both do now.
+
+Somebody who walked out of earshot used to keep a beacon sounding where you
+last heard them, for the rest of the session. They are forgotten properly now.
+
+Opening a menu no longer stops the world. Fires kept burning and pans kept
+cooking while you were reading a trade menu, and on somebody else's server you
+could be dropped for being idle by a menu you were using.
+
+Boiling a pot of water used to destroy it, because nothing could drink boiled
+water afterwards. You can drink it now.
+
+Drinking from a pot did nothing for your thirst. It does now, and a mug holds
+water too.
+
+Blacking out no longer takes one step for you the moment you wake at home.
+
+Coming off a bike no longer drops the bike on top of you.
+
+What's changed
+
+Your bedroom is bigger now, and has a bathroom attached with a door.
+Inside the bathroom there is a shower and a towel on the wall.
+
+You get dirty over time. Press W to hear how dirty and wet you are, each
+as a percentage from 0 to 100. Wetness fades on its own; dirtiness does not.
+
+Grab the towel by jumping up and pressing enter when you are near it. You
+can put it in your bag. Holding it and pressing space dries you off a bit.
+
+The shower cleans you. Stand in it with empty hands and press enter. After
+a minute you step out clean and dripping.
+
+Enter is the main interaction key. Press it on somebody and you get a menu of
+what you can do with them, built from who they are: talk, ask about work if
+they have any going, trade, give them something, or offer something in
+exchange. Somebody with nothing to offer will not offer it.
+
+Offering something in exchange is its own thing, separate from trading for
+coins. You pick something out of your bag and they tell you what they would
+give you for it, or that they have no use for it. What each person will swap
+comes from what they buy and sell, so they do not all answer the same.
+
+Walls muffle what is behind them now. Somebody moving about in the next room
+does not just sound quieter, they sound duller, which is how you tell the other
+side of a wall from the other side of a field. Heavy thick things muffle more
+than thin light ones. Open a door and the muffling goes, because the doorway is
+a hole for the sound to come through; close it and the wall is back.
+
+That goes for everything you can hear from a place: footsteps, the tone that
+marks where somebody is, doors, and fires all sound muffled through a wall.
+
+Talking to people is enter now, the same key as everything else in front of
+you. V does nothing any more.
+
+Press K and you get people as well as places, with the people first. Following
+somebody keeps up with them as they walk their day.
+
+The spire looks properly now. Hold shift and press an arrow and you look that
+way once: it sweeps out as far as you can see and tells you everything on that
+line, nearest first, with how far away each thing was, and stops at the first
+thing you cannot see through. It used to be a cursor you nudged a metre at a
+time, which meant doing the looking yourself, one keypress per metre. There is
+nothing to close and nothing to put back where you were standing.
+
+Shift with page up and page down looks straight up and down. Looking up
+outdoors finds the top of the world, which is a real answer.
+
+The builder now gets its list of things to build from the world rather than
+from your copy of the game, so it always offers exactly what the world knows
+how to make. If you are not staff, control and B does nothing and says nothing.
+
+The bike sounds like one machine now rather than a different set of tires for
+every surface. You hear it moving whenever the wheels are turning, louder and
+higher the faster you go, and crossing onto other ground is announced once as
+you cross it. Freewheeling adds the coast on top instead of replacing it.
+
+R now sits you down and stands you up, which used to be S. Pressing R no longer
+reads out everything around you. To learn a room, use the spire or the camera,
+which tell you what is at one point at a time.
+
+Bikes have a radar. While you are moving, anything solid straight ahead of you
+makes a tone repeat, faster and louder and higher as you close on it, and quiet
+again as soon as you steer away. That tone is the one R used to play, and this
+is what it was always meant for: at fifteen metres a second, a wall you only
+find out about by hitting it was never one you had a chance to avoid.
+
+
+What's fixed
+
+If you run the game from the source rather than a built copy, you are staff
+while you are signed in, so the builder opens. It used to only apply to
+accounts created after that rule existed, which meant an account made earlier
+never got it. Nothing is written into your account, so the same account on
+somebody else's server is an ordinary player.
+
+
+Pressing B to hear where you are had stopped working entirely, ever since the
+builder moved onto control and B. The two were fighting over the same key
+press and the builder was getting it first.
+
+If control and B did nothing for you, that was your account not being staff.
+It now says so instead of staying silent.
+
+
+When you reach the thing you were following, the sound at it stops and the game
+tells you that you have arrived. It used to keep going while you stood on top
+of it. Following is better in general now: the world tells your game where the
+thing is a couple of times a second, so the sound follows something being
+carried off without you pressing anything.
+
+Your bag now opens when the world answers rather than after a fixed pause, so
+on a busy connection it no longer opens empty or a step behind. The same is
+true of the follow menus, the who is nearby key and trading, and none of them
+freeze the game while they wait any more.
+
+Everything you pick up now goes into your bag, whatever it is, including a
+bicycle. Nothing lands in a hand instead and a pickup can no longer be refused.
+Open the bag and put something in a hand when you want to use it.
+
+Opening the bag played its open sound twice and read your whole bag out over
+the item it was announcing. It does neither now, and the same recital no longer
+follows every pickup, drop and gather. The bag also keeps up with itself: take
+something out into a hand and the list you are browsing knows about it.
+
+Taking something from the ground now sounds like the thing you took rather than
+like a footstep.
+
+Whatever you are following now has a quiet sound looping where it is, for as
+long as you follow it, so there is something to walk towards. N is words only:
+what it is, which way, and how far.
+
+Following something and asking who is nearby always said no answer from the
+world, however quickly the world had actually answered. Both work now. M and K
+offer what is around you again, and if there is genuinely nothing to follow
+they say so instead.
+
+
+What's new
+
+You can follow people. Press Y for a list of the people near you, nearest
+first, each one telling you how far away it is. Pick one and a quiet sound
+starts where they are, the same as following a thing or a place. People walk,
+so following one keeps up with them as they move about.
+
+You cannot walk through people. Walking into somebody bumps into them the same
+as walking into a wall, and you hear them from where they are.
+
+You need food and water. Thirst and hunger grow over time, and when one reaches
+a thousand you pass out and wake at home. Press S to hear how thirsty you are
+and U to hear how hungry you are. Nothing is said about it otherwise, so you
+are not told a number every few seconds.
+
+Drink from a pond or stream to quench your thirst a little, or fill a bottle
+and drink from that for more. Juice boxes help too. Eggs and tins of tuna
+restore hunger a little, fried eggs more, and bread the most of anything you
+can eat. Thirst grows faster than hunger, so you will need water more often
+than food.
+
+You can light a fire. There is a firestarter, a match and a matchbox lying out
+behind the house, and some wood a little further on. A fire is a heat source
+while it burns, so you can cook over one exactly as you can at the stove, and
+when it runs low it settles into something smaller and quieter, which is your
+cue to put wood on it.
+
+What the ground is decides how long a fire lasts. Leaves and grass burn for a
+long while, bare earth and stone barely at all, and nothing catches on water.
+A fire belongs to the world rather than to whoever lit it, so anyone who walks
+up to one hears it.
+
+The game can now play music, and where you are standing decides which track.
+Walking out of somewhere with a track of its own and back in picks that track
+up where you left it. Page up and page down still change the music volume from
+any menu. This copy may have no music in it, in which case nothing plays and
+nothing else is different.
+
+If you run a server on Windows, it now has a window of its own. Focus it and
+press escape to stop the server. Everyone still in the world is saved first, so
+nobody loses what they were doing. On a machine with no desktop, nothing
+changes, and control C still stops it.
+
+Space now uses whatever is in the hand you have selected, and what happens
+depends on what it is: a bottle is drunk from, something edible is eaten, a
+bicycle is got on, a knife is swung. With that hand empty it is about where you
+stand, as before.
+
+Added water, at the edge of a pond past the bare earth behind the house. You
+can drink from it with your hands empty, or fill a pot or an opened bottle you
+are holding. How much you can carry is whatever your vessels hold between them.
+
+Added pots, made from two lumps of clay, and boiling: hold a pot of water at a
+stove and it comes to the boil.
+
+Water bottles come sealed. Hold one in a hand, leave your other hand empty, and
+press T to open it. You end up with the opened bottle, fifty mouthfuls of water
+in your bag, and the cap.
+
+Everybody's beacon now has its own pitch, so a room with four people in it
+sounds like four people rather than four bodies. Yours is picked fresh each
+time you log in, somewhere between a little low and a little high. People who
+live in the world have one too, and theirs stays the same, so you can learn who
+the low one is.
+
+You can make things. Hold one thing in each hand and press T, and if the two
+go together you get what they make. For now there is one recipe: a handful of
+mud in one hand and a handful of dirt in the other makes clay. There is a
+patch of wet ground out past the bare earth behind the house to get the mud
+from.
+
+T is the interaction key generally. It puts your two hands together, and what
+happens depends on what you are holding. Two things that make something make
+it. A container in one hand and anything in the other puts the thing in. A
+container in one hand and nothing in the other tells you what is inside. Two
+things that do not go together are named, so you always know what you are
+holding.
+
+Added P, which tells you who is nearby, which way each of them is and how far,
+with a quiet tick where each is standing.
+
+Things you pick up now go into your bag instead of filling up a hand. Open the
+bag with I and use left and right arrow to move something into a hand when you
+want to use it. Anything too big for a bag, like a bicycle, still goes straight
+into a hand.
+
+You can follow one thing and ask where it is. Press M for a list of the things
+lying around near you, or K for a list of the places: rooms, walls, doors, the
+parts of the map that stay put. Each entry tells you how far away it is. Pick
+one, and the last entry in the list stops following. Then press N at any time
+and the game tells you which way it is and how far, in plain words: a mug, in
+front and slightly off to the right, four metres away. Shift and N stops
+following, and if you are not following anything, N says so.
+
+The thing you are following is checked afresh every time you ask, so if
+somebody picks up the mug and carries it across the street, N follows it. If it
+stops existing, the game tells you rather than pointing at nothing.
+
+Added a map builder for whoever is building the world, on control and B. You
+mark two corners by standing at them and choose what to build between them, and
+each surface and material plays as you arrow past it so you can pick one by ear.
+Staff only.
+
+Everything the game says to you is now kept and sorted into five buffers: all,
+chats, private messages, deaths, and server messages, so the one line you
+wanted is not buried under two hundred you did not. A muted buffer still
+collects, so you can quieten a busy chat channel without losing a word of it.
+The readme has the keys.
+
+Added private messages, with slash p m to send one and slash r to answer
+whoever wrote to you last. They reach the person wherever they are and arrive
+in their own buffer.
+
+There are signs in the world. Stand on one and press enter and it is read to
+you. Signs tell you what a place is and what is near it.
+
+There are things lying about outside now. A mug, a book, a frying pan, a
+wooden box, an egg, and a bicycle. Walk over one and press enter to pick it
+up.
+
+You can look around without walking. Hold G and press an arrow, and a point
+moves away from you a metre at a time. Each time it moves you hear what is
+there, from where it is: the ground, a wall, a door, something lying about,
+somebody, heat, or empty air. Page up and page down raise and lower it. We
+call it the camera, and it is the fastest way to learn a room.
+
+The spire is the same idea in words. Hold shift and press an arrow, and a
+cursor steps a metre that way and tells you what is there and how far out it
+is. Press again to step it further. Shift with page up and page down moves it
+up and down. Walking, or pressing escape, puts it back at your feet.
+
+Changes
+
+The map builder has moved from F7 to control and B.
+
+Typing a staff command when you are not staff now does nothing and says
+nothing, rather than telling you that you cannot. Being told you cannot is
+being told the command is real.
+
+Things are now called what they are called. A mug is a mug rather than "a mug",
+and a water bottle is a water bottle. Their descriptions have been rewritten
+too: they tell you about the thing in your hand rather than telling you which
+key to press.
+
+To throw something, choose the hand holding it with 1 or 2, then press alt and
+space. T used to throw and is the interaction key now.
+
+You can now dig anywhere the ground allows it, rather than only where the map
+said so. Dirt, mud, sand and gravel all give you something. Clay ground gives
+you nothing, because clay is something you make.
+
+P no longer puts things into containers, and O does nothing. T does that job.
+
+The money key has been taken away for now. It is coming back in a different
+form. You are still told what you have left whenever you buy or sell something.
+
+Running is now a toggle on W rather than a held shift, and the game says
+whether you are walking or running. Shift belongs to the spire now, so holding
+it while you walk no longer makes you run.
+
+The spire used to sweep twenty metres and read out everything it found in one
+long sentence, and because it was on a held key it started over several times
+a second and never finished speaking. It is a cursor you step yourself now, one
+press at a time.
+
+Pressing G no longer says the word camera. The first sound it plays tells you
+it is open.
+
+Bug fixes
+
+Pressing N before you had chosen anything to follow said nothing at all,
+instead of telling you that you were not following anything.
+
+Your character was not saved when the person running the world shut it down
+while you were still signed in. Your position, your pockets and your money
+could all go back to where they were when you last left properly. The server
+now writes everybody out before it stops.
+
+The first thing anybody said after a world started was sometimes refused with
+a message about waiting a moment. It is not any more.
+
+Enter is now the key for whatever is in front of you. Something on the
+ground, it picks it up. A door, it opens or closes it. G no longer picks
+things up, it is the camera.
+
+Getting on a bike is: bike in a hand, switch to that hand with 1 or 2, sit
+down with S, press space. Space or escape gets you off. You can sit anywhere
+with S, and sitting is heard as you settling onto whatever you sit on. You
+cannot walk or jump while you sit, and trying just shifts you in place.
+
+You can drag things. Stand on something big, press alt, shift and space, and
+it follows one step behind you until you let go the same way.
+
+Logging in is one press and never asks for a password. If there is no
+account set, the game tells you to create one or set one. Set account, in the
+account category of the options, is for an account you already have.
+
+Hundreds of new sounds. Every surface has its own footsteps and its own
+landing and settling sounds, with dozens of surfaces ready for maps to use.
+Falling, getting hurt, a bone breaking and mending, blacking out, dragging,
+sitting, picking things up and taking them out of your bag all have sounds
+now, and a bike's tires change with the ground.
+
+Falling hurts, and so does being thrown off a bike. Land hard enough and
+your leg breaks, which halves your walking and rules out running, jumping
+and riding until it mends a few minutes later. Health comes back slowly on
+its own, and H tells you how you are. Run out and you black out and wake at
+home with everything you were carrying.
+
+You can ride the bike. Up pedals, down brakes, left and right steer. Crash
+slowly and you jolt and stay on. Crash fast and you are thrown off, the bike
+is left on the ground, and you land a few steps behind and to one side of it.
+You have to wait to get up.
+
+Work. Press J beside somebody with a job and they tell you what they need
+and what it pays. Bring it back, press J again, and get paid. One job at a
+time, and it stays with you when you sign out.
+
+Cooking. Put an egg in a pan, stand at the stove behind your house, and
+listen. You hear it start, you are told when it is done, and if you leave it
+on you are warned before it burns. Take the pan off the heat and cooking
+waits for you.
+
+Doors. Stand beside one and press enter. A door somebody opened is open for
+everybody, and you hear it from where it is.
+
+Every place has its own sound, room tone inside and wind outside, and it
+changes as you cross from one to the other. From outside a room you hear its
+tone from the doorway.
+
+Your bag is a screen. Press I, arrow through what you carry, left or right to
+put something in a hand, delete to drop it, enter to hear what it is.
+
+There are people here. Three of them, each with a daily routine, so they are
+somewhere different in the morning than in the evening. They wander slowly
+near their posts when idle, drifting left and right rather than standing
+still. Press V to talk to whoever is nearest, X to trade with them if they
+trade, and M to hear how much money you have.
+
+Press R to look around the old way: the game names what is near and ticks at
+each thing.
+
+Containers. Hold a box in one hand and something in the other, press P to
+put it in, O to hear what is inside.
+
+Time passes. A full day takes an hour. Press C to hear roughly what time it
+is.
+
+Things you drop or throw stay where they land, so you can go back for them.
+Some things are too big for a bag: putting a bike away sets it on the ground
+instead.
+
+You can gather. Stand on bare earth with both hands empty and press space to
+take some dirt.
+
+Staff can promote and demote with slash promote and slash demote followed by
+a name, and the person it happens to hears about it.
+
+You hear other people walking, from where they are and on the ground they
+are on. F1 says how many people are online, F2 your ping, F3 the message of
+the day, F4 turns player beacons on or off, and F5 picks your chat channel
+by language, so the English channel stays English.
+
+You can talk to people. Press slash, type, and everyone nearby hears you.
+
+Your password is never sent anywhere, not even scrambled. The game proves it
+knows your password without transmitting it.
+
+Where you were standing is remembered. Sign back in and you are where you
+left off.
+
+Every change you make is saved right away. Pick something up, drink, eat,
+move -- it is written to disk as soon as it happens, so a crash loses
+almost nothing.
+
+Accounts. Create one from the main menu with a name, an email address, a
+password, your date of birth and an agreement to the rules. Your date of
+birth is picked from lists, so there is no format to get wrong.
+
+The game runs. There is a main menu, a bedroom you can walk around, walls
+and furniture you cannot walk through, and footsteps that tell you what you
+are walking on. Test speakers on the main menu checks your headphones are
+the right way round. The changelog and the readme can be read from inside
+the game.
+
+
+What changed
+
+Everything you do is heard as you, not as a point in the room, and
+everything other people do is heard from where they are: steps, jumps,
+landings, sitting down, standing up, bumping into walls, dragging, picking
+things up, throwing them, getting hurt.
+
+Creating an account now asks the world whether the name is free first, and
+says so if it is not. Forgot my password is in the options, though it only
+says it is not set up yet.
+
+Doors sound like themselves. Each door has its own open and close sound,
+chosen by the map, and nothing is said when one opens or closes: you hear it,
+from where it is.
+
+Pressing 3 says what you have in each hand and which one you have drawn.
+
+The camera keeps moving while you hold an arrow, and its sounds are pitched
+up so they are never mistaken for your own steps.
+
+Walking is smooth now. It used to be a few steps, a pause, a few steps; that
+was a timing mistake between the game and the world, and it is gone.
+
+Walking into a wall plays it once. Keep pushing and it stays quiet until you
+step, turn, or let go of the key and try again. And every wall sound is its
+own wall: no more picking one at random from a family.
+
+Turning now turns the world around you. Sounds to your left stay on your
+left as you face them, which they did not before.
+
+No more server box. The game knows where its world is. On this computer, it
+runs the world for you when you log in; anywhere else, it connects there.
+
+The time of day is asked for when you press C, so it is right after the
+first hour.
+
+Bike tires follow the ground, and cooking has its own sounds, frying and
+smoke, instead of a fire loop.
+
+Pressing 1 or 2 once says what that hand holds and makes it the hand space
+acts on; twice quickly puts it away.
+
+Escape signs you out instead of parking you at a menu with the game still
+running behind it. You are asked first unless you hold shift.
+
+Turning tells you which way you face, and F says it again.
+
+Comma and period step back and forward through what the game has said, so a
+line you missed is not gone.
+
+Speech gets out of your way. Anything you asked for by pressing a key
+interrupts whatever the game was saying.
+
+
+Fixes
+
+The crash is found and fixed. The game would die a few minutes into playing,
+silently, more often the more sounds were playing at once, worst of all when
+you pressed R. It was a mistake in how sounds were handed their volume
+category, and it is gone. The sound pool is back on.
+
+You cannot open your bag in mid-air, and hammering the jump key no longer
+plays the jump sound over and over.
+
+If something goes wrong inside the game, it now tells you, keeps the details
+in a file called crash.txt beside the game, and takes you back to the main
+menu, instead of vanishing.
+
+Pressing B always tells you where you are.
+
+The volume sliders run from zero to one hundred, the way round you expect.
+
+If your saved settings cannot be read, the game says so instead of quietly
+acting like a fresh install.
+
+Keys are no longer missed. The game was only checking the keyboard about a
+third of the time.
+
+Jumping is control and space. You cannot walk around in mid-air any more.
+
+Menus say the first item as soon as they open.
+
+New in this update: press F1 while you are in the world and you get a
+list of everyone who is online. From there you can send someone a
+private message. You can also mute someone: they can still write to
+you, but nothing arrives until you unmute them, and then everything
+they sent arrives at once. Or block someone: then they cannot send
+you private messages at all, and they are told they have been blocked.
+Nothing changes until you press OK, so Cancel always gets you out
+safely. And in any form, Alt+O means OK and Alt+C means Cancel.
+
+Three new keys while you play. F3 tells you your ping. F2 tells you
+how long the world has been running, how many people are in it, and
+how much data it has sent and received. And F4 turns player beacons
+on and off: when they are on, a soft tone repeats at each nearby
+player's position, so you can find people by ear. We also quietened
+some chatter: sitting down and standing up are sounds now, not
+announcements, and sounds only ride along with server announcements
+that are actually important.
+
+Behind the scenes: we have been through the old game's workings line
+by line and checked the new game against it. A few things that
+behaved slightly differently now behave exactly as they did before —
+including how hard a bad landing hurts — and some things you could do
+before and could not do in the rebuilt version yet are back: jumping,
+climbing, dragging heavy things, giving things to other players,
+selling to people who buy, working for them, and asking where
+somebody is.
+
+This stretch of work had a name too: The Equalizer phase. We went
+through the old game piece by piece and made sure the rebuilt one
+matches it wherever the two had drifted apart. Some things you could
+do before are back in their original places — chatting with slash
+commands, trading and bartering with the people you meet, taking work
+from them and being paid when you deliver, and following a thing, a
+place, or a person and being told where it has got to. Keys have also
+moved back to where they used to be: Enter talks, T puts your hands
+together, X trades, J asks for work. The list under your help key has
+the full set.
+
+For anyone building the game from source, there are now two helper
+scripts in the main folder: build.bat for Windows and build.sh for
+Linux and Mac. They check whether the C sharp tools are installed,
+offer to install them if not, and then ask what you would like to do:
+check the code, run the tests, or build a complete copy of the game,
+sounds and all, into a dist folder ready to play.
+
+Behind the scenes: the project now builds itself automatically on
+every change, on both Windows and Linux, and runs its checks before
+anything is merged. That means a change that does not compile gets
+caught by the robots instead of by you.

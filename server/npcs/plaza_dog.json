@@ -1,0 +1,13 @@
+{
+  "id": "plaza_dog",
+  "name": "Milo the dog",
+  "at": {
+    "x": 132,
+    "y": 23
+  },
+  "animal": {
+    "species": "dog",
+    "hunger": 43,
+    "thirst": 42
+  }
+}

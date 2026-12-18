@@ -1,0 +1,9 @@
+{
+  "name": "whistle",
+  "description": "A small metal whistle. Hold it and press Space to blow it.",
+  "class": "tool",
+  "weight": 0.03,
+  "use": {
+    "does": "whistle"
+  }
+}

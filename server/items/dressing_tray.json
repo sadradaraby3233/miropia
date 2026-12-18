@@ -1,0 +1,12 @@
+{
+  "name": "dressing_tray",
+  "description": "A closed supply tray for hospital staff.",
+  "weight": 0.5,
+  "class": "tool",
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "metal"
+  },
+  "display": "sealed dressing tray"
+}

@@ -1,0 +1,15 @@
+{
+  "name": "dirt",
+  "description": "Loose earth, still cool from the ground. Maybe you can make something with this? like clay?",
+  "class": "material",
+  "weight": 0.7,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "dirt"
+  }
+}

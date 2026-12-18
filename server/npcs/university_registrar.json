@@ -1,0 +1,12 @@
+{
+  "id": "university_registrar",
+  "name": "Registrar Navid",
+  "at": {
+    "x": 160,
+    "y": -18,
+    "z": 0
+  },
+  "says": {
+    "default": "If you finished the anatomy book and passed the exam, use the university entry in J to collect your diploma. Bring it in person to Eastgate General."
+  }
+}

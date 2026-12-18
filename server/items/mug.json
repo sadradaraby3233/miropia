@@ -1,0 +1,25 @@
+{
+  "name": "mug",
+  "description": "Chipped at the rim, and empty.",
+  "class": "vessel",
+  "weight": 0.3,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  },
+  "holds": {
+    "water": 5,
+    "boiled_water": 5
+  },
+  "use": {
+    "does": "drink",
+    "consumes": "water",
+    "amount": 1,
+    "thirst_restore": 25
+  }
+}

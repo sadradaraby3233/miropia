@@ -1,0 +1,13 @@
+{
+  "name": "sack",
+  "description": "Rough cloth, with a drawstring at the neck.",
+  "class": "container",
+  "weight": 0.5,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 1,
+    "material": "cloth"
+  }
+}

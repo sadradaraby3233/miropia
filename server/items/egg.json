@@ -1,0 +1,30 @@
+{
+  "name": "egg",
+  "description": "Cool and smooth, and heavier than it looks.",
+  "class": "food",
+  "weight": 0.06,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "cooks": {
+    "into": "fried_egg",
+    "burns_into": "burnt_egg",
+    "cook_ticks": 300,
+    "burn_ticks": 300
+  },
+  "use": {
+    "does": "eat",
+    "hunger_restore": 25
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "broken_glass"
+  },
+  "crushes": {
+    "into": "broken_egg",
+    "ticks": 30,
+    "sound": "walls/broken_glass"
+  }
+}

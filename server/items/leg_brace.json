@@ -1,0 +1,10 @@
+{
+  "name": "leg_brace",
+  "description": "A brace that helps a broken leg mend faster.",
+  "weight": 1.5,
+  "use": {
+    "does": "support_leg"
+  },
+  "class": "tool",
+  "display": "leg brace"
+}

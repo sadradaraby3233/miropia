@@ -1,0 +1,13 @@
+{
+  "name": "broken_egg",
+  "description": "Shell in pieces and the rest of it spread across the ground. Nothing to be done with that.",
+  "class": "food",
+  "weight": 0.06,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "broken_glass"
+  }
+}

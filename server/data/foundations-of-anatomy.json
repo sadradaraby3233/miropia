@@ -1,0 +1,117 @@
+{
+  "book": "Foundations of Human Anatomy",
+  "credit": "Adapted and condensed from Anatomy and Physiology, Oregon State University Open Educational Resources, chapters 1.2 and 6.1, under Creative Commons Attribution-ShareAlike 4.0. Full credits and links are in the player guide.",
+  "library": {
+    "label": "the library lending desk",
+    "x": 126,
+    "y": 4,
+    "z": 0,
+    "approach": "Enter the public library from Main Street at its north doors. The lending desk is between the shelves."
+  },
+  "university": {
+    "label": "the Eastgate University registrar",
+    "x": 160,
+    "y": -17,
+    "z": 0,
+    "approach": "Walk around the west side of the transit shelter and continue south. Turn east into the university courtyard. Use the north doors, then walk straight in to the registrar."
+  },
+  "hospital": {
+    "label": "the hospital reception desk",
+    "x": 126,
+    "y": 36,
+    "z": 0,
+    "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+  },
+  "pages": [
+    {
+      "title": "From cells to organs",
+      "body": "Cells are the basic living units of the body. A tissue contains cells working together on a shared task. An organ brings two or more kinds of tissue together into a distinct structure. For example, the heart is an organ. Muscle, connective and other tissues work together in it. An organ system is a group of organs that cooperate to do a larger job. The cardiovascular system includes the heart and the blood vessels."
+    },
+    {
+      "title": "An organism and its systems",
+      "body": "One person is an organism, not an organ system. An organism can carry out the functions of life. In the human body, different systems do different parts of the work. For example, the lungs belong to the respiratory system. That system brings oxygen into the blood and removes carbon dioxide. The blood then connects distant parts of the body by carrying oxygen. The systems depend on one another, even though each has its own role."
+    },
+    {
+      "title": "What a skeleton does",
+      "body": "The skeleton supports the body and gives soft parts a frame. When muscles pull on bones, the bones help the body move. Bones also protect delicate organs. The skull encloses the brain. The ribs shelter organs in the chest. Bone is living tissue. It stores minerals, including calcium and phosphorus. You can think of support, movement, protection and mineral storage as separate jobs done by the same living system."
+    },
+    {
+      "title": "Two kinds of marrow",
+      "body": "Bone marrow is tissue inside bones. Red marrow makes blood cells. The name for producing blood cells is hematopoiesis. Yellow marrow has a different role: much of it is fat, which stores energy. The colour names help you remember two different functions, not two colours of bone. Review: red marrow makes blood cells, yellow marrow stores fat, and the hard part of bone stores minerals."
+    }
+  ],
+  "exam": [
+    {
+      "prompt": "What is the basic living unit of the human body?",
+      "choices": [
+        "An organ",
+        "A cell",
+        "An organ system"
+      ],
+      "correct": 1
+    },
+    {
+      "prompt": "What makes up an organ?",
+      "choices": [
+        "Two or more types of tissue working together",
+        "Exactly one cell",
+        "Only one kind of tissue"
+      ],
+      "correct": 0
+    },
+    {
+      "prompt": "Which example is an organ system?",
+      "choices": [
+        "A heart muscle cell",
+        "The heart by itself",
+        "The heart and blood vessels working as the cardiovascular system"
+      ],
+      "correct": 2
+    },
+    {
+      "prompt": "What does the respiratory system do?",
+      "choices": [
+        "It puts oxygen into the blood and removes carbon dioxide",
+        "It stores fat in yellow marrow",
+        "It uses the ribs to store food"
+      ],
+      "correct": 0
+    },
+    {
+      "prompt": "What do the ribs illustrate?",
+      "choices": [
+        "Bones are not living tissue",
+        "Bones help protect organs in the chest",
+        "Bones have only one function"
+      ],
+      "correct": 1
+    },
+    {
+      "prompt": "Which pair names minerals stored in bone?",
+      "choices": [
+        "Oxygen and carbon dioxide",
+        "Fat and sugar",
+        "Calcium and phosphorus"
+      ],
+      "correct": 2
+    },
+    {
+      "prompt": "Where are blood cells formed?",
+      "choices": [
+        "Red bone marrow",
+        "Yellow bone marrow",
+        "Tooth enamel"
+      ],
+      "correct": 0
+    },
+    {
+      "prompt": "Which type of marrow stores fat?",
+      "choices": [
+        "Only red marrow",
+        "Yellow marrow",
+        "Neither type"
+      ],
+      "correct": 1
+    }
+  ]
+}

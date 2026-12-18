@@ -1,0 +1,32 @@
+{
+  "adoptable": [
+    "plaza_dog",
+    "park_poppy",
+    "grove_finn"
+  ],
+  "home": {
+    "label": "the home pet nook",
+    "x": 7,
+    "y": 15,
+    "z": 0,
+    "approach": "Go to the outside of the north bedroom door. The pet nook is a few steps northeast of the door, west of the stove."
+  },
+  "homeTrail": [
+    {
+      "x": 115,
+      "y": 18
+    },
+    {
+      "x": 83,
+      "y": 18
+    },
+    {
+      "x": 55,
+      "y": 18
+    },
+    {
+      "x": 27,
+      "y": 17
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "rib_support",
+  "display": "rib support",
+  "description": "A padded in-game support that helps fractured ribs mend faster.",
+  "weight": 0.7,
+  "use": {
+    "does": "support_ribs"
+  },
+  "class": "tool"
+}

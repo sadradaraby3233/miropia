@@ -1,0 +1,17 @@
+{
+  "name": "lunchbox",
+  "description": "A tin box with a lid that clips shut.",
+  "class": "container",
+  "weight": 0.4,
+  "flags": [],
+  "contains": [
+    "water_bottle",
+    "juice_box",
+    "tuna_can"
+  ],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

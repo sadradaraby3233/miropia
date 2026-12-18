@@ -1,0 +1,34 @@
+{
+  "name": "match",
+  "description": "One match, red headed, a little bent.",
+  "class": "tool",
+  "weight": 0.01,
+  "flags": [],
+  "contains": [],
+  "use": {
+    "does": "light"
+  },
+  "lights": {
+    "needs": "matchbox",
+    "strikes_on": [
+      "wood",
+      "plank",
+      "stone",
+      "concrete",
+      "cement",
+      "gravel",
+      "rocks"
+    ],
+    "consumed": true
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "branch"
+  },
+  "crushes": {
+    "into": "broken_match",
+    "ticks": 45,
+    "sound": "walls/branch"
+  }
+}

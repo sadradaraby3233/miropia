@@ -1,0 +1,16 @@
+{
+  "name": "burnt_egg",
+  "description": "Black, and still smoking faintly. Gg!",
+  "class": "food",
+  "weight": 0.06,
+  "flags": [],
+  "contains": [],
+  "use": {
+    "does": "eat"
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "health_pill",
+  "display": "health pill",
+  "description": "Restores some health when held and used. Does not mend fractures.",
+  "class": "medicine",
+  "weight": 0.02,
+  "use": {
+    "does": "restore_health",
+    "amount": 100
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "care_pouya",
+  "name": "Pouya",
+  "at": {
+    "x": 132,
+    "y": 70,
+    "z": 0
+  },
+  "says": {
+    "default": "The ward is quiet today."
+  }
+}

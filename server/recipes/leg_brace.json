@@ -1,0 +1,8 @@
+{
+  "recipe": "leg_brace",
+  "category": "First aid",
+  "requires": {
+    "wood": 1,
+    "sack": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "sand",
+  "description": "Dry and pale, and it runs between your fingers.",
+  "class": "material",
+  "weight": 0.7,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "dirt"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "eastgate_reception",
+  "name": "Neda at hospital reception",
+  "at": {
+    "x": 126,
+    "y": 36
+  },
+  "goes": [
+    {
+      "hour": 8,
+      "x": 126,
+      "y": 36
+    },
+    {
+      "hour": 20,
+      "x": 130,
+      "y": 36
+    }
+  ],
+  "says": {
+    "default": "Welcome to Eastgate General. Triage is through the next door on the west side of the main hall. The pharmacy is on the east side beyond the cross-corridor.",
+    "returning": "Welcome back. The ward corridor is north of the cross-corridor.",
+    "health": "Press H to check your health and any fractures. The pharmacy stocks health pills and fracture supports."
+  }
+}

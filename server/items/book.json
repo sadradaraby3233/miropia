@@ -1,0 +1,15 @@
+{
+  "name": "book",
+  "description": "A paperback, its spine broken from being read. ...I wonder who put it here? also it's empty if you must know.",
+  "class": "thing",
+  "weight": 0.4,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "board"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "id": "rell",
+  "name": "Rell",
+  "at": {
+    "x": -12,
+    "y": 28
+  },
+  "goes": [
+    {
+      "hour": 6,
+      "x": -12,
+      "y": 28
+    },
+    {
+      "hour": 12,
+      "x": 16,
+      "y": 40
+    },
+    {
+      "hour": 19,
+      "x": -12,
+      "y": 28
+    }
+  ],
+  "says": {
+    "returning": "Well, a familiar face. How are you getting on here?",
+    "thanks_again": "I have not forgotten that you thought of me. Cheers.",
+    "default": "I am not from here either.",
+    "work": "There is always work if you are not fussy.",
+    "gift": "Cheers. Not many would."
+  },
+  "sells": {
+    "stone": 3
+  },
+  "job": {
+    "resource": "stone",
+    "count": 3,
+    "pay": 15,
+    "pitch": "Somebody has to shift these."
+  }
+}

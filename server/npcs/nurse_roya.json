@@ -1,0 +1,12 @@
+{
+  "id": "nurse_roya",
+  "name": "Nurse Roya",
+  "at": {
+    "x": 168,
+    "y": 46,
+    "z": 0
+  },
+  "says": {
+    "default": "New helpers practice here first. The training mannequin cannot be hurt. Choose mannequin practice from the J menu at reception."
+  }
+}

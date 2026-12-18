@@ -1,0 +1,13 @@
+{
+  "name": "box",
+  "description": "A wooden crate with a loose lid. put stuf in it. It's a container. You probably know that...",
+  "class": "container",
+  "weight": 4.0,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 1,
+    "material": "wood"
+  }
+}

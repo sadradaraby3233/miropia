@@ -1,0 +1,7 @@
+{
+  "recipe": "pot",
+  "requires": {
+    "clay": 2
+  },
+  "makes": 1
+}

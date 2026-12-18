@@ -1,0 +1,18 @@
+{
+  "name": "knife",
+  "description": "A short blade with a taped handle, kept sharp. As someone wonce said, there are more than one uses for a knife. Not like everyone knue that... well, just dont hert yourself.",
+  "class": "tool",
+  "weight": 0.2,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "swing"
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "metal"
+  }
+}

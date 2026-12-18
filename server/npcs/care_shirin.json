@@ -1,0 +1,12 @@
+{
+  "id": "care_shirin",
+  "name": "Shirin",
+  "at": {
+    "x": 158,
+    "y": 70,
+    "z": 0
+  },
+  "says": {
+    "default": "I am resting in the recovery ward."
+  }
+}

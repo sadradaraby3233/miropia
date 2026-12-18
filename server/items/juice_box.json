@@ -1,0 +1,21 @@
+{
+  "name": "juice_box",
+  "description": "A small carton with a straw taped to the side.",
+  "class": "drink",
+  "weight": 0.25,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "drink",
+    "consumes": "juice_box",
+    "amount": 1,
+    "thirst_restore": 60
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

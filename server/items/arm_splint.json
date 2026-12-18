@@ -1,0 +1,10 @@
+{
+  "name": "arm_splint",
+  "display": "arm splint",
+  "description": "A rigid in-game splint that helps a fractured arm mend faster.",
+  "weight": 0.8,
+  "use": {
+    "does": "support_arm"
+  },
+  "class": "tool"
+}

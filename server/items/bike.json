@@ -1,0 +1,19 @@
+{
+  "name": "bike",
+  "description": "A bicycle, upright on its stand, tyres firm. enjoy your rides and be safe! is writon on the side of the bike in neet lettering",
+  "class": "vehicle",
+  "weight": 12.0,
+  "flags": [
+    "heavy",
+    "rideable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "ride"
+  },
+  "size": {
+    "across": 3,
+    "height": 2,
+    "material": "metal"
+  }
+}

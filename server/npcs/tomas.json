@@ -1,0 +1,39 @@
+{
+  "id": "tomas",
+  "name": "Tomas the grocer",
+  "at": {
+    "x": 44,
+    "y": 8
+  },
+  "goes": [
+    {
+      "hour": 8,
+      "x": 44,
+      "y": 8
+    },
+    {
+      "hour": 20,
+      "x": 44,
+      "y": 8
+    }
+  ],
+  "says": {
+    "returning": "Hello again. Do you need anything today?",
+    "thanks_again": "Good to see you again. Thanks for thinking of me last time.",
+    "default": "Come in, come in. Mind the step.",
+    "shop": "I sell what I can get. Bread, water, a tin or two.",
+    "dirt": "You want to sell me dirt? Mara buys that, not me.",
+    "gift": "That is kind of you. I will find a use for it."
+  },
+  "shopHours": { "opens": 8, "closes": 20 },
+  "sells": {
+    "bread": 6,
+    "sack": 12,
+    "water_bottle": 5,
+    "juice_box": 4,
+    "tuna_can": 7
+  },
+  "buys": {
+    "stone": 4
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "dr_farah",
+  "name": "Dr. Farah",
+  "at": {
+    "x": 153,
+    "y": 36,
+    "z": 0
+  },
+  "says": {
+    "default": "I see patients in the outpatient clinic. New helpers can choose an assignment with J at reception."
+  }
+}

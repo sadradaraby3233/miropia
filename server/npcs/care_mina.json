@@ -1,0 +1,12 @@
+{
+  "id": "care_mina",
+  "name": "Mina",
+  "at": {
+    "x": 158,
+    "y": 36,
+    "z": 0
+  },
+  "says": {
+    "default": "I am waiting for Dr. Farah to finish looking over my chart."
+  }
+}

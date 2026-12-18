@@ -1,0 +1,12 @@
+{
+  "id": "baker_nilo",
+  "name": "Nilo the baker",
+  "at": {
+    "x": 104,
+    "y": 15
+  },
+  "says": {
+    "default": "I am out for a walk. You can keep us company for a while.",
+    "greet": "Hey, did you need something?"
+  }
+}

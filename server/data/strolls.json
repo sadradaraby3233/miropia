@@ -1,0 +1,200 @@
+[
+  {
+    "leader": "baker_nilo",
+    "partner": "porter_omid",
+    "stops": [
+      {
+        "x": 114,
+        "y": 15
+      },
+      {
+        "x": 133,
+        "y": 15
+      },
+      {
+        "x": 143,
+        "y": 18
+      },
+      {
+        "x": 143,
+        "y": 25
+      },
+      {
+        "x": 136,
+        "y": 22
+      },
+      {
+        "x": 115,
+        "y": 17
+      },
+      {
+        "x": 103,
+        "y": 15
+      }
+    ],
+    "conversations": [
+      [
+        {
+          "speaker": 0,
+          "text": "So you wanted bread? I saved you the round loaf. The crust should still be warm."
+        },
+        {
+          "speaker": 1,
+          "text": "That is the one. I will take it home after our walk."
+        },
+        {
+          "speaker": 0,
+          "text": "Walk slowly, then. I have only just closed the oven."
+        }
+      ],
+      [
+        {
+          "speaker": 1,
+          "text": "Did you hear the fountain was working again?"
+        },
+        {
+          "speaker": 0,
+          "text": "Yes. The dog already knows where it is."
+        }
+      ],
+      [
+        {
+          "speaker": 0,
+          "text": "Can you carry the loaf without crushing it?"
+        },
+        {
+          "speaker": 1,
+          "text": "I will keep it on top. You can trust me this time."
+        }
+      ]
+    ]
+  },
+  {
+    "leader": "leyla_walk",
+    "partner": "ramin_walk",
+    "stops": [
+      {
+        "x": 94,
+        "y": 43
+      },
+      {
+        "x": 96,
+        "y": 47
+      },
+      {
+        "x": 101,
+        "y": 42
+      },
+      {
+        "x": 100,
+        "y": 31
+      },
+      {
+        "x": 96,
+        "y": 25
+      },
+      {
+        "x": 94,
+        "y": 27
+      }
+    ],
+    "conversations": [
+      [
+        {
+          "speaker": 0,
+          "text": "City Hall opens past that bend. Want to walk up and back?"
+        },
+        {
+          "speaker": 1,
+          "text": "Slowly, please. I finally have a break."
+        }
+      ],
+      [
+        {
+          "speaker": 1,
+          "text": "Did we pass the gravel path already?"
+        },
+        {
+          "speaker": 0,
+          "text": "It is under our feet now. Listen when I step."
+        }
+      ],
+      [
+        {
+          "speaker": 0,
+          "text": "The park is nicer when the market quiets down."
+        },
+        {
+          "speaker": 1,
+          "text": "Wait a moment. I think the birds have started again."
+        }
+      ]
+    ]
+  },
+  {
+    "leader": "sima_walk",
+    "partner": "danial_walk",
+    "stops": [
+      {
+        "x": 160,
+        "y": 22
+      },
+      {
+        "x": 168,
+        "y": 19
+      },
+      {
+        "x": 176,
+        "y": 16
+      },
+      {
+        "x": 177,
+        "y": 4
+      },
+      {
+        "x": 173,
+        "y": 7
+      },
+      {
+        "x": 171,
+        "y": 16
+      },
+      {
+        "x": 156,
+        "y": 18
+      }
+    ],
+    "conversations": [
+      [
+        {
+          "speaker": 0,
+          "text": "I have a parcel due at the library after lunch."
+        },
+        {
+          "speaker": 1,
+          "text": "I can walk with you as far as the shelter."
+        }
+      ],
+      [
+        {
+          "speaker": 1,
+          "text": "University is behind the transit stop. The west side is the easy way around."
+        },
+        {
+          "speaker": 0,
+          "text": "Remind me later. I still have to bring my book back."
+        }
+      ],
+      [
+        {
+          "speaker": 0,
+          "text": "The stone underfoot is different by the plaza."
+        },
+        {
+          "speaker": 1,
+          "text": "Yes. We are almost back at Hospital Avenue."
+        }
+      ]
+    ]
+  }
+]

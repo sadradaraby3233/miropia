@@ -1,0 +1,9 @@
+{
+  "name": "crafting_book",
+  "display": "crafting book",
+  "description": "A book of recipes. On the ground, face it or stand over it and use Space to read it. If held, free your other hand and use T.",
+  "class": "thing",
+  "weight": 0.4,
+  "flags": ["throwable"],
+  "size": { "across": 1, "height": 0, "material": "board" }
+}

@@ -1,0 +1,1172 @@
+[
+  {
+    "id": "library_returns",
+    "name": "Library returns",
+    "summary": "Collect a sealed carton at the market and carry it to the library returns desk. Sign off there.",
+    "kind": "courier",
+    "pay": 8,
+    "experience": 0,
+    "start": {
+      "label": "the market dispatch counter",
+      "x": 101,
+      "y": 5,
+      "z": 0,
+      "approach": "Enter the market from Main Street at its north doors. Dispatch is straight inside."
+    },
+    "finish": {
+      "label": "the library returns desk",
+      "x": 126,
+      "y": 4,
+      "z": 0,
+      "approach": "From Main Street use the library doors on its north side. The desk is between the shelves."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "the library returns desk",
+          "x": 126,
+          "y": 4,
+          "z": 0,
+          "approach": "From Main Street use the library doors on its north side. The desk is between the shelves."
+        },
+        "action": "Hand over the book carton",
+        "result": "You hand over the book carton and record the receipt.",
+        "kg": 2.1
+      }
+    ]
+  },
+  {
+    "id": "clinic_supplies",
+    "name": "Clinic parcel",
+    "summary": "Take a box of clinic supplies from the market to hospital reception. Sign off there.",
+    "kind": "courier",
+    "pay": 13,
+    "experience": 0,
+    "start": {
+      "label": "the market dispatch counter",
+      "x": 101,
+      "y": 5,
+      "z": 0,
+      "approach": "Enter the market from Main Street at its north doors. Dispatch is straight inside."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "the hospital reception desk",
+          "x": 126,
+          "y": 36,
+          "z": 0,
+          "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+        },
+        "action": "Hand over the clinic parcel",
+        "result": "You hand over the clinic parcel and record the receipt.",
+        "kg": 3.4
+      }
+    ]
+  },
+  {
+    "id": "civic_mail",
+    "name": "Civic mail round",
+    "summary": "From City Hall: deliver a library pouch, then a transit docket. Return to City Hall with your receipts.",
+    "kind": "courier",
+    "pay": 24,
+    "experience": 1,
+    "start": {
+      "label": "the City Hall records counter",
+      "x": 95,
+      "y": 59,
+      "z": 0,
+      "approach": "Follow the park path north to City Hall. Enter at the south doors and continue north toward the counter."
+    },
+    "finish": {
+      "label": "the City Hall records counter",
+      "x": 95,
+      "y": 59,
+      "z": 0,
+      "approach": "Follow the park path north to City Hall. Enter at the south doors and continue north toward the counter."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "the library returns desk",
+          "x": 126,
+          "y": 4,
+          "z": 0,
+          "approach": "From Main Street use the library doors on its north side. The desk is between the shelves."
+        },
+        "action": "Hand over the library pouch",
+        "result": "You hand over the library pouch and record the receipt.",
+        "kg": 1.7
+      },
+      {
+        "at": {
+          "label": "the transit shelter",
+          "x": 159,
+          "y": 5,
+          "z": 0,
+          "approach": "The transit shelter is east of Hospital Avenue and south of Main Street."
+        },
+        "action": "Hand over the transit docket",
+        "result": "You hand over the transit docket and record the receipt.",
+        "kg": 1.3
+      }
+    ]
+  },
+  {
+    "id": "eastgate_round",
+    "name": "Eastgate supply circuit",
+    "summary": "Carry three parcels from market dispatch to the library, transit shelter and hospital, in that order. Return to the market to sign off.",
+    "kind": "courier",
+    "pay": 34,
+    "experience": 2,
+    "start": {
+      "label": "the market dispatch counter",
+      "x": 101,
+      "y": 5,
+      "z": 0,
+      "approach": "Enter the market from Main Street at its north doors. Dispatch is straight inside."
+    },
+    "finish": {
+      "label": "the market dispatch counter",
+      "x": 101,
+      "y": 5,
+      "z": 0,
+      "approach": "Enter the market from Main Street at its north doors. Dispatch is straight inside."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "the library returns desk",
+          "x": 126,
+          "y": 4,
+          "z": 0,
+          "approach": "From Main Street use the library doors on its north side. The desk is between the shelves."
+        },
+        "action": "Hand over the paper carton",
+        "result": "You hand over the paper carton and record the receipt.",
+        "kg": 2.5
+      },
+      {
+        "at": {
+          "label": "the transit shelter",
+          "x": 159,
+          "y": 5,
+          "z": 0,
+          "approach": "The transit shelter is east of Hospital Avenue and south of Main Street."
+        },
+        "action": "Hand over the shelter spares",
+        "result": "You hand over the shelter spares and record the receipt.",
+        "kg": 3.2
+      },
+      {
+        "at": {
+          "label": "the hospital reception desk",
+          "x": 126,
+          "y": 36,
+          "z": 0,
+          "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+        },
+        "action": "Hand over the hospital order",
+        "result": "You hand over the hospital order and record the receipt.",
+        "kg": 2.4
+      }
+    ]
+  },
+  {
+    "id": "ward_loop",
+    "name": "Hospital internal dispatch",
+    "summary": "Collect three sealed packages at reception. Drop the admissions wallet at triage, the stock case in the pharmacy and the follow-up pouch in recovery. Sign off at reception.",
+    "kind": "courier",
+    "pay": 19,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Leila in triage",
+          "x": 130,
+          "y": 46,
+          "z": 0,
+          "approach": "Take the second door west off the hospital main hall."
+        },
+        "action": "Hand over the admissions wallet",
+        "result": "You hand over the admissions wallet and record the receipt.",
+        "kg": 0.8
+      },
+      {
+        "at": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        },
+        "action": "Hand over the stock case",
+        "result": "You hand over the stock case and record the receipt.",
+        "kg": 3.8
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Hand over the follow-up pouch",
+        "result": "You hand over the follow-up pouch and record the receipt.",
+        "kg": 0.8
+      }
+    ]
+  },
+  {
+    "id": "helper_training",
+    "name": "First hospital shift: mannequin practice",
+    "summary": "Reception sends you to Nurse Roya. Practice on a training mannequin, with no real patient and no timer. Then return to reception to sign off.",
+    "kind": "care",
+    "pay": 4,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "training": true,
+    "steps": [
+      {
+        "at": {
+          "label": "the hospital reception desk",
+          "x": 126,
+          "y": 36,
+          "z": 0,
+          "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+        },
+        "action": "Ask reception about your induction",
+        "result": "Reception says: No need to rush. Go east from the main hall through the second door. Nurse Roya is waiting in the practice bay."
+      },
+      {
+        "at": {
+          "label": "Nurse Roya in the practice bay",
+          "x": 168,
+          "y": 46,
+          "z": 0,
+          "approach": "Use the second east door off the hospital main hall. Follow the north side of the imaging room past the scanner, then head east to the practice bay."
+        },
+        "action": "Hear Nurse Roya explain the practice",
+        "result": "Nurse Roya says: This is a training mannequin, not a patient. If you are anxious we can take it slowly. Go to the shelf for a practice blanket, then give the mannequin the blanket.",
+        "actor": "nurse_roya"
+      },
+      {
+        "at": {
+          "label": "the practice mannequin",
+          "x": 170,
+          "y": 46,
+          "z": 0,
+          "approach": "In the practice bay east of the scanner, stand on the south side of the mannequin."
+        },
+        "action": "Lay the practice blanket over the mannequin",
+        "result": "Nurse Roya talks you through the practice. The blanket is in place. Now go to her for the handover.",
+        "pickup": {
+          "label": "the practice shelf",
+          "x": 171,
+          "y": 43,
+          "z": 0,
+          "approach": "The practice shelf is just south of the mannequin in the imaging practice bay."
+        },
+        "supply": "ward_blanket"
+      },
+      {
+        "at": {
+          "label": "Nurse Roya in the practice bay",
+          "x": 168,
+          "y": 46,
+          "z": 0,
+          "approach": "Use the second east door off the hospital main hall. Follow the north side of the imaging room past the scanner, then head east to the practice bay."
+        },
+        "action": "Practice telling Nurse Roya what you did",
+        "result": "Nurse Roya checks your handover. You have practiced collecting a supply, using it at a bedside and reporting back. Reception will sign off your induction.",
+        "actor": "nurse_roya"
+      }
+    ]
+  },
+  {
+    "id": "clinic_helper",
+    "name": "Outpatient helper shift",
+    "summary": "Report to Dr. Farah, fetch the requested chart, bring Mina water and a blanket, and check in with the doctor before sign-off.",
+    "kind": "care",
+    "pay": 20,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Ask Dr. Farah what she needs",
+        "result": "Dr. Farah says: I will see Mina now. Bring her chart from reception so I can finish my review.",
+        "actor": "dr_farah"
+      },
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Hand the chart to Dr. Farah",
+        "result": "Dr. Farah takes the chart and finishes her review. She asks you to offer Mina water and a blanket.",
+        "supply": "clinic_chart",
+        "pickup": {
+          "label": "the chart rack",
+          "x": 136,
+          "y": 37,
+          "z": 0,
+          "approach": "Enter hospital reception from the main hall. The chart rack is just inside the reception doors."
+        },
+        "actor": "dr_farah"
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Offer Mina the water",
+        "result": "Mina drinks and thanks you. She says she feels cold in the room.",
+        "supply": "water_bottle",
+        "pickup": {
+          "label": "the patient refreshments shelf",
+          "x": 131,
+          "y": 37,
+          "z": 0,
+          "approach": "Take the first west door from the main hall. The refreshments shelf is on the east side of the waiting room."
+        },
+        "actor": "care_mina"
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Give Mina the clean blanket",
+        "result": "Mina settles under the blanket and says she is comfortable.",
+        "supply": "ward_blanket",
+        "pickup": {
+          "label": "the ward linen cart",
+          "x": 141,
+          "y": 65,
+          "z": 0,
+          "approach": "Follow the ward corridor north, past the emergency and pharmacy doors. The cart is on the west side of the corridor."
+        },
+        "actor": "care_mina"
+      },
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Report back to Dr. Farah",
+        "result": "Dr. Farah records the visit. Your helper work is done.",
+        "actor": "dr_farah"
+      }
+    ]
+  },
+  {
+    "id": "ward_helper",
+    "name": "Ward comfort round",
+    "summary": "Bring Shirin water and a snack, bring Pouya a clean blanket, and file a delivery note at reception. No clinical work.",
+    "kind": "care",
+    "pay": 22,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Ask Shirin what she needs",
+        "result": "Shirin says: Could I have a drink and something to eat?",
+        "actor": "care_shirin"
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Offer Shirin water",
+        "result": "Shirin takes a drink.",
+        "supply": "water_bottle",
+        "pickup": {
+          "label": "the patient refreshments shelf",
+          "x": 131,
+          "y": 37,
+          "z": 0,
+          "approach": "Take the first west door from the main hall. The refreshments shelf is on the east side of the waiting room."
+        },
+        "actor": "care_shirin"
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Offer Shirin the bread",
+        "result": "Shirin thanks you for the bread and asks if you could check on Pouya across the hall.",
+        "supply": "bread",
+        "pickup": {
+          "label": "the patient refreshments shelf",
+          "x": 131,
+          "y": 37,
+          "z": 0,
+          "approach": "Take the first west door from the main hall. The refreshments shelf is on the east side of the waiting room."
+        },
+        "actor": "care_shirin"
+      },
+      {
+        "at": {
+          "label": "Pouya in the inpatient ward",
+          "x": 132,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second west door off the ward corridor, then go west beside the middle bed."
+        },
+        "action": "Check in with Pouya",
+        "result": "Pouya says: I would like a clean blanket, please.",
+        "actor": "care_pouya"
+      },
+      {
+        "at": {
+          "label": "Pouya in the inpatient ward",
+          "x": 132,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second west door off the ward corridor, then go west beside the middle bed."
+        },
+        "action": "Give Pouya a clean blanket",
+        "result": "Pouya pulls up the blanket and thanks you.",
+        "supply": "ward_blanket",
+        "pickup": {
+          "label": "the ward linen cart",
+          "x": 141,
+          "y": 65,
+          "z": 0,
+          "approach": "Follow the ward corridor north, past the emergency and pharmacy doors. The cart is on the west side of the corridor."
+        },
+        "actor": "care_pouya"
+      },
+      {
+        "at": {
+          "label": "the hospital reception desk",
+          "x": 126,
+          "y": 36,
+          "z": 0,
+          "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+        },
+        "action": "Log the completed comfort round",
+        "result": "You log what you brought each patient."
+      }
+    ]
+  },
+  {
+    "id": "treatment_helper",
+    "name": "Treatment room runner",
+    "summary": "Assist Dr. Kamal while he treats Yasmin. Make separate pharmacy and linen runs as requested, then do a comfort check and handover.",
+    "kind": "care",
+    "pay": 30,
+    "experience": 1,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Check in with Dr. Kamal",
+        "result": "Dr. Kamal says: I am working with Yasmin. Please bring me a sealed dressing tray from the pharmacy so I can continue.",
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Hand Dr. Kamal the sealed dressing tray",
+        "result": "Dr. Kamal takes the tray and handles the dressing himself. He asks you to bring examination gloves from the pharmacy before he continues.",
+        "supply": "dressing_tray",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        },
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Hand Dr. Kamal the examination gloves",
+        "result": "Dr. Kamal takes over the treatment. He says you can bring Yasmin a clean blanket while she rests.",
+        "supply": "exam_gloves",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        },
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Give Yasmin a clean blanket",
+        "result": "Yasmin thanks you and asks for water.",
+        "supply": "ward_blanket",
+        "pickup": {
+          "label": "the ward linen cart",
+          "x": 141,
+          "y": 65,
+          "z": 0,
+          "approach": "Follow the ward corridor north, past the emergency and pharmacy doors. The cart is on the west side of the corridor."
+        },
+        "actor": "care_yasmin"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Offer Yasmin water",
+        "result": "Yasmin drinks. She says she is warm enough and does not need anything else.",
+        "supply": "water_bottle",
+        "pickup": {
+          "label": "the patient refreshments shelf",
+          "x": 131,
+          "y": 37,
+          "z": 0,
+          "approach": "Take the first west door from the main hall. The refreshments shelf is on the east side of the waiting room."
+        },
+        "actor": "care_yasmin"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Give Dr. Kamal the patient comfort update",
+        "result": "Dr. Kamal confirms the handover and asks you to sign off at reception.",
+        "actor": "dr_kamal"
+      }
+    ]
+  },
+  {
+    "id": "floor_helper",
+    "name": "Two-room hospital helper shift",
+    "summary": "Support Dr. Farah and Dr. Kamal on the same shift. Fetch their supplies, check two patients and report to reception.",
+    "kind": "care",
+    "pay": 42,
+    "experience": 2,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the plaza use the main hospital doors, then take the first door west from the main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Take the first request from Dr. Farah",
+        "result": "Dr. Farah asks for her chart before she finishes seeing Mina.",
+        "actor": "dr_farah"
+      },
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Deliver the chart to Dr. Farah",
+        "result": "Dr. Farah reviews the chart and clears Mina for a comfort check.",
+        "supply": "clinic_chart",
+        "pickup": {
+          "label": "the chart rack",
+          "x": 136,
+          "y": 37,
+          "z": 0,
+          "approach": "Enter hospital reception from the main hall. The chart rack is just inside the reception doors."
+        },
+        "actor": "dr_farah"
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Ask Mina if she needs anything",
+        "result": "Mina says she is comfortable. Dr. Kamal is waiting in emergency treatment.",
+        "actor": "care_mina"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Take the second request from Dr. Kamal",
+        "result": "Dr. Kamal asks for a clean dressing tray while he stays with Yasmin.",
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Bring the dressing tray to Dr. Kamal",
+        "result": "He takes the tray and completes the treatment. He asks you to offer Yasmin a snack while she rests.",
+        "supply": "dressing_tray",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        },
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Offer Yasmin the bread",
+        "result": "Yasmin takes the snack. She asks for a clean blanket.",
+        "supply": "bread",
+        "pickup": {
+          "label": "the patient refreshments shelf",
+          "x": 131,
+          "y": 37,
+          "z": 0,
+          "approach": "Take the first west door from the main hall. The refreshments shelf is on the east side of the waiting room."
+        },
+        "actor": "care_yasmin"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Bring Yasmin a clean blanket",
+        "result": "Yasmin settles down to rest.",
+        "supply": "ward_blanket",
+        "pickup": {
+          "label": "the ward linen cart",
+          "x": 141,
+          "y": 65,
+          "z": 0,
+          "approach": "Follow the ward corridor north, past the emergency and pharmacy doors. The cart is on the west side of the corridor."
+        },
+        "actor": "care_yasmin"
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Report that Yasmin is comfortable",
+        "result": "Dr. Kamal thanks you. Both rooms are signed off.",
+        "actor": "dr_kamal"
+      }
+    ]
+  },
+  {
+    "id": "doctor_arm",
+    "name": "Doctor case: outpatient arm injury",
+    "summary": "Review Mina's chart, examine the case, choose the care that matches the in-game finding, apply it yourself, then file the follow-up.",
+    "kind": "doctor",
+    "pay": 35,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Take the outpatient handover from Dr. Farah",
+        "result": "Dr. Farah transfers Mina's case to you. She says the signed chart is still in reception.",
+        "actor": "dr_farah"
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Read Mina's chart beside the examination couch",
+        "result": "The exam note in this fictional case says Mina has an arm fracture. She is alert and comfortable while she waits.",
+        "actor": "care_mina",
+        "supply": "clinic_chart",
+        "pickup": {
+          "label": "the chart rack",
+          "x": 136,
+          "y": 37,
+          "z": 0,
+          "approach": "Enter hospital reception from the main hall. The chart rack is just inside the reception doors."
+        }
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Choose an in-game support for the arm finding",
+        "result": "You order the matching arm support. The pharmacy has one ready for this case.",
+        "actor": "care_mina",
+        "options": [
+          "A leg brace",
+          "An arm splint",
+          "A rib support"
+        ],
+        "correct": 1,
+        "retry": "That does not match the finding in the case. The chart says arm fracture."
+      },
+      {
+        "at": {
+          "label": "Mina at the outpatient couch",
+          "x": 158,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door off the main hall and walk east to the couch."
+        },
+        "action": "Treat Mina with the arm splint",
+        "result": "You apply the in-game arm support. Mina says her arm feels steadier.",
+        "actor": "care_mina",
+        "supply": "arm_splint",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        }
+      },
+      {
+        "at": {
+          "label": "Dr. Farah in the outpatient clinic",
+          "x": 153,
+          "y": 36,
+          "z": 0,
+          "approach": "Take the first east door from the hospital main hall, opposite reception."
+        },
+        "action": "Give the follow-up plan to Dr. Farah",
+        "result": "Dr. Farah receives your case notes. She asks you to file the disposition at reception.",
+        "actor": "dr_farah"
+      }
+    ]
+  },
+  {
+    "id": "doctor_leg",
+    "name": "Doctor case: recovery ward fracture",
+    "summary": "Take over Shirin's case, choose the matching support, treat her and confirm a follow-up before signing off.",
+    "kind": "doctor",
+    "pay": 38,
+    "experience": 0,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Examine Shirin and review the ward handover",
+        "result": "Shirin describes leg pain. The fictional ward record confirms a leg fracture.",
+        "actor": "care_shirin"
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Choose the in-game item for the leg finding",
+        "result": "The ward records your order for a leg brace. It is ready in the pharmacy.",
+        "actor": "care_shirin",
+        "options": [
+          "A leg brace",
+          "An arm splint",
+          "A head support"
+        ],
+        "correct": 0,
+        "retry": "That does not match the case. The ward record says leg fracture."
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Treat Shirin with the leg brace",
+        "result": "You fit the in-game brace. Shirin says the support has made her more comfortable.",
+        "actor": "care_shirin",
+        "supply": "leg_brace",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        }
+      },
+      {
+        "at": {
+          "label": "Shirin in the recovery ward",
+          "x": 158,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second east door off the ward corridor, then go east between the beds."
+        },
+        "action": "Explain the follow-up and discharge the case",
+        "result": "Shirin confirms she heard the plan. The ward marks the case ready for reception.",
+        "actor": "care_shirin"
+      }
+    ]
+  },
+  {
+    "id": "doctor_round",
+    "name": "Doctor case: two-bed evening round",
+    "summary": "Take two cases on the same round. Compare the findings, collect each item separately, treat each patient and file your notes.",
+    "kind": "doctor",
+    "pay": 52,
+    "experience": 1,
+    "start": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "finish": {
+      "label": "the hospital reception desk",
+      "x": 126,
+      "y": 36,
+      "z": 0,
+      "approach": "From the civic plaza use the main doors, then take the first west door off the hospital main hall."
+    },
+    "steps": [
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Get two cases from Dr. Kamal",
+        "result": "Dr. Kamal hands you both files: Yasmin in emergency treatment and Pouya in the ward.",
+        "actor": "dr_kamal"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Read Yasmin's fictional assessment",
+        "result": "The assessment in this case is a rib fracture.",
+        "actor": "care_yasmin"
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Choose what to order for Yasmin",
+        "result": "You order the in-game rib support from the pharmacy.",
+        "actor": "care_yasmin",
+        "options": [
+          "An arm splint",
+          "A head support",
+          "A rib support"
+        ],
+        "correct": 2,
+        "retry": "Review Yasmin's finding: rib fracture."
+      },
+      {
+        "at": {
+          "label": "Yasmin in the treatment room",
+          "x": 124,
+          "y": 61,
+          "z": 0,
+          "approach": "Enter emergency treatment from the ward corridor. Yasmin is by the western treatment bed."
+        },
+        "action": "Treat Yasmin with the rib support",
+        "result": "You apply the in-game support and put Yasmin on the follow-up list.",
+        "actor": "care_yasmin",
+        "supply": "rib_support",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        }
+      },
+      {
+        "at": {
+          "label": "Pouya in the inpatient ward",
+          "x": 132,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second west door off the ward corridor, then go west beside the middle bed."
+        },
+        "action": "Read Pouya's fictional assessment",
+        "result": "The ward record confirms an arm fracture.",
+        "actor": "care_pouya"
+      },
+      {
+        "at": {
+          "label": "Pouya in the inpatient ward",
+          "x": 132,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second west door off the ward corridor, then go west beside the middle bed."
+        },
+        "action": "Choose what to order for Pouya",
+        "result": "You order the in-game arm splint for Pouya.",
+        "actor": "care_pouya",
+        "options": [
+          "An arm splint",
+          "A leg brace",
+          "A rib support"
+        ],
+        "correct": 0,
+        "retry": "Review Pouya's finding: arm fracture."
+      },
+      {
+        "at": {
+          "label": "Pouya in the inpatient ward",
+          "x": 132,
+          "y": 70,
+          "z": 0,
+          "approach": "Take the second west door off the ward corridor, then go west beside the middle bed."
+        },
+        "action": "Treat Pouya with the arm splint",
+        "result": "You apply the in-game support and record both patients' follow-up needs.",
+        "actor": "care_pouya",
+        "supply": "arm_splint",
+        "pickup": {
+          "label": "the pharmacy supply shelves",
+          "x": 161,
+          "y": 59,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first east door from the ward corridor."
+        }
+      },
+      {
+        "at": {
+          "label": "Dr. Kamal in emergency treatment",
+          "x": 131,
+          "y": 61,
+          "z": 0,
+          "approach": "Go north past the cross-corridor, then use the first west door off the ward corridor."
+        },
+        "action": "Review both cases with Dr. Kamal",
+        "result": "Dr. Kamal accepts the follow-up list. File the cases at reception.",
+        "actor": "dr_kamal"
+      }
+    ]
+  }
+]

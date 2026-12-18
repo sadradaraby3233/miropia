@@ -1,0 +1,13 @@
+{
+  "name": "broken_match",
+  "description": "Snapped in two, and the head has come off one half. It will not light now.",
+  "class": "material",
+  "weight": 0.01,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "branch"
+  }
+}

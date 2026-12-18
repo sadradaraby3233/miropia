@@ -1,0 +1,13 @@
+{
+  "id": "park_rabbit",
+  "name": "A park rabbit",
+  "at": {
+    "x": 91,
+    "y": 31
+  },
+  "animal": {
+    "species": "rabbit",
+    "hunger": 47,
+    "thirst": 37
+  }
+}

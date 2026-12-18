@@ -1,0 +1,16 @@
+{
+  "name": "ball",
+  "description": "A football, round and firm, the stitched panels scuffed from play.",
+  "class": "toy",
+  "weight": 0.43,
+  "flags": [
+    "throwable",
+    "bouncy"
+  ],
+  "contains": [],
+  "size": {
+    "across": 0.22,
+    "height": 0.22,
+    "material": "rubber"
+  }
+}

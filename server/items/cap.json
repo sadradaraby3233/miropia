@@ -1,0 +1,15 @@
+{
+  "name": "cap",
+  "description": "A ridged plastic screw cap. put it on your poor cappable stuf while you are not usingg them",
+  "class": "part",
+  "weight": 0.01,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

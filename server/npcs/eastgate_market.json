@@ -1,0 +1,39 @@
+{
+  "id": "eastgate_market",
+  "name": "Rowan at Eastgate Market",
+  "at": {
+    "x": 105,
+    "y": 3
+  },
+  "goes": [
+    {
+      "hour": 8,
+      "x": 105,
+      "y": 3
+    },
+    {
+      "hour": 20,
+      "x": 96,
+      "y": 3
+    }
+  ],
+  "says": {
+    "default": "Welcome to Eastgate Market. I sell groceries and crafting materials. The hospital is north of Main Street, across the civic plaza.",
+    "shop": "Groceries, crafting supplies and a whistle. Hold it and press Space to blow it."
+  },
+  "sells": {
+    "bread": 6,
+    "carrot": 4,
+    "water_bottle": 5,
+    "juice_box": 4,
+    "wood": 4,
+    "clay": 5,
+    "sack": 12,
+    "whistle": 6,
+    "pet_brush": 7
+  },
+  "shopHours": {
+    "opens": 8,
+    "closes": 20
+  }
+}

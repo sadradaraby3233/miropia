@@ -1,0 +1,17 @@
+{
+  "name": "fried_egg",
+  "description": "Cooked through, the edges gone crisp and brown. enjoy it while it's hot!",
+  "class": "food",
+  "weight": 0.06,
+  "flags": [],
+  "contains": [],
+  "use": {
+    "does": "eat",
+    "hunger_restore": 50
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  }
+}

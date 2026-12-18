@@ -1,0 +1,12 @@
+{
+  "id": "sima_walk",
+  "name": "Sima",
+  "at": {
+    "x": 154,
+    "y": 21
+  },
+  "says": {
+    "default": "I am out for a walk. You can keep us company for a while.",
+    "greet": "Hey, did you need something?"
+  }
+}

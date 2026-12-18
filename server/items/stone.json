@@ -1,0 +1,16 @@
+{
+  "name": "stone",
+  "description": "About the size of your fist, smooth on one side.",
+  "class": "material",
+  "weight": 1.5,
+  "flags": [
+    "throwable",
+    "heavy"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "rocks_and_dirt"
+  }
+}

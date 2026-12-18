@@ -1,0 +1,199 @@
+{
+  "phaseTicks": 21600,
+  "daysPerSeason": 3,
+  "seasons": [
+    {
+      "name": "Spring",
+      "pattern": [
+        "clear",
+        "drizzle",
+        "rain",
+        "clear",
+        "rain",
+        "drizzle",
+        "clear",
+        "wind"
+      ]
+    },
+    {
+      "name": "Summer",
+      "pattern": [
+        "clear",
+        "clear",
+        "wind",
+        "clear",
+        "rain",
+        "clear",
+        "clear",
+        "drizzle"
+      ]
+    },
+    {
+      "name": "Autumn",
+      "pattern": [
+        "wind",
+        "drizzle",
+        "rain",
+        "wind",
+        "clear",
+        "rain",
+        "drizzle",
+        "wind"
+      ]
+    },
+    {
+      "name": "Winter",
+      "pattern": [
+        "flurries",
+        "snow",
+        "snow",
+        "clear",
+        "wind",
+        "snow",
+        "flurries",
+        "clear",
+        "rain",
+        "snow",
+        "clear",
+        "clear"
+      ]
+    }
+  ],
+  "roofs": [
+    {
+      "minX": 0,
+      "minY": 0,
+      "maxX": 18,
+      "maxY": 11,
+      "maxZ": 6,
+      "roof": "roof"
+    },
+    {
+      "minX": 91,
+      "minY": -3,
+      "maxX": 111,
+      "maxY": 8,
+      "maxZ": 7,
+      "roof": "roof"
+    },
+    {
+      "minX": 116,
+      "minY": -2,
+      "maxX": 135,
+      "maxY": 9,
+      "maxZ": 7,
+      "roof": "roof"
+    },
+    {
+      "minX": 87,
+      "minY": 51,
+      "maxX": 103,
+      "maxY": 66,
+      "maxZ": 7,
+      "roof": "roof"
+    },
+    {
+      "minX": 113,
+      "minY": 31,
+      "maxX": 173,
+      "maxY": 75,
+      "maxZ": 8,
+      "roof": "roof"
+    },
+    {
+      "minX": 158,
+      "minY": 0,
+      "maxX": 169,
+      "maxY": 3,
+      "maxZ": 4,
+      "roof": "metal"
+    },
+    {
+      "minX": 151,
+      "minY": -24,
+      "maxX": 171,
+      "maxY": -11,
+      "maxZ": 7,
+      "roof": "roof"
+    }
+  ],
+  "lowSpots": [
+    {
+      "minX": 25,
+      "minY": 14,
+      "maxX": 29,
+      "maxY": 17,
+      "maxZ": 0
+    },
+    {
+      "minX": 70,
+      "minY": 16,
+      "maxX": 72,
+      "maxY": 19,
+      "maxZ": 0
+    },
+    {
+      "minX": 97,
+      "minY": 12,
+      "maxX": 99,
+      "maxY": 15,
+      "maxZ": 0
+    },
+    {
+      "minX": 119,
+      "minY": 13,
+      "maxX": 122,
+      "maxY": 16,
+      "maxZ": 0
+    },
+    {
+      "minX": 141,
+      "minY": 18,
+      "maxX": 143,
+      "maxY": 20,
+      "maxZ": 0
+    },
+    {
+      "minX": 119,
+      "minY": 23,
+      "maxX": 123,
+      "maxY": 26,
+      "maxZ": 0
+    },
+    {
+      "minX": 151,
+      "minY": 24,
+      "maxX": 155,
+      "maxY": 27,
+      "maxZ": 0
+    },
+    {
+      "minX": 175,
+      "minY": 39,
+      "maxX": 179,
+      "maxY": 41,
+      "maxZ": 0
+    },
+    {
+      "minX": 152,
+      "minY": -7,
+      "maxX": 155,
+      "maxY": -5,
+      "maxZ": 0
+    },
+    {
+      "minX": 88,
+      "minY": 29,
+      "maxX": 90,
+      "maxY": 31,
+      "maxZ": 0
+    },
+    {
+      "minX": 103,
+      "minY": 33,
+      "maxX": 105,
+      "maxY": 36,
+      "maxZ": 0
+    }
+  ]
+}

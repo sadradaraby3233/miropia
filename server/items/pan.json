@@ -1,0 +1,15 @@
+{
+  "name": "pan",
+  "description": "Heavy, with a long handle and a blackened base.",
+  "class": "container",
+  "weight": 1.2,
+  "flags": [
+    "heatable"
+  ],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "metal"
+  }
+}

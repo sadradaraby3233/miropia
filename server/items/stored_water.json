@@ -1,0 +1,13 @@
+{
+  "name": "stored_water",
+  "description": "Cold and clean, and it tastes of the bottle.",
+  "class": "liquid",
+  "weight": 0.02,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

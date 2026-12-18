@@ -1,0 +1,12 @@
+{
+  "id": "care_yasmin",
+  "name": "Yasmin",
+  "at": {
+    "x": 124,
+    "y": 61,
+    "z": 0
+  },
+  "says": {
+    "default": "Dr. Kamal is looking after me."
+  }
+}

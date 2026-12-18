@@ -1,0 +1,12 @@
+{
+  "id": "dr_kamal",
+  "name": "Dr. Kamal",
+  "at": {
+    "x": 131,
+    "y": 61,
+    "z": 0
+  },
+  "says": {
+    "default": "I handle treatment here. Helpers collect supplies and check what my patients need."
+  }
+}

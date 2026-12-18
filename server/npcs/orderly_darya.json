@@ -1,0 +1,12 @@
+{
+  "id": "orderly_darya",
+  "name": "Orderly Darya",
+  "at": {
+    "x": 127,
+    "y": 37,
+    "z": 0
+  },
+  "says": {
+    "default": "I walk new helpers from reception to the practice bay. Start the induction through J."
+  }
+}

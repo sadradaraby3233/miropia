@@ -1,0 +1,7 @@
+{
+  "name": "carrot",
+  "description": "A crisp carrot. You can eat it or offer it to a nearby animal.",
+  "class": "food",
+  "weight": 0.12,
+  "use": { "does": "eat", "hunger_restore": 26 }
+}

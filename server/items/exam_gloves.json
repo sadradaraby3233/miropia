@@ -1,0 +1,12 @@
+{
+  "name": "exam_gloves",
+  "description": "A clean box of gloves for hospital staff.",
+  "weight": 0.3,
+  "class": "tool",
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  },
+  "display": "box of examination gloves"
+}

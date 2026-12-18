@@ -1,0 +1,13 @@
+{
+  "name": "boiled_water",
+  "description": "It has been over the heat, and steam is coming off it. Dont bern yourself!",
+  "class": "liquid",
+  "weight": 0.02,
+  "flags": [],
+  "contains": [],
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

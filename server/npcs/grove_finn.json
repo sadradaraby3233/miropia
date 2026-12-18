@@ -1,0 +1,13 @@
+{
+  "id": "grove_finn",
+  "name": "Finn the dog",
+  "at": {
+    "x": 66,
+    "y": 19
+  },
+  "animal": {
+    "species": "dog",
+    "hunger": 34,
+    "thirst": 36
+  }
+}

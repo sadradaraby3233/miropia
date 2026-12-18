@@ -1,0 +1,19 @@
+{
+  "name": "bread",
+  "description": "A small loaf, still warm from the oven.",
+  "class": "food",
+  "weight": 0.3,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "eat",
+    "hunger_restore": 40
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "cloth"
+  }
+}

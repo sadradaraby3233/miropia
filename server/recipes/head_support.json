@@ -1,0 +1,8 @@
+{
+  "recipe": "head_support",
+  "category": "First aid",
+  "requires": {
+    "clay": 1,
+    "sack": 1
+  }
+}

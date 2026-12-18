@@ -1,0 +1,19 @@
+{
+  "name": "tuna_can",
+  "description": "A flat tin with a ring pull on the lid.",
+  "class": "food",
+  "weight": 0.2,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "eat",
+    "hunger_restore": 25
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "metal"
+  }
+}

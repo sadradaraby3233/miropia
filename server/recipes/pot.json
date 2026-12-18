@@ -1,0 +1,8 @@
+{
+  "recipe": "pot",
+  "category": "Containers",
+  "requires": {
+    "clay": 2
+  },
+  "makes": 1
+}

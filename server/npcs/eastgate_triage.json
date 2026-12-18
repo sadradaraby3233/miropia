@@ -1,0 +1,24 @@
+{
+  "id": "eastgate_triage",
+  "name": "Leila in triage",
+  "at": {
+    "x": 130,
+    "y": 46
+  },
+  "goes": [
+    {
+      "hour": 8,
+      "x": 130,
+      "y": 46
+    },
+    {
+      "hour": 20,
+      "x": 125,
+      "y": 46
+    }
+  ],
+  "says": {
+    "default": "You are in triage. The emergency treatment room is across the north corridor. For a broken leg or skull fracture, the pharmacy sells supports.",
+    "returning": "Welcome back to triage. The main hall is through the doors on the east wall."
+  }
+}

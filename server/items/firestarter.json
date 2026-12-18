@@ -1,0 +1,19 @@
+{
+  "name": "firestarter",
+  "description": "A steel rod and a scraper on a loop of cord. Worn bright down one side.",
+  "class": "tool",
+  "weight": 0.1,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "use": {
+    "does": "light"
+  },
+  "lights": {},
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

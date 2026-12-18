@@ -1,0 +1,24 @@
+{
+  "name": "opened_water_bottle",
+  "description": "The seal is broken and the cap is off. But that doesn't mean you shouldn't put it back on when you're done with it.",
+  "class": "drink",
+  "weight": 0.55,
+  "flags": [
+    "throwable"
+  ],
+  "contains": [],
+  "holds": {
+    "stored_water": 50
+  },
+  "use": {
+    "does": "drink",
+    "consumes": "stored_water",
+    "amount": 1,
+    "thirst_restore": 80
+  },
+  "size": {
+    "across": 1,
+    "height": 0,
+    "material": "plastic"
+  }
+}

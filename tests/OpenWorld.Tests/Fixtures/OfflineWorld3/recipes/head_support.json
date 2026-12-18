@@ -1,0 +1,7 @@
+{
+  "recipe": "head_support",
+  "requires": {
+    "clay": 1,
+    "sack": 1
+  }
+}
