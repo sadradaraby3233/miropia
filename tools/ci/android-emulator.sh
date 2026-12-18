@@ -5,7 +5,19 @@ system_image='system-images;android-34;google_apis;x86_64'
 test -c /dev/kvm || { echo 'KVM is unavailable on this runner.' >&2; exit 1; }
 sudo setfacl -m "u:$USER:rw" /dev/kvm
 sdkmanager 'emulator' "$system_image"
-printf 'no\n' | avdmanager create avd --force --name miropia_ci --package "$system_image" --device 'pixel_4'
+export ANDROID_USER_HOME="${RUNNER_TEMP:-/tmp}/miropia-android-user"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+unset ANDROID_SDK_HOME
+mkdir -p "$ANDROID_AVD_HOME"
+avd_dir="$ANDROID_AVD_HOME/miropia_ci.avd"
+printf 'no\n' | avdmanager create avd --force --name miropia_ci --path "$avd_dir" --package "$system_image" --device 'pixel_4'
+test -f "$avd_dir/config.ini" || { echo 'avdmanager did not write the emulator config at the chosen path.' >&2; exit 1; }
+# Some SDK tools consult ANDROID_USER_HOME while the emulator consults
+# ANDROID_AVD_HOME. Put the pointer in the latter explicitly if needed.
+if [[ ! -f "$ANDROID_AVD_HOME/miropia_ci.ini" ]]; then
+  printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-34\n' "$avd_dir" > "$ANDROID_AVD_HOME/miropia_ci.ini"
+fi
+"$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx 'miropia_ci'
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_SERIAL=emulator-5554
 emulator_log="${RUNNER_TEMP:-/tmp}/miropia-ci-emulator.log"
@@ -15,11 +27,15 @@ emulator_pid=$!
 cleanup() {
   result=$?
   if [[ "$result" != 0 ]]; then tail -50 "$emulator_log" >&2; fi
-  timeout 6 adb emu kill || kill "$emulator_pid" || true
+  timeout 6 adb emu kill || { if kill -0 "$emulator_pid" 2>/dev/null; then kill "$emulator_pid"; fi; }
   wait "$emulator_pid" || true
 }
 trap cleanup EXIT
-timeout 120 adb wait-for-device
+for _ in {1..60}; do
+  kill -0 "$emulator_pid"
+  if timeout 3 adb get-state 2>/dev/null | grep -Fxq device; then break; fi
+  sleep 2
+done
 ready=0
 for _ in {1..75}; do
   if [[ "$(timeout 3 adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then ready=1; break; fi
