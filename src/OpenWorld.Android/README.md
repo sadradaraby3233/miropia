@@ -14,7 +14,7 @@ For an x64 emulator-only APK, add `-p:MiropiaAndroidRids=android-x64`. The defau
 
 ## Manual GitHub build
 
-The private repository's **Actions → Miropia Android build → Run workflow** checks a clean QA build for ARM64 and x86-64. Ordinary pushes do not start it. It uses a runner-local debug signature, not the development machine's key, and does not retain an APK artifact, create a release or deploy anything. The run summary records the size and SHA-256. A signature and package check do not prove a device launch.
+The repository's **Actions → Miropia Android build → Run workflow** checks a clean QA build for ARM64 and x86-64. Ordinary pushes do not start it. It uses a runner-local debug signature, not the development machine's key, and does not retain an APK artifact, create a release or deploy anything. The run summary records the size and SHA-256. A signature and package check do not prove a device launch.
 
 ## Play controls
 

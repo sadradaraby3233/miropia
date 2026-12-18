@@ -1,0 +1,33 @@
+name: Miropia Android play test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  play-test:
+    name: Exercise Android gameplay and the native emulator entry point
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-miropia-android
+      - name: Play-test gestures, inventory, book, and saved worlds over local game sessions
+        shell: bash
+        run: dotnet run --project tests/OpenWorld.Tests -c Release --disable-build-servers
+      - name: Build and verify the emulator APK
+        shell: bash
+        run: |
+          dotnet build src/OpenWorld.Android/OpenWorld.Android.csproj -t:Rebuild -c Release --disable-build-servers -m:1 \
+            -p:MiropiaAndroidRids=android-x64 '-p:ApplicationVersion=5' '-p:ApplicationDisplayVersion=1.1.0' \
+            "-p:AndroidSdkDirectory=$ANDROID_HOME" "-p:JavaSdkDirectory=$JAVA_HOME"
+          apk=src/OpenWorld.Android/bin/Release/net10.0-android/game.miropia.client-Signed.apk
+          python3 tools/verify-android-qa.py --abi x86_64 "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+      - name: Start a clean Android 14 emulator, install Miropia, and open offline play
+        shell: bash
+        run: bash tools/ci/android-emulator.sh src/OpenWorld.Android/bin/Release/net10.0-android/game.miropia.client-Signed.apk
