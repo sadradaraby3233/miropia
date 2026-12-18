@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Globalization;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -7,15 +7,17 @@ using System.Text.Json;
 
 namespace OpenWorld.Client;
 
-/// <summary>Reads the one authorized private distribution channel. The
-/// game never requests, reads, stores, or prints a GitHub credential.</summary>
+/// <summary>Checks the public Miropia channel without GitHub credentials.</summary>
 public static class ReleaseUpdates
 {
-    public const string Repository = "sadradaraby3233/openworld";
+    public const string Repository = "sadradaraby3233/miropia";
     public const string SetupName = "Miropia-Setup-win-x64.exe";
     private const long MaxInstallerSize = 1024L * 1024 * 1024;
     private const string MarkerName = "kaboomba-installed.txt";
     private const string Marker = "kaboomba-release-installer-v1";
+    private static readonly HttpClient Web = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false })
+    { Timeout = Timeout.InfiniteTimeSpan };
+    private enum FetchResult { Ok, NotFound, Unavailable }
 
     public sealed record Release(string Tag, long AssetId, long Size, string Sha256);
     public sealed record CheckResult(string Message, PreparedUpdate? Update = null);
@@ -27,8 +29,6 @@ public static class ReleaseUpdates
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return "Automatic installation is available for the Windows x64 installer.";
-        if (FindInstalledGh() is null)
-            return "Install GitHub CLI from its official Windows installer, then run gh auth login and sign in with an account that can read this private repository.";
         try
         {
             string path = Path.Combine(AppContext.BaseDirectory, MarkerName);
@@ -38,14 +38,6 @@ public static class ReleaseUpdates
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { return "The installed game could not be identified. No changes were made."; }
         return null;
-    }
-
-    private static string? FindInstalledGh()
-    {
-        // Do not execute a gh.exe from the game's working directory, PATH,
-        // a downloaded release field, or somewhere a portable game unpacks.
-        return new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) }
-            .Where(p => p.Length > 0).Select(p => Path.Combine(p, "GitHub CLI", "gh.exe")).FirstOrDefault(File.Exists);
     }
 
     public static bool IsStableVersion(string s, out Version version)
@@ -93,14 +85,14 @@ public static class ReleaseUpdates
     {
         string? blocker = InstallBlocker();
         if (blocker is not null) return new(blocker);
-        string gh = FindInstalledGh()!;
         string? staging = null;
         try
         {
             using var metadata = new MemoryStream();
-            if (!await Fetch(gh, $"repos/{Repository}/releases/latest", "application/vnd.github+json", metadata, 1024 * 1024,
-                TimeSpan.FromSeconds(18), cancel).ConfigureAwait(false))
-                return new("Couldn't check the private release. Check your internet connection and GitHub CLI sign-in, then try again.");
+            var status = await Fetch(new Uri($"https://api.github.com/repos/{Repository}/releases/latest"),
+                "application/vnd.github+json", metadata, 1024 * 1024, TimeSpan.FromSeconds(18), false, cancel).ConfigureAwait(false);
+            if (status == FetchResult.NotFound) return new("There is no newer verified Windows installer available.");
+            if (status != FetchResult.Ok) return new("Couldn't check the public release. Try again when GitHub is reachable.");
             metadata.Position = 0;
             using var document = await JsonDocument.ParseAsync(metadata, cancellationToken: cancel).ConfigureAwait(false);
             var release = SelectRelease(document.RootElement, InstalledVersion);
@@ -111,56 +103,58 @@ public static class ReleaseUpdates
             string path = Path.Combine(staging, SetupName);
             using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, useAsync: true))
             {
-                string id = release.AssetId.ToString(CultureInfo.InvariantCulture);
-                if (!await Fetch(gh, $"repos/{Repository}/releases/assets/{id}", "application/octet-stream", output,
-                    release.Size, TimeSpan.FromMinutes(10), cancel).ConfigureAwait(false) || !MatchesInstaller(output, release))
+                var asset = new Uri($"https://github.com/{Repository}/releases/download/{release.Tag}/{SetupName}");
+                if (await Fetch(asset, "application/octet-stream", output, release.Size, TimeSpan.FromMinutes(10), true, cancel)
+                    .ConfigureAwait(false) != FetchResult.Ok || !MatchesInstaller(output, release))
                     return new("The installer download could not be verified. Nothing was installed.");
             }
             var ready = new PreparedUpdate(path, release);
             staging = null;
             return new($"Update {release.Tag} verified. It can install when you exit.", ready);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or HttpRequestException or InvalidDataException)
         { return new("The update check could not finish. Your installed game was not changed."); }
         finally { if (staging is not null) DeleteStaging(staging); }
     }
 
-    private static async Task<bool> Fetch(string gh, string endpoint, string mediaType, Stream destination, long limit, TimeSpan timeout, CancellationToken cancel)
+    public static bool IsTrustedAssetRedirect(Uri uri) => uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps &&
+        uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.IdnHost is "github.com" or "release-assets.githubusercontent.com" or
+        "objects.githubusercontent.com" or "github-releases.githubusercontent.com";
+
+    private static async Task<FetchResult> Fetch(Uri uri, string mediaType, Stream destination, long limit,
+        TimeSpan timeout, bool assetRedirects, CancellationToken cancel)
     {
-        var info = new ProcessStartInfo(gh) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-        foreach (string arg in new[] { "api", "--hostname", "github.com", endpoint, "-H", "Accept: " + mediaType }) info.ArgumentList.Add(arg);
-        foreach (string key in new[] { "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_CONFIG_DIR", "GH_DEBUG", "GH_FORCE_TTY" }) info.Environment.Remove(key);
-        info.Environment["GH_PROMPT_DISABLED"] = "1";
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         deadline.CancelAfter(timeout);
-        using var process = Process.Start(info);
-        if (process is null) return false;
-        // Drain diagnostics without speaking them or putting credentials/URLs in a log.
-        var drain = process.StandardError.BaseStream.CopyToAsync(Stream.Null, deadline.Token);
-        try
+        for (int redirects = 0; redirects <= 4; redirects++)
         {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.UserAgent.ParseAdd("Miropia-Updater/1.0");
+            request.Headers.Accept.ParseAdd(mediaType);
+            using var response = await Web.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+                .ConfigureAwait(false);
+            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
+            {
+                if (!assetRedirects || response.Headers.Location is not { } location ||
+                    !Uri.TryCreate(uri, location, out Uri? next) || !IsTrustedAssetRedirect(next)) return FetchResult.Unavailable;
+                uri = next;
+                continue;
+            }
+            if (response.StatusCode == HttpStatusCode.NotFound) return FetchResult.NotFound;
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > limit) return FetchResult.Unavailable;
+            await using var wire = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
             byte[] buffer = new byte[65536];
             long received = 0;
-            Stream wire = process.StandardOutput.BaseStream;
             while (true)
             {
                 int count = await wire.ReadAsync(buffer, deadline.Token).ConfigureAwait(false);
-                if (count == 0) break;
+                if (count == 0) return FetchResult.Ok;
                 received += count;
-                if (received > limit) return false;
+                if (received > limit) return FetchResult.Unavailable;
                 await destination.WriteAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
             }
-            await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
-            await drain.ConfigureAwait(false);
-            return process.ExitCode == 0;
         }
-        finally
-        {
-            deadline.Cancel();
-            if (!process.HasExited)
-                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            try { await drain.ConfigureAwait(false); } catch (OperationCanceledException) { } catch (IOException) { }
-        }
+        return FetchResult.Unavailable;
     }
 
     private static void DeleteStaging(string dir)

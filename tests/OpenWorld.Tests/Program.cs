@@ -651,6 +651,12 @@ ReleaseUpdates.Release? ParseUpdate(string tag = "v1.0.10", string? digest = nul
     var data = JsonSerializer.SerializeToElement(new { tag_name = tag, draft, prerelease, assets = duplicate ? new[] { asset, asset } : new[] { asset } });
     return ReleaseUpdates.SelectRelease(data, "1.0.9");
 }
+Check(ReleaseUpdates.Repository == "sadradaraby3233/miropia", "updates: Windows follows the public Miropia channel");
+Check(ReleaseUpdates.IsTrustedAssetRedirect(new Uri("https://release-assets.githubusercontent.com/release")) &&
+      !ReleaseUpdates.IsTrustedAssetRedirect(new Uri("http://release-assets.githubusercontent.com/release")) &&
+      !ReleaseUpdates.IsTrustedAssetRedirect(new Uri("https://release-assets.githubusercontent.com.example.invalid/release")) &&
+      !ReleaseUpdates.IsTrustedAssetRedirect(new Uri("https://github.com:444/release")),
+    "updates: redirect policy permits HTTPS GitHub assets only");
 Check(ReleaseUpdates.SetupName == "Miropia-Setup-win-x64.exe", "updates: Miropia setup artifact name is stable");
 Check(ParseUpdate() is { AssetId: 123, Tag: "v1.0.10" }, "updates: a newer stable release is selected numerically by official asset ID");
 Check(ParseUpdate("v1.0.9") is null && ParseUpdate("v0.9.0") is null && ParseUpdate("v2.0.0-preview.1") is null &&
@@ -1958,20 +1964,32 @@ Check(propGame.Items.ById(tripProp.Id) is null && propWalker.Carrying.CountOf("b
 LooseItem? testBalanceBall = null;
 long StepOntoTestBall(int x)
 {
-    propGame.TeleportPlayer(propWalker, x, 2, 0); propWalker.FacingDouble = 0;
-    if (testBalanceBall is not null) propGame.Items.Remove(testBalanceBall);
-    testBalanceBall = propGame.Items.Place("ball", x, 5, 0);
-    propLink.DrainIncoming();
-    for (int i = 0; i < 30; i++)
+    // The exact contact frame differs across Jolt's native platform builds.
+    // Use real straight approaches with three run-up lengths, not one fixed step phase.
+    var misses = new List<string>();
+    for (int start = 2; start >= 0; start--)
     {
-        propLink.SendPacket(Packets.Make(Protocol.Move, ("forward", 1)), Protocol.ChannelIntent);
-        propLink.Pump(3);
-        foreach (string packet in propLink.DrainIncoming())
+        propGame.TeleportPlayer(propWalker, x, start, 0);
+        propWalker.FacingDouble = 0;
+        if (testBalanceBall is not null) propGame.Items.Remove(testBalanceBall);
+        testBalanceBall = propGame.Items.Place("ball", x, 5, 0);
+        propLink.DrainIncoming();
+        int topZ = propWalker.Z;
+        for (int i = 0; i < 48; i++)
         {
-            using var doc = JsonDocument.Parse(packet);
-            if (Packets.Str(doc.RootElement, "outcome") == "start") return (long)Packets.Num(doc.RootElement, "id");
+            propLink.SendPacket(Packets.Make(Protocol.Move, ("forward", 1)), Protocol.ChannelIntent);
+            propLink.Pump(3);
+            topZ = Math.Max(topZ, propWalker.Z);
+            foreach (string packet in propLink.DrainIncoming())
+            {
+                using var doc = JsonDocument.Parse(packet);
+                if (Packets.Str(doc.RootElement, "outcome") == "start") return (long)Packets.Num(doc.RootElement, "id");
+            }
         }
+        var ball = propGame.Physics.GetLooseBody(testBalanceBall.Id);
+        misses.Add($"start={start} walker={propWalker.FX:F2},{propWalker.FY:F2} maxTileZ={topZ} ball={ball.X:F2},{ball.Y:F2},{ball.Z:F2}");
     }
+    Console.WriteLine("Ball balance contact diagnostics: " + string.Join("; ", misses));
     return 0;
 }
 void TestBalanceTap(long id, string arrow) => propLink.SendPacket(Packets.Make(Protocol.BalanceTap, ("id", id), ("arrow", arrow)), Protocol.ChannelEvent);

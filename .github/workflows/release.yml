@@ -1,9 +1,12 @@
-name: Miropia release
+name: Miropia prepare Windows release installer
 
 on:
-  push:
-    tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: Windows release installer version (major.minor.patch)
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -36,13 +39,11 @@ jobs:
           dotnet-version: 8.0.x
       - name: Publish the Windows client and stage game data
         shell: pwsh
+        env:
+          MIROPIA_RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$') { throw 'This is not a stable release tag.' }
-            $version = $env:GITHUB_REF_NAME.Substring(1)
-          } else {
-            $version = '0.0.0'
-          }
+          $version = $env:MIROPIA_RELEASE_VERSION
+          if ($version -cnotmatch '^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$') { throw 'Invalid installer version.' }
           "KABOOMBA_VERSION=$version" >> $env:GITHUB_ENV
           ./installer/stage-windows.ps1 -Version $version
       - name: Install the pinned Inno Setup compiler
@@ -78,26 +79,4 @@ jobs:
           name: miropia-windows-setup
           path: release-output/Miropia-Setup-win-x64.exe
           if-no-files-found: error
-
-  publish:
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    needs: windows
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: miropia-windows-setup
-          path: release-output
-      - name: Publish to the existing private GitHub repo
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]; then exit 1; fi
-          cd release-output
-          sha256sum Miropia-Setup-win-x64.exe > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" Miropia-Setup-win-x64.exe SHA256SUMS.txt --verify-tag --latest \
-            --title "Miropia $GITHUB_REF_NAME" \
-            --notes 'Windows x64 installer. Run it once, then use Updates in the main menu. For this private release channel, install and sign in to the official GitHub CLI on your PC. Local saves and settings are kept.'
+          retention-days: 1
