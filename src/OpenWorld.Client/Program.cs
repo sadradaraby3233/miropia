@@ -37,6 +37,9 @@ void TraceWindow(string stage)
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
 }
 
+if (!string.IsNullOrEmpty(startupTrace) && OperatingSystem.IsWindows())
+    TraceWindow(WindowsStartupError.HasConsole ? "console-attached" : "no-console-attached");
+
 SdlDesktopInput? sdlInput = null;
 if (noConsole || args.Contains("--sdl-window"))
 {

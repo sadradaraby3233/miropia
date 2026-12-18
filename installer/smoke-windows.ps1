@@ -46,6 +46,7 @@ try {
   }
   if ($window -eq [IntPtr]::Zero) { throw 'The installed game did not reach its title menu in an SDL window.' }
   if ('audio-backend=openal' -notin (Get-Content -LiteralPath $trace)) { throw 'The bundled OpenAL backend was not selected.' }
+  if ('no-console-attached' -notin (Get-Content -LiteralPath $trace)) { throw 'The installed game attached a console.' }
   if (![MiropiaSmokeWin32]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw 'Windows rejected posting WM_CLOSE.' }
   if (!$player.WaitForExit(10000)) { throw 'The SDL game did not exit after Windows accepted WM_CLOSE.' }
   if ('window-close-handled' -notin (Get-Content -LiteralPath $trace)) { throw 'The SDL game shut down without confirming window-close handling.' }

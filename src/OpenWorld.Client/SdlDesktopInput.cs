@@ -15,14 +15,14 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         KeyDown = 0x300, KeyUp = 0x301, TextInput = 0x303,
         MouseMove = 0x400, MouseDown = 0x401, MouseUp = 0x402,
         FingerDown = 0x700, FingerUp = 0x701, FingerMove = 0x702;
-    private const byte Expose = 3, Resized = 5, SizeChanged = 6, FocusLost = 13, Close = 14;
+    private const byte Expose = 3, Resized = 5, SizeChanged = 6, FocusGained = 12, FocusLost = 13, Close = 14;
     private const int ScancodeMask = 1 << 30;
     private const int Centered = 0x2fff0000;
     private readonly Queue<DesktopKeyEvent> _pending = new();
     private readonly uint _windowId;
     private nint _window, _renderer;
     private SdlTouchBoard? _board;
-    private bool _video;
+    private bool _video, _focused;
     private ushort _modifiers;
     public Action? ToggleKeyboardSounds { get; set; }
 
@@ -41,7 +41,12 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         catch { Dispose(); throw; }
     }
 
-    internal void Show() => Native.ShowWindow(_window);
+    internal void Show()
+    {
+        Native.ShowWindow(_window);
+        Native.RaiseWindow(_window); // Request keyboard focus once, at launch.
+        _focused = Native.GetKeyboardFocus() == _window;
+    }
 
     public bool TryRead(out DesktopKeyEvent input)
     {
@@ -124,10 +129,17 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
             if (e.Type == WindowEvent)
             {
                 if (e.WindowKind == Close) throw new SdlWindowClosedException();
-                if (e.WindowKind == FocusLost) { _pending.Clear(); _modifiers = 0; _board?.CancelContacts(); }
+                if (e.WindowKind == FocusGained) _focused = true;
+                if (e.WindowKind == FocusLost)
+                {
+                    _focused = false;
+                    _pending.Clear();
+                    _modifiers = 0;
+                    _board?.CancelContacts();
+                }
                 if (e.WindowKind is Expose or Resized or SizeChanged) _board?.Redraw();
             }
-            else if (e.Type is KeyDown or KeyUp)
+            else if (_focused && (e.Type is KeyDown or KeyUp))
             {
                 _modifiers = e.Modifiers;
                 if (e.Type == KeyUp || MapKeyDown(e.KeyCode, _modifiers) is not { } command) continue;
@@ -135,7 +147,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
                 { if (e.Repeat == 0) toggle(); }
                 else if (_pending.Count < 128) _pending.Enqueue(command);
             }
-            else if (e.Type == TextInput)
+            else if (_focused && e.Type == TextInput)
             {
                 foreach (char c in e.GetText())
                     if (_pending.Count < 128 && MapText(c, _modifiers) is { } text) _pending.Enqueue(text);
@@ -248,6 +260,8 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         [DllImport(Lib, EntryPoint = "SDL_QuitSubSystem", CallingConvention = CallingConvention.Cdecl)] internal static extern void QuitSubSystem(uint flags);
         [DllImport(Lib, EntryPoint = "SDL_CreateWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern nint CreateWindow([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int x, int y, int width, int height, uint flags);
         [DllImport(Lib, EntryPoint = "SDL_ShowWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern void ShowWindow(nint window);
+        [DllImport(Lib, EntryPoint = "SDL_RaiseWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern void RaiseWindow(nint window);
+        [DllImport(Lib, EntryPoint = "SDL_GetKeyboardFocus", CallingConvention = CallingConvention.Cdecl)] internal static extern nint GetKeyboardFocus();
         [DllImport(Lib, EntryPoint = "SDL_DestroyWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern void DestroyWindow(nint window);
         [DllImport(Lib, EntryPoint = "SDL_GetWindowID", CallingConvention = CallingConvention.Cdecl)] internal static extern uint GetWindowId(nint window);
         [DllImport(Lib, EntryPoint = "SDL_StartTextInput", CallingConvention = CallingConvention.Cdecl)] internal static extern void StartTextInput();

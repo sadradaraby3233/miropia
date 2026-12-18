@@ -8,6 +8,11 @@
     <Nullable>enable</Nullable>
     <LangVersion>12</LangVersion>
   </PropertyGroup>
+  <!-- Windows players normally launch the same GUI app from source or Setup.
+       The terminal host remains an explicit developer-only override. -->
+  <PropertyGroup Condition="'$(MiropiaWindowsWindow)' == '' And ($([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And '$(OS)' == 'Windows_NT'))">
+    <MiropiaWindowsWindow>true</MiropiaWindowsWindow>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(MiropiaWindowsWindow)' == 'true'">
     <OutputType>WinExe</OutputType>
     <DefineConstants>$(DefineConstants);MIROPIA_WINDOWS_WINDOW</DefineConstants>

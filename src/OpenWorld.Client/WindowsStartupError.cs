@@ -9,6 +9,10 @@ namespace OpenWorld.Client;
 internal static class WindowsStartupError
 {
     internal static void Show(string title, string message) => MessageBoxW(0, message, title, 0x10);
+    internal static bool HasConsole => GetConsoleWindow() != 0;
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern nint GetConsoleWindow();
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int MessageBoxW(nint owner, string text, string title, uint flags);
 }
