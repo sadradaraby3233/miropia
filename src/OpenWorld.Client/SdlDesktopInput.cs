@@ -32,7 +32,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         _video = true;
         try
         {
-            _window = Native.CreateWindow(title, Centered, Centered, 820, 460, 0x4 | 0x20);
+            _window = Native.CreateWindow(title, Centered, Centered, 820, 460, 0x8 | 0x20);
             if (_window == 0) throw new InvalidOperationException(Native.Error());
             _windowId = Native.GetWindowId(_window);
             Native.SetWindowMinimumSize(_window, 520, 300);
@@ -40,6 +40,8 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         }
         catch { Dispose(); throw; }
     }
+
+    internal void Show() => Native.ShowWindow(_window);
 
     public bool TryRead(out DesktopKeyEvent input)
     {
@@ -245,6 +247,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         [DllImport(Lib, EntryPoint = "SDL_InitSubSystem", CallingConvention = CallingConvention.Cdecl)] internal static extern int InitSubSystem(uint flags);
         [DllImport(Lib, EntryPoint = "SDL_QuitSubSystem", CallingConvention = CallingConvention.Cdecl)] internal static extern void QuitSubSystem(uint flags);
         [DllImport(Lib, EntryPoint = "SDL_CreateWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern nint CreateWindow([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int x, int y, int width, int height, uint flags);
+        [DllImport(Lib, EntryPoint = "SDL_ShowWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern void ShowWindow(nint window);
         [DllImport(Lib, EntryPoint = "SDL_DestroyWindow", CallingConvention = CallingConvention.Cdecl)] internal static extern void DestroyWindow(nint window);
         [DllImport(Lib, EntryPoint = "SDL_GetWindowID", CallingConvention = CallingConvention.Cdecl)] internal static extern uint GetWindowId(nint window);
         [DllImport(Lib, EntryPoint = "SDL_StartTextInput", CallingConvention = CallingConvention.Cdecl)] internal static extern void StartTextInput();

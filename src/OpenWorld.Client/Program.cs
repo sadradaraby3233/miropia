@@ -29,13 +29,22 @@ if (!noConsole && !Console.IsOutputRedirected)
     catch (Exception ex) when (ex is IOException or PlatformNotSupportedException) { }
 }
 
+string? startupTrace = Environment.GetEnvironmentVariable("MIROPIA_QA_WINDOW_TRACE");
+void TraceWindow(string stage)
+{
+    if (string.IsNullOrEmpty(startupTrace)) return;
+    try { File.AppendAllText(startupTrace, stage + Environment.NewLine); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+}
+
 SdlDesktopInput? sdlInput = null;
 if (noConsole || args.Contains("--sdl-window"))
 {
-    try { sdlInput = new SdlDesktopInput(GameBrand.Title); }
+    try { sdlInput = new SdlDesktopInput(GameBrand.Title); TraceWindow("sdl-created"); }
     catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or BadImageFormatException
         or EntryPointNotFoundException or TypeInitializationException)
     {
+        TraceWindow("sdl-startup-error");
         string error = "The SDL game window could not open: " + ex.GetBaseException().Message;
         if (noConsole && OperatingSystem.IsWindows()) WindowsStartupError.Show(GameBrand.Title, error);
         else Console.Error.WriteLine(error);
@@ -49,11 +58,13 @@ bool textOnly = !noConsole && args.Contains("--text");
 ISpeechSink sink = DesktopSpeechRouting.Select(noConsole ? [] : args,
     () => PrismSpeechSink.CreateDefault(noConsole ? null : Console.WriteLine), new ConsoleSpeechSink());
 using var ownedSpeech = sink as IDisposable;
+TraceWindow("speech-initialized");
 var speech = new SpeechOutput(sink);
 var input = new InputModeStack();
 var screens = new Screens(speech, desktopInput);
 var settings = new SettingsStore();
 settings.Load(AppContext.BaseDirectory);
+TraceWindow("settings-loaded");
 if (settings.KeyMismatch)
     speech.Say("Your saved settings could not be opened with this key, so defaults are in use and nothing was overwritten.", SpeechPriority.Critical);
 if (settings.ImportedLegacy)
@@ -95,6 +106,7 @@ if (stereo is { Available: true })
         (soundsRoot.Length == 0 ? " Stereo output requires loose Ogg Vorbis or WAV sound files." : ""));
 else if (stereo is not null)
     Console.WriteLine($"FMOD and stereo sound are unavailable ({stereo.UnavailableReason}); speech is still enabled.");
+TraceWindow("audio-initialized");
 var mixers = new MixerBank();
 mixers.SetVolume(MixerCategory.Master, settings.VolumeMaster);
 mixers.SetVolume(MixerCategory.Music, settings.VolumeMusic);
@@ -123,6 +135,7 @@ string RunMenu(string intro, (string Text, string Id)[] items, bool pollUpdate =
     m.Reset(intro);
     foreach (var (text, id) in items) m.Add(text, id);
     m.AnnounceIntro();
+    if (mainMenu) TraceWindow("title-ready");
     try
     {
         while (true)
@@ -312,8 +325,13 @@ void UpdateMenu()
 }
 
 if (settings.AutomaticUpdates) StartUpdate(manual: false);
-try { RunTitle(); }
-catch (SdlWindowClosedException) { ExitClient(announceInstallerError: false); }
+try { sdlInput?.Show(); RunTitle(); }
+catch (SdlWindowClosedException)
+{
+    TraceWindow("window-close-received");
+    ExitClient(announceInstallerError: false);
+    TraceWindow("window-close-handled");
+}
 
 void ExitClient(bool announceInstallerError)
 {

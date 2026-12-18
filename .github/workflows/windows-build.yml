@@ -61,26 +61,31 @@ jobs:
               [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
           }
           '@
+          $trace = Join-Path $env:RUNNER_TEMP 'miropia-sdl-startup.trace'
+          $env:MIROPIA_QA_WINDOW_TRACE = $trace
           $player = Start-Process -FilePath "$target/OpenWorld.Client.exe" -WorkingDirectory $target -PassThru
           try {
             $window = [IntPtr]::Zero
-            for ($i=0; $i -lt 60; $i++) {
+            for ($i=0; $i -lt 120; $i++) {
               Start-Sleep -Milliseconds 250
               $player.Refresh()
               if ($player.HasExited) { throw 'SDL game exited before opening its window.' }
+              if (!(Test-Path -LiteralPath $trace) -or ('title-ready' -notin (Get-Content -LiteralPath $trace))) { continue }
               $candidate = $player.MainWindowHandle
               if ($candidate -eq [IntPtr]::Zero) { continue }
               $class = [Text.StringBuilder]::new(256)
               [void][MiropiaSmokeWin32]::GetClassName($candidate, $class, $class.Capacity)
               if ($class.ToString() -eq 'SDL_app') { $window = $candidate; break }
             }
-            if ($window -eq [IntPtr]::Zero) { throw 'Did not find the installed SDL game window.' }
-            if (![MiropiaSmokeWin32]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or !$player.WaitForExit(10000)) {
-              throw 'The SDL game did not close from its window.'
-            }
+            if ($window -eq [IntPtr]::Zero) { throw 'The installed game did not reach its title menu in an SDL window.' }
+            if (![MiropiaSmokeWin32]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw 'Windows rejected posting WM_CLOSE.' }
+            if (!$player.WaitForExit(10000)) { throw 'The SDL game did not exit after Windows accepted WM_CLOSE.' }
+            if ('window-close-handled' -notin (Get-Content -LiteralPath $trace)) { throw 'The SDL game shut down without confirming window-close handling.' }
             if ($player.ExitCode -ne 0) { throw 'The SDL game exited with an error.' }
           } finally {
+            if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace }
             if (!$player.HasExited) { Stop-Process -Id $player.Id -Force }
+            Remove-Item Env:MIROPIA_QA_WINDOW_TRACE
           }
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "Built, test-installed, and opened/closed the SDL window on Windows x64 $env:QA_WINDOWS_VERSION. SHA-256: $hash. No installer was uploaded or released." >> $env:GITHUB_STEP_SUMMARY
