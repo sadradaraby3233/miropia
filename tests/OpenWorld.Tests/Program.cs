@@ -422,6 +422,21 @@ worldAudio.SetLoop(endedSound, -20);
 Eq(0.0, audioDevice.StartedSounds[0].Voice.VolumeDb, "audio device: finished voice released from world registry");
 Check(worldAudio.Playing(liveLoop), "audio device: pumping keeps live loops");
 
+// Own sound must remain centered for its entire lifetime, including after
+// the next server position/facing snapshot. World sources keep their place.
+var ownCueOutput = new RecordingAudioBackend();
+var ownCueWorld = new WorldAudio(lib, ownCueOutput, new MixerBank());
+ownCueWorld.SetListener(4, 4, 0, 0);
+ownCueWorld.PlayHere("tiles/carpet");
+ownCueWorld.PlayAt("tiles/carpet", 4, 4, 0);
+ownCueWorld.SetListener(5, 6, 0, 90);
+var bodyCue = ownCueOutput.StartedSounds[0].Voice;
+var tileCue = ownCueOutput.StartedSounds[1].Voice;
+Check(bodyCue.Pan == 0 && bodyCue.GainDb == 0 && bodyCue.CutoffHz == Spatializer.MaxCutoffHz,
+    "self sound: a footstep stays centered when the listener moves and turns");
+Check(Math.Abs(tileCue.Pan) > 0.1 && tileCue.SourcePosition == (2.0, 2.0, 0.0),
+    "self sound: a sound from someone else's tile stays positional");
+
 // --- Map ambience arrives over the same game protocol online and offline. ---
 var ambientBackend = new RecordingAudioBackend();
 var ambientGame = new GameServer();
@@ -1134,8 +1149,8 @@ using (var networkLink = new NetGameLink("127.0.0.1", (ushort)host.Port))
     {
         using var doc = JsonDocument.Parse(packet);
         return Packets.Str(doc.RootElement, "action") == Protocol.Heard &&
-               Packets.Str(doc.RootElement, "sound") == "player/jump";
-    })), "UDP: peer zero receives ordinary positional audio including its own jump");
+               Packets.Str(doc.RootElement, "sound") == "player/jump" && Packets.Bool(doc.RootElement, "self");
+    })), "UDP: peer zero receives its own jump as centered audio");
     const int ordinaryPings = 300;
     for (int i = 1; i <= ordinaryPings; i++) networkLink.SendPacket(Packets.Make(Protocol.Ping, ("t", i)));
     var replies = new HashSet<int>();
@@ -1760,6 +1775,46 @@ Check(walker2.Y == 4, $"people: another player stops you like a wall (y {walker2
 Check(!playerLog.Contains("\"blocked\":true", StringComparison.Ordinal) && playerLog.Contains("walls/standard", StringComparison.Ordinal),
       "people: a player bump sounds but is not spoken");
 Check(walker2.Health == healthBeforePeople, "people: bumping people does not hurt");
+
+// Owner and observer hear the same physical action differently: a late
+// packet is centered only for the actor and positional for the observer.
+moveGame.TeleportPlayer(walker2, 4, 4, 0);
+moveGame.TeleportPlayer(bystander, 8, 10, 0);
+moveLink.DrainIncoming(); moveLink2.DrainIncoming();
+moveGame.Items.Place("wood", walker2.X, walker2.Y, walker2.Z);
+moveLink.SendPacket(Packets.Make(Protocol.Pickup), Protocol.ChannelEvent);
+moveLink.SendPacket(Packets.Make(Protocol.Jump), Protocol.ChannelEvent);
+moveLink.Pump(100); moveLink2.Pump(0);
+string[] ownMessages = moveLink.DrainIncoming().ToArray(), observerMessages = moveLink2.DrainIncoming().ToArray();
+static string? HeardPacket(IEnumerable<string> messages, string name, bool self)
+{
+    foreach (string packet in messages)
+    {
+        using var doc = JsonDocument.Parse(packet);
+        var r = doc.RootElement;
+        if (Packets.Str(r, "action") == Protocol.Heard && Packets.Str(r, "sound") == name && Packets.Bool(r, "self") == self)
+            return packet;
+    }
+    return null;
+}
+foreach (string cue in new[] { "items/get/wood", "player/jump", "tiles/concrete/land" })
+    Check(HeardPacket(ownMessages, cue, true) is not null && HeardPacket(observerMessages, cue, false) is not null,
+        $"self sound: {cue} is centered only for the actor");
+var packetCueLibrary = new SoundLibrary();
+packetCueLibrary.AddPackEntry("player/jump.ogg");
+var packetCueOutput = new RecordingAudioBackend();
+var packetCueWorld = new WorldAudio(packetCueLibrary, packetCueOutput, new MixerBank());
+var packetCueSession = new GameSession(moveLink, speech, packetCueWorld, new Screens(speech));
+packetCueWorld.SetListener(5, 6, 0, 0);
+if (HeardPacket(ownMessages, "player/jump", true) is { } personalJump &&
+    HeardPacket(observerMessages, "player/jump", false) is { } positionalJump)
+{
+    packetCueSession.HandlePacket(personalJump);
+    packetCueSession.HandlePacket(positionalJump);
+    Check(packetCueOutput.StartedSounds.Count == 2 && packetCueOutput.StartedSounds[0].Voice.Pan == 0 &&
+          Math.Abs(packetCueOutput.StartedSounds[1].Voice.Pan) > 0.1,
+        "self sound: client ignores stale coordinates only for its own cue");
+}
 moveLink2.Close();
 
 // NPC schedules cannot step into a standing player.

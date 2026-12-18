@@ -79,12 +79,12 @@ public sealed partial class GameServer
                 p.BalanceDownUntil = _tick + DownAfterBallTicks;
                 ReleaseCarriedPatient(p);
                 if (Physics.CharacterExists(p.CharacterHandle)) { Physics.RemoveCharacter(p.CharacterHandle); p.CharacterHandle = -1; }
-                HeardAt("player/fall", p.X, p.Y, p.Z);
+                HeardFromPlayer(p, "player/fall");
             }
             if (p.BalanceDownUntil != 0 && _tick >= p.BalanceDownUntil)
             {
                 p.BalanceDownUntil = 0;
-                HeardAt("player/stand", p.X, p.Y, p.Z);
+                HeardFromPlayer(p, "player/stand");
                 Notice(p, "You get back up.");
             }
         }

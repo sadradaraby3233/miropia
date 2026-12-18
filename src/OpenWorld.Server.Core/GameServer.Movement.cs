@@ -162,7 +162,7 @@ public sealed partial class GameServer
                     p.Airborne = true; p.Vz = 0; p.AirZ = p.Z; p.PeakZ = p.Z;
                     Physics.RemoveCharacter(p.CharacterHandle); p.CharacterHandle = -1;
                     BeginMomentumFall(p, heading, Math.Max(p.MoveSpeed, 0.5), 0.0, floorHere);
-                    HeardAt("player/fall", p.X, p.Y, p.Z);
+                    HeardFromPlayer(p, "player/fall");
                     p.MoveSpeed = 0; p.MoveIntentUntil = 0; p.UngroundedTicks = 0;
                     continue;
                 }

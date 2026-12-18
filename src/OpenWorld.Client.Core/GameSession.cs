@@ -286,11 +286,15 @@ public sealed partial class GameSession : IDisposable
                     _lastX = X; _lastY = Y; // own footsteps are local at intent time (aidocks/05)
                     break;
                 case Protocol.Heard:
-                    _audio.PlayAt(Packets.Str(r, "sound"), (int)Packets.Num(r, "x"), (int)Packets.Num(r, "y"), (int)Packets.Num(r, "z"),
-                                  volumeDb: Math.Clamp(Packets.Num(r, "volume_db"), -60, 6),
-                                  pitchPercent: Packets.Has(r, "pitch") ? Math.Clamp(Packets.Num(r, "pitch"), 40, 180) : 100,
-                                  blockage: Packets.Num(r, "blocked"));
+                {
+                    string sound = Packets.Str(r, "sound");
+                    double volumeDb = Math.Clamp(Packets.Num(r, "volume_db"), -60, 6);
+                    double pitch = Packets.Has(r, "pitch") ? Math.Clamp(Packets.Num(r, "pitch"), 40, 180) : 100;
+                    if (Packets.Bool(r, "self")) _audio.PlayOwn(sound, volumeDb, pitch);
+                    else _audio.PlayAt(sound, (int)Packets.Num(r, "x"), (int)Packets.Num(r, "y"), (int)Packets.Num(r, "z"),
+                        volumeDb: volumeDb, pitchPercent: pitch, blockage: Packets.Num(r, "blocked"));
                     break;
+                }
                 case Protocol.Said:
                     _speech.Say($"{Packets.Str(r, "who")} says: {Packets.Str(r, "text")}", SpeechPriority.Response);
                     break;
@@ -799,7 +803,7 @@ public sealed partial class GameSession : IDisposable
         // Keep first-step feedback immediate, but a keyboard's repeated
         // packets must not sound like a separate footstep every repeat.
         if (touch || _footstepCadence.ShouldPlay(Environment.TickCount64, running))
-            _audio.PlayHere("tiles/" + Surface);
+            _audio.PlayOwn("tiles/" + Surface);
         _link.SendPacket(Packets.Make(Protocol.Move, ("forward", forward), ("strafe", strafe), ("running", running), ("tap", true), ("touch", touch)), touch ? Protocol.ChannelEvent : Protocol.ChannelIntent);
     }
 

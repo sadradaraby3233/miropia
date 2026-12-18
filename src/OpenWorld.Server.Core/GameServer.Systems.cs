@@ -101,7 +101,7 @@ public sealed partial class GameServer
         if (Items.KindOf(item) is { } takenKind && takenKind.Has("containing")) EnsureContainer(p, hand, item);
         p.NeedsSave = true;
         SendHands(p, $"You take out {Items.DisplayOf(item)} into your {(hand == 0 ? "left" : "right")} hand.");
-        HeardAt("items/draw/" + item, p.X, p.Y, p.Z);
+        HeardFromPlayer(p, "items/draw/" + item);
     }
 
     private void DoHand(ConnectedPlayer p, JsonElement root)
@@ -559,7 +559,7 @@ public sealed partial class GameServer
         if (_tick - p.LastWhistleTick >= 42)
         {
             p.LastWhistleTick = _tick;
-            HeardAt("items/use/whistle", p.X, p.Y, p.Z);
+            HeardFromPlayer(p, "items/use/whistle");
             CallNearbyDog(p);
         }
         return true;
@@ -581,7 +581,7 @@ public sealed partial class GameServer
             p.NeedsSave = true;
             bool drink = kind.UseDoes == "drink";
             SendHands(p, drink ? "You drink." : "You eat.");
-            HeardAt(drink ? "player/drink" : "player/eat", p.X, p.Y, p.Z);
+            HeardFromPlayer(p, drink ? "player/drink" : "player/eat");
             return true;
         }
         return false;
@@ -1265,7 +1265,7 @@ public sealed partial class GameServer
         if (touch)
         {
             BeginTouchJump(p);
-            HeardAt("player/jump", p.X, p.Y, p.Z);
+            HeardFromPlayer(p, "player/jump");
             return;
         }
         if (Physics.CharacterExists(p.CharacterHandle)) { Physics.RemoveCharacter(p.CharacterHandle); p.CharacterHandle = -1; }
@@ -1273,7 +1273,7 @@ public sealed partial class GameServer
         // comes down where it went up.
         if (intendingNow(p) && p.MoveSpeed > 0.3)
             BeginMomentumFall(p, p.MoveHeading, p.MoveSpeed, 4.0, p.Z);
-        HeardAt("player/jump", p.X, p.Y, p.Z);
+        HeardFromPlayer(p, "player/jump");
     }
 
     /// <summary>Momentum through the air is simulated, not marched: the
@@ -1321,7 +1321,7 @@ public sealed partial class GameServer
 
     private void FinishJumpLanding(ConnectedPlayer p, double landingSpeed)
     {
-        HeardAt($"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land", p.X, p.Y, p.Z);
+        HeardFromPlayer(p, $"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land");
         // gs_body, verbatim constants: safe to 6 m/s, then 80
         // health per m/s over, and the leg breaks at 9 m/s.
         if (landingSpeed > 6.0)
@@ -1350,10 +1350,10 @@ public sealed partial class GameServer
         p.LastStepTick = _tick;
         int want = p.Z + (Bool(root, "up") ? 1 : -1);
         int newZ = Math.Clamp(want, stair.MinZ, stair.MaxZ);
-        if (newZ == p.Z) { HeardAt($"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land", p.X, p.Y, p.Z); return; }
+        if (newZ == p.Z) { HeardFromPlayer(p, $"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land"); return; }
         p.Z = newZ;
         p.NeedsSave = true;
-        HeardAt($"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land", p.X, p.Y, p.Z);
+        HeardFromPlayer(p, $"tiles/{World.SurfaceAt(p.X, p.Y, p.Z)}/land");
         SendState(p);
     }
 

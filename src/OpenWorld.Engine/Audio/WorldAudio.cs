@@ -156,15 +156,15 @@ public sealed class WorldAudio
         Start(logical, new VoiceState { Voice = null!, Logical = logical, X = xMetres, Y = yMetres, Z = zMetres,
                                         BaseVolumeDb = volumeDb, PitchPercent = pitchPercent, Blockage = blockage }, loop: false);
 
-    /// <summary>A sound at the listener (own footsteps and the like).</summary>
-    public int PlayHere(string logical, double volumeDb = 0.0) =>
-        PlayAt(logical, _listener.X, _listener.Y, _listener.Z, volumeDb);
+    /// <summary>A listener-centered cue, not a sound left at an old world tile.</summary>
+    public int PlayHere(string logical, double volumeDb = 0.0) => PlayOwn(logical, volumeDb);
 
     /// <summary>Own body / interface: no position, optional pan and pitch.</summary>
     public int PlayUi(string logical, double volumeDb = 0.0, double pan = 0.0, double pitchPercent = 100.0) =>
         Start(logical, new VoiceState { Voice = null!, Logical = logical, Stationary = true,
                                         BaseVolumeDb = volumeDb, PitchPercent = pitchPercent, Pan = pan }, loop: false);
-    public int PlayOwn(string logical, double volumeDb = 0.0) => PlayUi(logical, volumeDb);
+    public int PlayOwn(string logical, double volumeDb = 0.0, double pitchPercent = 100.0) =>
+        PlayUi(logical, volumeDb, pitchPercent: pitchPercent);
 
     /// <summary>A loop at a point, or filling a box (ranges in world units
     /// on each side of the centre).</summary>

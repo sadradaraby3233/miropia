@@ -329,15 +329,22 @@ public sealed partial class GameServer
         }
     }
 
-    private void HeardAt(string logical, int x, int y, int z, ulong? except = null, double volumeDb = 0, double pitch = 100)
+    // The actor hears personal feedback centered. Nearby players still hear
+    // the original world location, and physical world impacts stay positional.
+    private void HeardFromPlayer(ConnectedPlayer actor, string logical) =>
+        HeardAt(logical, actor.X, actor.Y, actor.Z, origin: actor.PeerId);
+
+    private void HeardAt(string logical, int x, int y, int z, ulong? except = null, double volumeDb = 0, double pitch = 100,
+        ulong? origin = null)
     {
         foreach (ConnectedPlayer p in _peers.Values)
         {
             if (!p.Playing || p.PeerId == except) continue;
-            if (!p.Within(x, y, (int)HearingRangeUnits)) continue;
-            double blocked = World.BlockageBetween(p.X, p.Y, p.Z, x, y, z);
+            bool self = p.PeerId == origin;
+            if (!self && !p.Within(x, y, (int)HearingRangeUnits)) continue;
+            double blocked = self ? 0 : World.BlockageBetween(p.X, p.Y, p.Z, x, y, z);
             Send(p.PeerId, Packet(Protocol.Heard, ("sound", logical), ("x", x), ("y", y), ("z", z), ("blocked", blocked),
-                ("volume_db", volumeDb), ("pitch", pitch)), Protocol.ChannelEvent);
+                ("volume_db", volumeDb), ("pitch", pitch), ("self", self)), Protocol.ChannelEvent);
         }
     }
 
@@ -660,7 +667,7 @@ public sealed partial class GameServer
         p.Carrying.Add(resource);
         p.NeedsSave = true;
         Send(p.PeerId, Packet(Protocol.Carrying, ("list", SerialiseBag(p))), Protocol.ChannelEvent);
-        HeardAt("items/get/" + resource, p.X, p.Y, p.Z);
+        HeardFromPlayer(p, "items/get/" + resource);
     }
 
     private void DoPickup(ConnectedPlayer p)
@@ -676,7 +683,7 @@ public sealed partial class GameServer
         if (item.WaterKind.Length > 0 && item.WaterServings > 0) p.Carrying.Add(item.WaterKind, item.WaterServings);
         p.NeedsSave = true;
         Send(p.PeerId, Packet(Protocol.Carrying, ("list", SerialiseBag(p))), Protocol.ChannelEvent);
-        HeardAt("items/get/" + item.ItemKind, p.X, p.Y, p.Z);
+        HeardFromPlayer(p, "items/get/" + item.ItemKind);
     }
 
     private void DoDrop(ConnectedPlayer p, JsonElement root)
@@ -742,7 +749,7 @@ public sealed partial class GameServer
         {
             p.Thirst = Math.Max(0, p.Thirst - 35);
             Notice(p, "You drink from the water here.");
-            HeardAt("player/drink", p.X, p.Y, p.Z);
+            HeardFromPlayer(p, "player/drink");
             return;
         }
         Send(p.PeerId, Packet(Protocol.Notice, ("text", "There is nothing here to use.")), Protocol.ChannelEvent);
