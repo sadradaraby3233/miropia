@@ -71,7 +71,7 @@ jobs:
           $install = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`"") -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
           if ((Get-Content -LiteralPath "$target/settings.key") -ne 'settings sentinel' -or (Get-Content -LiteralPath "$target/server/players/saved-player") -ne 'player sentinel') { throw 'Installation overwrote local state.' }
-          foreach ($file in @('OpenWorld.Client.exe','kaboomba-installed.txt','server/map/starting.map','sounds')) {
+          foreach ($file in @('OpenWorld.Client.exe','SDL2.dll','README-SDL.txt','kaboomba-installed.txt','server/map/starting.map','sounds')) {
             if (!(Test-Path -LiteralPath "$target/$file")) { throw "Installer omitted $file." }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

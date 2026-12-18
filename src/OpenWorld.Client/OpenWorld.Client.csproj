@@ -8,6 +8,10 @@
     <Nullable>enable</Nullable>
     <LangVersion>12</LangVersion>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(MiropiaWindowsWindow)' == 'true'">
+    <OutputType>WinExe</OutputType>
+    <DefineConstants>$(DefineConstants);MIROPIA_WINDOWS_WINDOW</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../OpenWorld.Client.Core/OpenWorld.Client.Core.csproj" />
     <ProjectReference Include="../OpenWorld.Backends/OpenWorld.Backends.csproj" />

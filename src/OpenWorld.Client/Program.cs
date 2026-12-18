@@ -16,32 +16,41 @@ using OpenWorld.Shared;
 // and only appear where several fields belong together. Every screen
 // pumps the world — nothing here blocks the connection.
 
-// Some hosted or redirected terminals do not offer a window title.
-if (!Console.IsOutputRedirected)
+#if MIROPIA_WINDOWS_WINDOW
+bool noConsole = true;
+#else
+bool noConsole = false;
+#endif
+
+// Retain the console launch for other platforms and explicit dev builds.
+if (!noConsole && !Console.IsOutputRedirected)
 {
     try { Console.Title = GameBrand.Title; }
     catch (Exception ex) when (ex is IOException or PlatformNotSupportedException) { }
 }
 
-bool textOnly = args.Contains("--text");
-ISpeechSink sink = DesktopSpeechRouting.Select(args,
-    () => PrismSpeechSink.CreateDefault(Console.WriteLine), new ConsoleSpeechSink());
-using var ownedSpeech = sink as IDisposable;
-var speech = new SpeechOutput(sink);
-var input = new InputModeStack();
 SdlDesktopInput? sdlInput = null;
-if (args.Contains("--sdl-window"))
+if (noConsole || args.Contains("--sdl-window"))
 {
     try { sdlInput = new SdlDesktopInput(GameBrand.Title); }
-    catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+    catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or BadImageFormatException
+        or EntryPointNotFoundException or TypeInitializationException)
     {
-        Console.Error.WriteLine("The SDL game window could not open: " + ex.Message);
+        string error = "The SDL game window could not open: " + ex.GetBaseException().Message;
+        if (noConsole && OperatingSystem.IsWindows()) WindowsStartupError.Show(GameBrand.Title, error);
+        else Console.Error.WriteLine(error);
         Environment.ExitCode = 1;
         return;
     }
 }
 using var ownedWindow = sdlInput;
 IDesktopInput desktopInput = sdlInput is null ? new ConsoleDesktopInput() : sdlInput;
+bool textOnly = !noConsole && args.Contains("--text");
+ISpeechSink sink = DesktopSpeechRouting.Select(noConsole ? [] : args,
+    () => PrismSpeechSink.CreateDefault(noConsole ? null : Console.WriteLine), new ConsoleSpeechSink());
+using var ownedSpeech = sink as IDisposable;
+var speech = new SpeechOutput(sink);
+var input = new InputModeStack();
 var screens = new Screens(speech, desktopInput);
 var settings = new SettingsStore();
 settings.Load(AppContext.BaseDirectory);

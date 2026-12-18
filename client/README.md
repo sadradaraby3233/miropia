@@ -25,13 +25,15 @@ The default sends announcements to speech only when a speech backend is
 available, because some screen readers also read terminal output. In the
 world, press question mark for the current controls.
 
-### Experimental SDL2 window
+### SDL2 window
+
+The Windows installer runs the game in an SDL2 window without a console.
 
 Run the desktop project with `dotnet run --project src/OpenWorld.Client -- --sdl-window`
 to try the resizable SDL2 window with physical keyboard input. SDL2 must be
 installed (on Windows, put `SDL2.dll` beside the executable). The window is
 intentionally blank: speech and game audio still provide the interface.
-The regular console launch is unchanged. This opt-in build still uses the
-console executable. Press F2 in a writable field to open the touch keyboard
+The opt-in development build still uses the console executable. Press F2 in
+a writable field to open the touch keyboard
 inside the same SDL2 window. The board also opens on edit focus when SDL2
 detects a touch device.

@@ -236,7 +236,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
         {
             if (name != Lib) return 0;
-            string[] paths = OperatingSystem.IsWindows() ? ["SDL2.dll"] : OperatingSystem.IsMacOS()
+            string[] paths = OperatingSystem.IsWindows() ? [Path.Combine(AppContext.BaseDirectory, "SDL2.dll")] : OperatingSystem.IsMacOS()
                 ? ["libSDL2-2.0.dylib", "libSDL2.dylib"] : ["libSDL2-2.0.so.0", "libSDL2-2.0.so"];
             foreach (string path in paths)
                 if (NativeLibrary.TryLoad(path, assembly, searchPath, out nint handle)) return handle;

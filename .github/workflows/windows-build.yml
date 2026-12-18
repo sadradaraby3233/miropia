@@ -48,9 +48,39 @@ jobs:
           Set-Content -LiteralPath "$target/server/players/saved-player" -Value 'player sentinel'
           $install = Start-Process $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`"") -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw 'Miropia installer failed.' }
-          foreach ($file in @('OpenWorld.Client.exe','server/map/starting.map','sounds')) {
+          foreach ($file in @('OpenWorld.Client.exe','SDL2.dll','README-SDL.txt','server/map/starting.map','sounds')) {
             if (!(Test-Path -LiteralPath "$target/$file")) { throw "Installer omitted $file." }
           }
           if ((Get-Content -LiteralPath "$target/settings.key") -ne 'settings sentinel' -or (Get-Content -LiteralPath "$target/server/players/saved-player") -ne 'player sentinel') { throw 'Installer touched user state.' }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class MiropiaSmokeWin32 {
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+              [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+          }
+          '@
+          $player = Start-Process -FilePath "$target/OpenWorld.Client.exe" -WorkingDirectory $target -PassThru
+          try {
+            $window = [IntPtr]::Zero
+            for ($i=0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 250
+              $player.Refresh()
+              if ($player.HasExited) { throw 'SDL game exited before opening its window.' }
+              $candidate = $player.MainWindowHandle
+              if ($candidate -eq [IntPtr]::Zero) { continue }
+              $class = [Text.StringBuilder]::new(256)
+              [void][MiropiaSmokeWin32]::GetClassName($candidate, $class, $class.Capacity)
+              if ($class.ToString() -eq 'SDL_app') { $window = $candidate; break }
+            }
+            if ($window -eq [IntPtr]::Zero) { throw 'Did not find the installed SDL game window.' }
+            if (![MiropiaSmokeWin32]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) -or !$player.WaitForExit(10000)) {
+              throw 'The SDL game did not close from its window.'
+            }
+            if ($player.ExitCode -ne 0) { throw 'The SDL game exited with an error.' }
+          } finally {
+            if (!$player.HasExited) { Stop-Process -Id $player.Id -Force }
+          }
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          "Built and test-installed Windows x64 $env:QA_WINDOWS_VERSION. SHA-256: $hash. No installer was uploaded or released." >> $env:GITHUB_STEP_SUMMARY
+          "Built, test-installed, and opened/closed the SDL window on Windows x64 $env:QA_WINDOWS_VERSION. SHA-256: $hash. No installer was uploaded or released." >> $env:GITHUB_STEP_SUMMARY

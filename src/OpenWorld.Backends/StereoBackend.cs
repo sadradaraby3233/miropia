@@ -63,7 +63,7 @@ public sealed class StereoBackend : IAudioBackend, IDisposable
         private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
         {
             if (name != Library) return IntPtr.Zero;
-            string[] names = OperatingSystem.IsWindows() ? ["SDL2.dll"] : OperatingSystem.IsMacOS() ? ["libSDL2-2.0.dylib"] : ["libSDL2-2.0.so", "libSDL2-2.0.so.0"];
+            string[] names = OperatingSystem.IsWindows() ? [Path.Combine(AppContext.BaseDirectory, "SDL2.dll")] : OperatingSystem.IsMacOS() ? ["libSDL2-2.0.dylib"] : ["libSDL2-2.0.so", "libSDL2-2.0.so.0"];
             foreach (string candidate in names)
                 if (NativeLibrary.TryLoad(candidate, assembly, searchPath, out var handle)) return handle;
             return IntPtr.Zero;
