@@ -654,6 +654,15 @@ Check(!wrongProtection.Load(scopedDir, new PassphraseRecordProtection("test-wron
       !wrongProtection.Save() && originalProtected == File.ReadAllText(Path.Combine(scopedDir, "settings.json")),
       "save: lost platform protection does not replace unreadable preferences");
 
+// --- Options save feedback ---
+// The Options screen said "Options saved." whatever Save() returned, so a player
+// whose settings could not be written lost the change at exit with no warning.
+// wrongProtection above is a real failed save rather than a stand-in.
+Eq("Options saved.", Screens.OptionsSavedMessage(true),
+   "options: a successful save is reported as saved");
+Eq("The options could not be saved.", Screens.OptionsSavedMessage(wrongProtection.Save()),
+   "options: a failed save is reported as a failure, and says only that");
+
 // A private release may update only if the API supplies exactly one valid
 // Windows setup asset, and the bytes agree with that API's digest and size.
 Check(!reloadedSettings.AutomaticUpdates, "updates: older settings leave automatic updates off");

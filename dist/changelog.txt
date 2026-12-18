@@ -4,6 +4,9 @@ it says what you will notice, not what changed in the code.
 
 UNRELEASED
 
+If your settings cannot be saved, the game now says so instead of telling you
+they were saved.
+
 You can hear the bike again. Mounting, pedalling, coasting and braking
 have distinct sounds, and the rolling sound follows your speed. A stopped
 bike stays quiet; a crash sounds distinct and ends the rolling sound.
