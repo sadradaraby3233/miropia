@@ -64,16 +64,7 @@ jobs:
           & $compiler "/DKaboombaVersion=$env:KABOOMBA_VERSION" installer/kaboomba.iss
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compiler failed.' }
           $setup = Resolve-Path release-output/Miropia-Setup-win-x64.exe
-          $target = Join-Path $env:RUNNER_TEMP 'kaboomba-install-smoke'
-          New-Item -ItemType Directory -Path "$target/server/players" -Force | Out-Null
-          Set-Content -LiteralPath "$target/settings.key" -Value 'settings sentinel'
-          Set-Content -LiteralPath "$target/server/players/saved-player" -Value 'player sentinel'
-          $install = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`"") -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
-          if ((Get-Content -LiteralPath "$target/settings.key") -ne 'settings sentinel' -or (Get-Content -LiteralPath "$target/server/players/saved-player") -ne 'player sentinel') { throw 'Installation overwrote local state.' }
-          foreach ($file in @('OpenWorld.Client.exe','SDL2.dll','README-SDL.txt','kaboomba-installed.txt','server/map/starting.map','sounds')) {
-            if (!(Test-Path -LiteralPath "$target/$file")) { throw "Installer omitted $file." }
-          }
+          ./installer/smoke-windows.ps1 -Setup $setup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: miropia-windows-setup

@@ -39,7 +39,8 @@ foreach ($file in $tracked) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath $file -Destination $destination
 }
-Copy-Item -LiteralPath dist/readme.txt,dist/changelog.txt -Destination $stage.FullName
+Copy-Item -LiteralPath dist/readme.txt,dist/changelog.txt,LICENSE,LICENSE-SOUNDS -Destination $stage.FullName
+& "$PSScriptRoot/stage-windows-notices.ps1" -Stage $stage.FullName
 Set-Content -LiteralPath (Join-Path $stage.FullName 'kaboomba-installed.txt') -Value 'kaboomba-release-installer-v1' -Encoding ascii
 $private = Get-ChildItem -LiteralPath $stage.FullName -Recurse -Force | Where-Object {
     $_.Name -match '^(players|logs|admins\.txt|datakey\.txt|settings\..*|\.env.*)$' -or
