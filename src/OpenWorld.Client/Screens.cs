@@ -185,7 +185,7 @@ public sealed class Screens : IClientPresentation
         while (!form.Done)
         {
             PumpScreen(pump);
-            if (OperatingSystem.IsWindows() && form.Focused != autoShown)
+            if (_input is ConsoleDesktopInput && OperatingSystem.IsWindows() && form.Focused != autoShown)
             {
                 autoShown = form.Focused;
                 if (WindowsTouchEditor.HasTouch && autoShown is EditControl { ReadOnly: false } automatic)
@@ -195,7 +195,7 @@ public sealed class Screens : IClientPresentation
             {
                 _speech.InterruptForInput();
                 var (key, _, typed, shift, alt, control) = raw;
-                if (key == GameKey.F2 && OperatingSystem.IsWindows() && !shift && !alt && !control &&
+                if (key == GameKey.F2 && _input is ConsoleDesktopInput && OperatingSystem.IsWindows() && !shift && !alt && !control &&
                     form.Focused is EditControl { ReadOnly: false } touchField)
                 { OpenTouchEditor(touchField, pump); continue; }
                 bool wasEditing = form.Focused is EditControl { ReadOnly: false } or ComboControl;

@@ -24,3 +24,12 @@ Use `--speech-and-text` if you want both speech and terminal announcements.
 The default sends announcements to speech only when a speech backend is
 available, because some screen readers also read terminal output. In the
 world, press question mark for the current controls.
+
+### Experimental SDL2 window
+
+Run the desktop project with `dotnet run --project src/OpenWorld.Client -- --sdl-window`
+to try the resizable SDL2 window with physical keyboard input. SDL2 must be
+installed (on Windows, put `SDL2.dll` beside the executable). The window is
+intentionally blank: speech and game audio still provide the interface.
+The regular console launch is unchanged. This opt-in build still uses the
+console executable, and the embedded touch keyboard is not implemented yet.

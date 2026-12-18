@@ -29,7 +29,19 @@ ISpeechSink sink = DesktopSpeechRouting.Select(args,
 using var ownedSpeech = sink as IDisposable;
 var speech = new SpeechOutput(sink);
 var input = new InputModeStack();
-IDesktopInput desktopInput = new ConsoleDesktopInput();
+SdlDesktopInput? sdlInput = null;
+if (args.Contains("--sdl-window"))
+{
+    try { sdlInput = new SdlDesktopInput(GameBrand.Title); }
+    catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+    {
+        Console.Error.WriteLine("The SDL game window could not open: " + ex.Message);
+        Environment.ExitCode = 1;
+        return;
+    }
+}
+using var ownedWindow = sdlInput;
+IDesktopInput desktopInput = sdlInput is null ? new ConsoleDesktopInput() : sdlInput;
 var screens = new Screens(speech, desktopInput);
 var settings = new SettingsStore();
 settings.Load(AppContext.BaseDirectory);
@@ -83,13 +95,14 @@ mixers.SetVolume(MixerCategory.Ui, settings.VolumeUi);
 var audio = new WorldAudio(library, backend, mixers);
 var keyboardFeedback = new ClientTypingFeedback(audio, speech, settings);
 screens.TypingFeedback = keyboardFeedback;
-ConsoleKeys.ToggleKeyboardSounds = keyboardFeedback.Toggle;
+if (sdlInput is not null) sdlInput.ToggleKeyboardSounds = keyboardFeedback.Toggle;
+else ConsoleKeys.ToggleKeyboardSounds = keyboardFeedback.Toggle;
 var menuMusic = new ClientMenuMusic(audio, mixers, settings);
 audio.Hrtf = settings.Hrtf;
 if (library.Size == 0)
     speech.Say("No sounds were found. The game cannot run properly without them.", SpeechPriority.Critical);
 
-void PumpAudio() { if (clock.Advance() > 0) audio.Pump(); }
+void PumpAudio() { sdlInput?.PumpEvents(); if (clock.Advance() > 0) audio.Pump(); }
 void PumpNothing() { PumpAudio(); Thread.Sleep(5); }
 
 // Run a flat menu with the world pumping underneath; returns item id or "".
@@ -153,7 +166,7 @@ void Play(IGameLink link, Action pumpLink, bool local)
         if (!local)
         {
             long deadline = Environment.TickCount64 + 8000;
-            while (!link.Ready && Environment.TickCount64 < deadline) { link.Pump(0); Thread.Sleep(5); }
+            while (!link.Ready && Environment.TickCount64 < deadline) { link.Pump(0); PumpNothing(); }
             if (!link.Ready)
             {
                 speech.Say("Could not reach the server. Check the address and that the server is running.", SpeechPriority.Critical);
@@ -290,47 +303,59 @@ void UpdateMenu()
 }
 
 if (settings.AutomaticUpdates) StartUpdate(manual: false);
-while (true)
+try { RunTitle(); }
+catch (SdlWindowClosedException) { ExitClient(announceInstallerError: false); }
+
+void ExitClient(bool announceInstallerError)
 {
-    string choice = RunMenu($"{GameBrand.Title} Main menu.",
-        [("Play online", "online"), ("Play on this computer", "local"), ("Options", "options"),
-         ("Changelog", "changelog"), ("Updates", "updates"), ("Test speakers", "speakers"), ("Learn the sounds", "learn-sounds"), ("Exit", "exit")],
-        pollUpdate: true, mainMenu: true);
-    switch (choice)
+    CollectUpdate(announce: false);
+    updateCancel?.Cancel();
+    if (stagedUpdate is not null)
     {
-        case "exit": case "":
-            CollectUpdate(announce: false);
-            updateCancel?.Cancel();
-            if (stagedUpdate is not null)
-            {
-                using (stagedUpdate)
-                    if (installStaged && !stagedUpdate.StartInstaller())
-                        screens.Dlg("The verified installer could not start. The installed game was not changed.", PumpNothing);
-            }
-            return;
-        case "updates": UpdateMenu(); break;
-        case "speakers": TestSpeakers(); break;
-        case "learn-sounds": LearnSounds.Open(screens, audio, PumpNothing); break;
-        case "online": PlayOnline(); break;
-        case "local": PlayLocal(); break;
-        case "options":
-            if (screens.OptionsForm(settings, PumpNothing))
-            {
-                speech.Verbosity = settings.Verbosity;
-                audio.Hrtf = settings.Hrtf;
-                mixers.SetVolume(MixerCategory.Music, settings.VolumeMusic);
-                mixers.SetVolume(MixerCategory.Sfx, settings.VolumeSfx);
-            }
-            break;
-        case "changelog":
+        using (stagedUpdate)
+            if (installStaged && !stagedUpdate.StartInstaller() && announceInstallerError)
+                screens.Dlg("The verified installer could not start. The installed game was not changed.", PumpNothing);
+        stagedUpdate = null;
+    }
+}
+
+void RunTitle()
+{
+    while (true)
+    {
+        string choice = RunMenu($"{GameBrand.Title} Main menu.",
+            [("Play online", "online"), ("Play on this computer", "local"), ("Options", "options"),
+             ("Changelog", "changelog"), ("Updates", "updates"), ("Test speakers", "speakers"), ("Learn the sounds", "learn-sounds"), ("Exit", "exit")],
+            pollUpdate: true, mainMenu: true);
+        switch (choice)
         {
-            string bundled = Path.Combine(AppContext.BaseDirectory, "changelog.txt");
-            string path = File.Exists(bundled) ? bundled : FindUp("dist/changelog.txt");
-            string text = File.Exists(path) ? File.ReadAllText(path) : "The changelog could not be found.";
-            int cut = text.IndexOf("\nVersion ", StringComparison.Ordinal);
-            if (cut > 0) text = text[..cut];
-            screens.Dlg(text.Replace("\r", "").Trim(), PumpNothing);
-            break;
+            case "exit": case "":
+                ExitClient(announceInstallerError: true);
+                return;
+            case "updates": UpdateMenu(); break;
+            case "speakers": TestSpeakers(); break;
+            case "learn-sounds": LearnSounds.Open(screens, audio, PumpNothing); break;
+            case "online": PlayOnline(); break;
+            case "local": PlayLocal(); break;
+            case "options":
+                if (screens.OptionsForm(settings, PumpNothing))
+                {
+                    speech.Verbosity = settings.Verbosity;
+                    audio.Hrtf = settings.Hrtf;
+                    mixers.SetVolume(MixerCategory.Music, settings.VolumeMusic);
+                    mixers.SetVolume(MixerCategory.Sfx, settings.VolumeSfx);
+                }
+                break;
+            case "changelog":
+            {
+                string bundled = Path.Combine(AppContext.BaseDirectory, "changelog.txt");
+                string path = File.Exists(bundled) ? bundled : FindUp("dist/changelog.txt");
+                string text = File.Exists(path) ? File.ReadAllText(path) : "The changelog could not be found.";
+                int cut = text.IndexOf("\nVersion ", StringComparison.Ordinal);
+                if (cut > 0) text = text[..cut];
+                screens.Dlg(text.Replace("\r", "").Trim(), PumpNothing);
+                break;
+            }
         }
     }
 }

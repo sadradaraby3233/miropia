@@ -36,6 +36,17 @@ var desktopChar = ConsoleDesktopInput.Map(new ConsoleKeyInfo('Ê', ConsoleKey.E,
 Check(desktopChar.Typed == 'Ê' && desktopChar.Shift,
     "desktop host input: typed characters and modifiers survive host mapping");
 
+Check(SdlDesktopInput.MapKeyDown((1 << 30) | 81, 0xc0) is { Key: GameKey.Down, Control: true },
+    "SDL desktop input: navigation and modifier commands map to game input");
+Check(SdlDesktopInput.MapKeyDown('a', 3) is null && SdlDesktopInput.MapText('A', 3) is { Key: GameKey.A, Typed: 'A', Shift: true },
+    "SDL desktop input: SDL text events alone supply printable input");
+Check(SdlDesktopInput.MapKeyDown('z', 0x40) is { ShortcutKey: GameKey.Z, Control: true, Typed: '\0' },
+    "SDL desktop input: control shortcuts carry a logical key but don't insert text");
+Check(SdlDesktopInput.MapKeyDown('e', 0x240) is null && SdlDesktopInput.MapText('é', 0x240) is { Typed: 'é' } && SdlDesktopInput.MapText('z', 0x40) is null,
+    "SDL desktop input: AltGr and accented text do not become extra shortcuts");
+Check(SdlDesktopInput.MapText('2') is { Key: GameKey.D2 } && SdlDesktopInput.MapText(' ') is { Key: GameKey.Space },
+    "SDL desktop input: digit and space text events keep gameplay bindings");
+
 // Desktop announcements have one route by default, so a screen reader that
 // reads terminal updates does not get a second copy of the same event.
 var primaryDesktopSpeech = new TrackingSpeechSink();
