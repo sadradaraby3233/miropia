@@ -29,7 +29,8 @@ ISpeechSink sink = DesktopSpeechRouting.Select(args,
 using var ownedSpeech = sink as IDisposable;
 var speech = new SpeechOutput(sink);
 var input = new InputModeStack();
-var screens = new Screens(speech);
+IDesktopInput desktopInput = new ConsoleDesktopInput();
+var screens = new Screens(speech, desktopInput);
 var settings = new SettingsStore();
 settings.Load(AppContext.BaseDirectory);
 if (settings.KeyMismatch)
@@ -106,10 +107,10 @@ string RunMenu(string intro, (string Text, string Id)[] items, bool pollUpdate =
         {
             PumpAudio();
             if (pollUpdate) CollectUpdate(announce: true);
-            if (ConsoleKeys.TryRead(out ConsoleKeyInfo raw))
+            if (desktopInput.TryRead(out var raw))
             {
                 speech.InterruptForInput();
-                var (key, typed, _, _, _) = ConsoleKeys.Map(raw);
+                var (key, _, typed, _, _, _) = raw;
                 switch (key)
                 {
                     case GameKey.Down: m.MoveNext(); audio.PlayUi("ui/menuclick"); break;

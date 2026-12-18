@@ -25,6 +25,17 @@ void Check(bool ok, string name)
 }
 void Eq<T>(T want, T got, string name) => Check(EqualityComparer<T>.Default.Equals(want, got), $"{name} (want {want}, got {got})");
 
+// Keep existing desktop key semantics while allowing a non-console host.
+var desktopArrow = ConsoleDesktopInput.Map(new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false));
+Check(desktopArrow.Key == GameKey.Down && desktopArrow.ShortcutKey == GameKey.Down,
+    "desktop host input: arrow commands are unchanged");
+var desktopControl = ConsoleDesktopInput.Map(new ConsoleKeyInfo('\x01', ConsoleKey.A, false, false, true));
+Check(desktopControl.Key == GameKey.None && desktopControl.ShortcutKey == GameKey.A && desktopControl.Control,
+    "desktop host input: modified letters still reach gameplay shortcuts without becoming form text");
+var desktopChar = ConsoleDesktopInput.Map(new ConsoleKeyInfo('Ê', ConsoleKey.E, true, false, false));
+Check(desktopChar.Typed == 'Ê' && desktopChar.Shift,
+    "desktop host input: typed characters and modifiers survive host mapping");
+
 // Desktop announcements have one route by default, so a screen reader that
 // reads terminal updates does not get a second copy of the same event.
 var primaryDesktopSpeech = new TrackingSpeechSink();

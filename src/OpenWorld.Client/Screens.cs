@@ -80,6 +80,36 @@ public static class ConsoleKeys
     }
 }
 
+/// <summary>Host input shared by the title menu and the in-session screens.</summary>
+public interface IDesktopInput
+{
+    bool TryRead(out DesktopKeyEvent input);
+}
+
+// Key is the existing screen mapping. ShortcutKey also preserves a logical
+// letter when a modifier or host swallows the printable character.
+public readonly record struct DesktopKeyEvent(GameKey Key, GameKey ShortcutKey, char Typed,
+    bool Shift, bool Alt, bool Control);
+
+public sealed class ConsoleDesktopInput : IDesktopInput
+{
+    public bool TryRead(out DesktopKeyEvent input)
+    {
+        input = default;
+        if (!ConsoleKeys.TryRead(out var raw)) return false;
+        input = Map(raw);
+        return true;
+    }
+
+    public static DesktopKeyEvent Map(ConsoleKeyInfo raw)
+    {
+        var (key, typed, shift, alt, control) = ConsoleKeys.Map(raw);
+        var shortcut = key == GameKey.None && raw.Key is >= ConsoleKey.A and <= ConsoleKey.Z
+            ? (GameKey)((int)GameKey.A + ((int)raw.Key - (int)ConsoleKey.A)) : key;
+        return new(key, shortcut, typed, shift, alt, control);
+    }
+}
+
 /// <summary>
 /// The client's screens. Flat menus by default; speech-only forms —
 /// speaking exactly like a screen reader ("Account name, edit, blank")
@@ -90,6 +120,7 @@ public static class ConsoleKeys
 public sealed class Screens : IClientPresentation
 {
     private readonly SpeechOutput _speech;
+    private readonly IDesktopInput _input;
     public bool EchoCharacters { get; set; } = true;
     public ClientTypingFeedback? TypingFeedback { get; set; }
 
@@ -104,7 +135,11 @@ public sealed class Screens : IClientPresentation
         finally { _pumping--; }
     }
 
-    public Screens(SpeechOutput speech) => _speech = speech;
+    public Screens(SpeechOutput speech, IDesktopInput? input = null)
+    {
+        _speech = speech;
+        _input = input ?? new ConsoleDesktopInput();
+    }
 
     private readonly WindowsDuckChord _duck = new();
     private const int VirtualControl = 0x11, VirtualDown = 0x28;
@@ -128,19 +163,15 @@ public sealed class Screens : IClientPresentation
             input = new(GameKey.None, WorldControl: WorldControl.DuckEnd);
             return true;
         }
-        if (!ConsoleKeys.TryRead(out ConsoleKeyInfo raw)) return false;
-        var (key, typed, shift, alt, control) = ConsoleKeys.Map(raw);
+        if (!_input.TryRead(out var raw)) return false;
+        var (key, shortcut, typed, shift, alt, control) = raw;
         if (windows && key == GameKey.Down && control && !shift && !alt)
         {
             if (!_duck.Begin(DuckChordHeld(), GetForegroundWindow())) return false;
             input = new(GameKey.None, WorldControl: WorldControl.DuckStart);
             return true;
         }
-        // Preserve logical letter bindings for modifier combinations that
-        // carry no printable character in terminals on some platforms.
-        if (key == GameKey.None && raw.Key is >= ConsoleKey.A and <= ConsoleKey.Z)
-            key = (GameKey)((int)GameKey.A + ((int)raw.Key - (int)ConsoleKey.A));
-        input = new(key, typed, shift, alt, control);
+        input = new(shortcut, typed, shift, alt, control);
         return true;
     }
 
@@ -160,10 +191,10 @@ public sealed class Screens : IClientPresentation
                 if (WindowsTouchEditor.HasTouch && autoShown is EditControl { ReadOnly: false } automatic)
                     OpenTouchEditor(automatic, pump);
             }
-            if (ConsoleKeys.TryRead(out ConsoleKeyInfo raw))
+            if (_input.TryRead(out var raw))
             {
                 _speech.InterruptForInput();
-                var (key, typed, shift, alt, control) = ConsoleKeys.Map(raw);
+                var (key, _, typed, shift, alt, control) = raw;
                 if (key == GameKey.F2 && OperatingSystem.IsWindows() && !shift && !alt && !control &&
                     form.Focused is EditControl { ReadOnly: false } touchField)
                 { OpenTouchEditor(touchField, pump); continue; }
@@ -192,10 +223,10 @@ public sealed class Screens : IClientPresentation
         while (true)
         {
             PumpScreen(pump);
-            if (ConsoleKeys.TryRead(out ConsoleKeyInfo raw))
+            if (_input.TryRead(out var raw))
             {
                 _speech.InterruptForInput();
-                var (key, _, _, _, _) = ConsoleKeys.Map(raw);
+                var key = raw.Key;
                 if (key is GameKey.Enter or GameKey.Escape) return;
                 if (key is GameKey.Left or GameKey.Right or GameKey.Up or GameKey.Down)
                     _speech.Say(message, SpeechPriority.Response);
@@ -281,9 +312,9 @@ public sealed class Screens : IClientPresentation
             {
                 PumpScreen(pump);
                 if (keepOpen is not null && !keepOpen()) return -1;
-                if (!ConsoleKeys.TryRead(out ConsoleKeyInfo raw)) { Thread.Sleep(5); continue; }
+                if (!_input.TryRead(out var raw)) { Thread.Sleep(5); continue; }
                 _speech.InterruptForInput();
-                var (key, _, _, _, _) = ConsoleKeys.Map(raw);
+                var key = raw.Key;
                 if (key == GameKey.Escape) return -1;
                 if (key == GameKey.Enter)
                 {
