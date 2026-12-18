@@ -15,7 +15,7 @@ namespace OpenWorld.Server;
 /// </summary>
 public sealed partial class GameServer
 {
-    private const double WalkSpeed = 2.0, RunSpeed = 3.0;     // m/s: 15 and 10 ticks per tile, as ever
+    private const double WalkSpeed = 2.0, GroundRunLimit = 3.0; // metres/second, independent of input repeat
     private const double Acceleration = 10.0, Deceleration = 14.0; // m/s²
     private const long IntentTicksTap = 40, IntentTicksHold = 20; // a tap clears on arrival; 40 is only the never-arrived cap
     private const double TripMinSpeed = 2.5;  // m/s: catching a low thing faster than this trips you
@@ -32,7 +32,7 @@ public sealed partial class GameServer
         {
             if (Bool(root, "touch"))
                 SetAirDrive(p, Movement.HeadingFrom(p.Facing, Math.Sign(forward), Math.Sign(strafe)),
-                    Bool(root, "running") ? RunSpeed : WalkSpeed);
+                    Bool(root, "running") ? GroundRunLimit : WalkSpeed);
             return;
         }
         p.MoveHeading = Movement.HeadingFrom(p.Facing, forward, strafe);
@@ -81,7 +81,7 @@ public sealed partial class GameServer
                 { p.TapActive = false; p.MoveIntentUntil = 0; }
             }
             bool intending = _tick <= p.MoveIntentUntil && p.MoveHeading >= 0;
-            double target = intending ? (p.MoveRunning ? RunSpeed : WalkSpeed) : 0.0;
+            double target = intending ? (p.MoveRunning ? GroundRunLimit : WalkSpeed) : 0.0;
             // Dragging weighs on your pace, the way carrying always has:
             // free to 3 kg, then heavier is slower, down to a crawl.
             if (p.RibsFractured) target = Math.Min(target, WalkSpeed * 1.125);
@@ -92,8 +92,10 @@ public sealed partial class GameServer
                 target *= Math.Clamp(1.0 - Math.Max(0, kg - Movement.CarryFreeKg) * 0.06, 0.4, 1.0);
             }
             if (target > 0) target *= WeatherWalkFactor(p);
-            if (p.MoveSpeed < target) p.MoveSpeed = Math.Min(target, p.MoveSpeed + Acceleration / 60.0);
-            else p.MoveSpeed = Math.Max(target, p.MoveSpeed - Deceleration / 60.0);
+            target = Math.Clamp(target, 0, GroundRunLimit);
+            double pace = Math.Clamp(p.MoveSpeed, 0, GroundRunLimit);
+            p.MoveSpeed = pace < target ? Math.Min(target, pace + Acceleration / 60.0)
+                : Math.Max(target, pace - Deceleration / 60.0);
             double rad = Movement.Norm(p.MoveHeading < 0 ? 0 : p.MoveHeading) * Math.PI / 180.0;
             Physics.DriveCharacter(p.CharacterHandle,
                 Math.Sin(rad) * p.MoveSpeed, Math.Cos(rad) * p.MoveSpeed);

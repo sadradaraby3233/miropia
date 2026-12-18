@@ -792,12 +792,14 @@ public sealed partial class GameSession : IDisposable
         }
     }
 
+    private readonly FootstepCadence _footstepCadence = new();
+
     private void Move(int forward, int strafe, bool running, bool touch = false)
     {
-        // Your own feedback is local, always: the footstep plays now, at
-        // the press, in your current surface — the server's verdict
-        // (moved or "Blocked by ...") arrives after and never replays it.
-        _audio.PlayHere("tiles/" + Surface);
+        // Keep first-step feedback immediate, but a keyboard's repeated
+        // packets must not sound like a separate footstep every repeat.
+        if (touch || _footstepCadence.ShouldPlay(Environment.TickCount64, running))
+            _audio.PlayHere("tiles/" + Surface);
         _link.SendPacket(Packets.Make(Protocol.Move, ("forward", forward), ("strafe", strafe), ("running", running), ("tap", true), ("touch", touch)), touch ? Protocol.ChannelEvent : Protocol.ChannelIntent);
     }
 

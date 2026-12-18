@@ -1680,13 +1680,44 @@ int secondSecond = walker2.Y - firstSecond;
 Check(secondSecond > firstSecond, $"movement: acceleration, not instant speed ({firstSecond} then {secondSecond} tiles)");
 Check(walker2.MoveSpeed > 2.9 && walker2.MoveSpeed <= 3.0, $"movement: run pace tops out at the old cadence ({walker2.MoveSpeed:0.00} m/s)");
 
+// SDL/terminal keyboard repeats arrive as taps. Verify actual displacement
+// on an open stretch, not just the server's requested gait value.
+moveGame.TeleportPlayer(walker2, -10, -38, 0); walker2.FacingDouble = 0;
+double maxHeldRun = 0, totalHeldRun = 0;
+for (int i = 0; i < 600; i++)
+{
+    if (i % 2 == 0)
+        moveLink.SendPacket(Packets.Make(Protocol.Move, ("forward", 1), ("running", true), ("tap", true)), Protocol.ChannelIntent);
+    double xBefore = walker2.FX, yBefore = walker2.FY;
+    moveLink.Pump(1);
+    double delta = Math.Sqrt(Math.Pow(walker2.FX - xBefore, 2) + Math.Pow(walker2.FY - yBefore, 2)) * WorldMath.UnitM;
+    maxHeldRun = Math.Max(maxHeldRun, delta * 60);
+    totalHeldRun += delta;
+}
+Check(maxHeldRun <= 3.01 && totalHeldRun >= 28 && totalHeldRun <= 30.01,
+    $"movement: 30 Hz repeat cannot exceed a 3 m/s run ({maxHeldRun:0.000} m/s peak, {totalHeldRun:0.0} m in 10 s)");
+var runningCues = new FootstepCadence();
+var walkingCues = new FootstepCadence();
+int heardRun = 0, heardWalk = 0;
+for (long i = 0; i < 300; i++)
+{
+    if (runningCues.ShouldPlay(i * 1000 / 30, running: true)) heardRun++;
+    if (walkingCues.ShouldPlay(i * 1000 / 30, running: false)) heardWalk++;
+}
+Check(heardRun is > 20 and <= 36 && heardWalk is > 20 and <= 29 && heardWalk < heardRun,
+    $"movement audio: 300 repeats produce a footfall cadence ({heardRun} running, {heardWalk} walking)");
+Check(runningCues.ShouldPlay(11_000, running: true), "movement audio: a new step after idle plays immediately");
+
 // Head-on into the brick wall: stopped, told, and the wall sounds.
 moveGame.TeleportPlayer(walker2, 0, 0, 0); walker2.FacingDouble = 90;
+int healthBeforeWall = walker2.Health;
 Hold("forward", true, 6, 15);
 string wallLog = string.Join("\n", moveLink.DrainIncoming());
 Check(walker2.X <= 7, $"movement: a head-on wall stops you (x {walker2.X})");
 Check(wallLog.Contains("\"blocked\":true", StringComparison.Ordinal) && wallLog.Contains("walls/brick", StringComparison.Ordinal),
       "movement: the block is announced with the wall's material");
+Check(healthBeforeWall - walker2.Health is > 0 and <= 15,
+      "movement: an ordinary capped head-on run can still cause collision damage");
 
 // At forty-five degrees the same wall is a slide, not a stop.
 moveGame.TeleportPlayer(walker2, 0, -8, 0); walker2.FacingDouble = 45;
