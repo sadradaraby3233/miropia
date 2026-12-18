@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <MiropiaVendoredSdlDir>$(MSBuildThisFileDirectory)</MiropiaVendoredSdlDir>
+    <MiropiaUseVendoredSdl Condition="'$(RuntimeIdentifier)' == 'win-x64' Or ('$(RuntimeIdentifier)' == '' And '$(OS)' == 'Windows_NT' And '$(PROCESSOR_ARCHITECTURE)' == 'AMD64' And '$(PlatformTarget)' != 'x86' And '$(PlatformTarget)' != 'arm64')">true</MiropiaUseVendoredSdl>
+  </PropertyGroup>
+</Project>

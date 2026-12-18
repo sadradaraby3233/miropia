@@ -11,7 +11,7 @@ using OpenWorld.Shared;
 // OpenWorld C# client — Phase 4 (see MIGRATION.md).
 // Speech: Prism (the player's own screen reader) by default, the OS
 // voice via the process fallback. Use --text for console-only output or
-// --speech-and-text for both. Sound: FMOD if available, otherwise the stereo output. Menus are
+// --speech-and-text for both. Sound: OpenAL with SDL stereo fallback. Menus are
 // flat; forms speak like a screen reader ("Account name, edit, blank")
 // and only appear where several fields belong together. Every screen
 // pumps the world — nothing here blocks the connection.
@@ -98,15 +98,11 @@ if (library.Size == 0 && vaultPass.Length > 0 && File.Exists(vaultPath))
     try { foreach (string entry in SoundVault.ListEntries(vaultPath, vaultPass)) library.AddPackEntry(entry); }
     catch (Exception ex) { Console.WriteLine("Sound vault could not be opened: " + ex.Message); }
 }
-using var fmod = new FmodBackend();
-using var stereo = fmod.Available ? null : new StereoBackend(soundsRoot);
-IAudioBackend backend = fmod.Available ? fmod : stereo is { Available: true } ? stereo : new SilentAudioBackend();
-if (stereo is { Available: true })
-    Console.WriteLine("FMOD unavailable; using stereo sound (no HRTF)." +
-        (soundsRoot.Length == 0 ? " Stereo output requires loose Ogg Vorbis or WAV sound files." : ""));
-else if (stereo is not null)
-    Console.WriteLine($"FMOD and stereo sound are unavailable ({stereo.UnavailableReason}); speech is still enabled.");
+using var audioDevice = new DesktopAudioDevice(soundsRoot);
+IAudioBackend backend = audioDevice.Backend;
+Console.WriteLine(audioDevice.StartupMessage);
 TraceWindow("audio-initialized");
+TraceWindow("audio-backend=" + audioDevice.Name);
 var mixers = new MixerBank();
 mixers.SetVolume(MixerCategory.Master, settings.VolumeMaster);
 mixers.SetVolume(MixerCategory.Music, settings.VolumeMusic);

@@ -52,7 +52,7 @@ stereo math, mixers and menus in engine terms. Where behaviour is
 | NVGT ability | C# replacement | Where |
 |---|---|---|
 | Fixed 60 Hz tick | `TickClock` (absolute-target, drift-free) | `Engine/Timing` |
-| Stereo/HRTF sound pool | `Spatializer` (pure pan/gain/low-pass math) + **FMOD** backend (FmodAudio wrapper), true 3D + native low-pass occlusion (Phase 2) | `Engine/Audio`, `Backends` |
+| Stereo/HRTF sound pool | `Spatializer` (pure pan/gain/low-pass math) + OpenAL backend, true 3D + EFX wall muffling (Phase 2) | `Engine/Audio`, `Backends` |
 | `menu.nvgt` + `ow_menu` | `Menu` model: wrap, first-letter jump, focus-first, announcements via speech | `Engine/Menus` |
 | `speech.nvgt` / screen-reader chain | `SpeechOutput` + `ISpeechSink`, implemented by **Prism** (Refractor bindings: NVDA/JAWS/VoiceOver/Orca/SAPI/OneCore/UIA + braille), process sink as fallback (Phase 2) | `Engine/Audio`, `Backends` |
 | Mixers | `MixerBank` (master->world->{sfx,ambience}, master->{music,ui}) | `Engine/Audio` |
@@ -109,13 +109,9 @@ in, metres converted once, `PlayAtRendered` kept separate on purpose),
 asked once), `FireAudio` (list diffing; blockage now moves a filter
 parameter instead of restarting the loop), `BikeAudio` (gliding pitch,
 coast layer, radar), `WorldFilter` (logarithmic/octave sweep on the
-world mixer only). Backends: `OpenWorld.Backends` — **FMOD** Core playback (via the
-FmodAudio wrapper, github.com/sunkin351/FmodAudio) with true 3D
-attributes, per-channel low-pass occlusion and channel groups mirroring
-the mixer tree; the Phase 2 NAudio backend was replaced by this and
-deleted. FMOD's native binaries are not redistributable, so releases
-place them beside the game and the backend degrades to the recording
-backend (with a spoken/console warning) without them. Speech:
+world mixer only). The current desktop client uses OpenAL for native 3D
+positions and the shared game mixer. SDL stereo is available as a fallback.
+Speech:
 **Prism** via Refractor (github.com/trypsynth/refractor over
 github.com/ethindp/prism) — `CreateBest`, screen reader first, speech +
 braille via `Output()`; `ProcessSpeechSink` (PowerShell SAPI / macOS
@@ -132,11 +128,7 @@ server, so that half of M1 carries forward explicitly.
 C# files parse clean under a C# grammar parser, and the engine/tests
 remain dependency-free so the Phase 1+2 tests run anywhere with an SDK.
 First CI step: `dotnet build src/OpenWorld.sln`.*
-Remaining Phase 2 debt, recorded not hidden: FMOD's own 3D/HRTF
-spatialisation is available through the backend but the HRTF toggle is
-not yet wired to an FMOD geometry/reverb setup (players who used the
-old HRTF hear FMOD's standard 3D until then); Prism on Linux/Android
-depends on Refractor's runtime coverage there (speech-dispatcher
+Prism on Linux/Android depends on Refractor's runtime coverage there (speech-dispatcher
 backend covers Linux speech); SDL/native polled input
 replaces console ReadKey with the same snapshot shape in Phase 4.
 
@@ -177,7 +169,7 @@ The C# client now plays: main menu (flat), sign-in / create-account,
 online over the encrypted LiteNetLib link or locally against the same
 `GameServer` in-process (no offline fork), and the world loop (move/
 turn/use/gather/pick up/look/talk/nearby/bag/chat/health/time) with
-heard-sounds positional through WorldAudio/FMOD and other players
+heard-sounds positional through WorldAudio and other players
 rendered through `RemoteInterpolator`. `SessionCrypto` moved to
 `OpenWorld.Shared` so client and server run one crypto implementation.
 **The screen-reader form is an engine system now**
@@ -271,8 +263,7 @@ returns nothing; `find -name '*.nvgt'` returns nothing; every C#
 file parses clean. The migration is finished.
 Remaining honest caveats (not NVGT-shaped, recorded so nobody is
 surprised): the sandbox has no .NET SDK, so `dotnet build
-src/OpenWorld.sln` is still the first CI gate; FMOD's native library
-must be fetched from fmod.com (license); ambience/music boxes from
+src/OpenWorld.sln` is still the first CI gate; ambience/music boxes from
 the world packet are not yet fed into AmbientAndMusic; player
 beacons and the phone navigation tier are unbuilt features, not
 migration debt.

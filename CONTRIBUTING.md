@@ -28,7 +28,7 @@ files with the same names are replaced.
 
 - Engine (tick, audio model, speech, menus, forms, vault): `src/OpenWorld.Engine`
 - Protocol + session crypto: `src/OpenWorld.Shared`
-- FMOD / Prism backends: `src/OpenWorld.Backends`
+- OpenAL / SDL2 / Prism backends: `src/OpenWorld.Backends`
 - Server and game systems: `src/OpenWorld.Server`
 - Client screens and session: `src/OpenWorld.Client`
 - Data tools: `src/OpenWorld.Packer`

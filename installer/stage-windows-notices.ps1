@@ -19,7 +19,6 @@ function Copy-Notices([string]$Package, [string[]]$Files) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination $destination -Recurse
     }
 }
-Copy-Notices 'FmodAudio/2.2.5' @('LICENSE.md')
 Copy-Notices 'JoltPhysics.Native/1.0.3' @('LICENSE.MIT.txt')
 Copy-Notices 'NVorbis/0.10.5' @('LICENSE')
 Copy-Notices 'Refractor/0.1.0-preview.2' @('LICENSE','THIRD-PARTY-NOTICES.md','licenses')

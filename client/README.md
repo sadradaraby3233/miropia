@@ -6,15 +6,12 @@ The player-facing game. Run it with:
 dotnet run --project src/OpenWorld.Client
 ```
 
-- Keep the loose `sounds/` tree. Both native FMOD playback and the
-  SDL fallback read loose assets. The build can also create an encrypted
-  `sounds.owv` archive, but playback from that archive is not wired.
-- FMOD's native library (from fmod.com — it cannot be redistributed)
-  goes beside the executable for FMOD audio. If FMOD is unavailable,
-  the included SDL2 stereo fallback plays the loose Ogg Vorbis and
-  PCM/float WAV assets in `sounds/`. It supports stereo direction,
-  distance gain and wall muffling, but not HRTF or encrypted packs.
-  Speech uses Prism and the player's screen reader automatically.
+- Keep the loose `sounds/` tree. OpenAL plays Ogg Vorbis and PCM/float WAV
+  with 3D positioning, and supports HRTF and wall muffling when available.
+  If OpenAL cannot open an output device, SDL2 provides a stereo fallback
+  with direction, distance gain and wall muffling, but no HRTF. Neither
+  backend plays directly from the encrypted sound archive. Speech uses
+  Prism and the player's screen reader automatically.
 - Settings live beside the executable (`settings.json`, encrypted;
   per-machine key in `settings.key`). They are per machine, never per
   character.
@@ -30,9 +27,11 @@ world, press question mark for the current controls.
 The Windows installer runs the game in an SDL2 window without a console.
 
 Run the desktop project with `dotnet run --project src/OpenWorld.Client -- --sdl-window`
-to try the resizable SDL2 window with physical keyboard input. SDL2 must be
-installed (on Windows, put `SDL2.dll` beside the executable). The window is
-intentionally blank: speech and game audio still provide the interface.
+to try the resizable SDL2 window with physical keyboard input. Windows x64
+builds copy both the [SDL2 DLL](../third_party/sdl2/README.md) and the
+[OpenAL DLL](../third_party/openal-soft/README-OPENAL.txt) from the repo.
+On other desktop platforms, install the audio libraries through your OS. The window is intentionally blank: speech
+and game audio still provide the interface.
 The opt-in development build still uses the console executable. Press F2 in
 a writable field to open the touch keyboard
 inside the same SDL2 window. The board also opens on edit focus when SDL2

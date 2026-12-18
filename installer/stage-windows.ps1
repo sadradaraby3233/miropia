@@ -17,17 +17,24 @@ $header = [BitConverter]::ToInt32($pe, 0x3c)
 if ([BitConverter]::ToUInt32($pe, $header) -ne 0x00004550 -or [BitConverter]::ToUInt16($pe, $header + 24 + 68) -ne 2) {
     throw 'Windows client was not built as a no-console executable.'
 }
-$sdlTemp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $sdlTemp | Out-Null
-try {
-    $zip = Join-Path $sdlTemp 'SDL2.zip'
-    Invoke-WebRequest -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10-win32-x64.zip' -OutFile $zip
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '6cf9706eefd0a4a06dc764007934d428afaf029fabdd408a9e646048c91e18fb') {
-        throw 'Unexpected SDL2 download.'
+function Test-BundledAudio([string]$Vendor, [string]$Source, [string[]]$RuntimeFiles) {
+    $vendorDir = Join-Path $root "third_party/$Vendor"
+    $expected = @($Source) + $RuntimeFiles
+    $found = @()
+    foreach ($line in (Get-Content -LiteralPath "$vendorDir/SHA256SUMS.txt")) {
+        if ($line -cnotmatch '^([a-f0-9]{64})  ([A-Za-z0-9.-]+)$') { throw 'Invalid vendor checksum line.' }
+        $digest = $Matches[1]; $file = $Matches[2]
+        if ($file -cnotin $expected -or $file -cin $found) { throw 'Unexpected or duplicate vendor file.' }
+        $found += $file
+        if ((Get-FileHash -LiteralPath "$vendorDir/$file" -Algorithm SHA256).Hash -ne $digest) { throw "Vendor checksum mismatch: $file" }
+        if ($file -cin $RuntimeFiles -and (Get-FileHash -LiteralPath (Join-Path $stage.FullName $file) -Algorithm SHA256).Hash -ne $digest) {
+            throw "Windows publish did not stage the vendored file: $file"
+        }
     }
-    Expand-Archive -LiteralPath $zip -DestinationPath $sdlTemp
-    Copy-Item -LiteralPath (Join-Path $sdlTemp 'SDL2.dll'),(Join-Path $sdlTemp 'README-SDL.txt') -Destination $stage.FullName
-} finally { Remove-Item -LiteralPath $sdlTemp -Recurse -Force }
+    if ($found.Count -ne $expected.Count) { throw 'Vendor checksum list is incomplete.' }
+}
+Test-BundledAudio 'sdl2' 'SDL2-2.32.10.tar.gz' @('SDL2.dll','README-SDL.txt','LICENSE-SDL.txt')
+Test-BundledAudio 'openal-soft' 'openal-soft-1.25.2.tar.gz' @('OpenAL32.dll','README-OPENAL.txt','LICENSE-OPENAL.txt')
 $tracked = & git ls-files -- 'server/map' 'server/items' 'server/npcs' 'server/recipes' 'server/data' 'server/motd.txt' 'client/sounds'
 if ($LASTEXITCODE -ne 0 -or !$tracked) { throw 'Cannot list tracked game data.' }
 foreach ($file in $tracked) {

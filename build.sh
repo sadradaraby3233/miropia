@@ -211,7 +211,7 @@ do_build_game() {
     say "  $OUT_DIR/OpenWorld.Client    start the game with this"
     say "  $OUT_DIR/host/OpenWorld.Server   run a dedicated server (set OPENWORLD_DATA_KEY first)"
     say "Two honest notes:"
-    say "  - Sound prefers FMOD. If unavailable, the included stereo fallback plays loose Ogg and WAV sounds."
+    say "  - Sound uses OpenAL with an SDL stereo fallback for loose Ogg and WAV sounds."
     say "  - Speech uses your screen reader (Prism) where available, with a built-in voice as fallback."
     return 0
 }

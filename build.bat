@@ -170,6 +170,6 @@ echo Done. The playable copy is in %OUT_DIR%\:
 echo   %OUT_DIR%\OpenWorld.Client.exe          start the game with this
 echo   %OUT_DIR%\host\OpenWorld.Server.exe   run a dedicated server (set OPENWORLD_DATA_KEY first)
 echo Two honest notes:
-echo   - Sound prefers FMOD. If unavailable, the included stereo fallback plays loose Ogg and WAV sounds.
+echo   - Sound uses OpenAL with an SDL stereo fallback for loose Ogg and WAV sounds.
 echo   - Speech uses your screen reader (Prism) where available, with a built-in voice as fallback.
 exit /b 0

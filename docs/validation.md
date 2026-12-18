@@ -26,7 +26,7 @@ binds loopback on an available port and exchanges ordinary game traffic.
 
 - The source pass was focused. It is not a line-by-line sign-off, a security
   audit, a multi-day soak, or proof of every platform and settings combination.
-- Real NVDA, JAWS, VoiceOver, and hardware FMOD playback still need device
+- Real NVDA, JAWS, VoiceOver, and hardware OpenAL playback still need device
   testing. Terminal announcements verify text and order, not a screen
   reader's voice or pronunciation. The SDL fallback is stereo, not HRTF.
 - Use loose sounds to play. The packer can create and read an encrypted sound

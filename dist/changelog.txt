@@ -4,6 +4,10 @@ it says what you will notice, not what changed in the code.
 
 UNRELEASED
 
+Windows now uses OpenAL for sound, with SDL stereo as the fallback. The
+Windows build includes both audio DLLs. You do not need to download them
+separately.
+
 If your settings cannot be saved, the game now says so instead of telling you
 they were saved.
 

@@ -12,7 +12,7 @@ is C# on .NET 8. (Migration history: `MIGRATION.md`.)
 | `OpenWorld.Engine` | The custom engine. Zero package dependencies: fixed 60 Hz tick, world maths, spatial audio model (pan/gain/low-pass occlusion), sound library, speech with priorities, menus, speech-only forms, the OWV1 encrypted sound vault, measurement sentences. |
 | `OpenWorld.Physics` | Jolt-backed continuous physics (JoltPhysicsSharp, MIT): colliders rebuilt from live areas on a structure version, ballistic throws and kicks, ridden-vehicle bodies, momentum falls, person capsules, per-surface contact response. The tile world stays authoritative; simulation answers come back as whole tiles. |
 | `OpenWorld.Shared` | Wire protocol constants, chat rules, and the encrypted-session cryptography (ECDH + HKDF + AES-256-GCM) shared by client and server — one implementation, both halves. |
-| `OpenWorld.Backends` | FMOD audio (`FmodAudio`), SDL2 stereo audio, and Prism speech (`Refractor`) behind the engine backend interfaces, with a system speech fallback. |
+| `OpenWorld.Backends` | OpenAL spatial audio, SDL2 stereo fallback, and Prism speech (`Refractor`) behind the engine backend interfaces, with a system speech fallback. |
 | `OpenWorld.Server` | The authoritative server (`GameServer`), LiteNetLib UDP transport, world/map/items/NPCs/accounts, game systems, and the Builder's server half. |
 | `OpenWorld.Client` | The player client: menus, screen-reader forms, encrypted online link, or the same server hosted in-process for playing alone. |
 | `OpenWorld.Packer` | Data tools: pack/list the sound vault, rotate account keys. |
@@ -37,7 +37,7 @@ is C# on .NET 8. (Migration history: `MIGRATION.md`.)
   behaviour.
 - **Sound is positional and occluded**: every listener hears the world
   through per-listener wall blockage (mass law → low-pass), rendered
-  by FMOD or the stereo fallback; speech goes through Prism to the player's own screen
+  by OpenAL or the SDL stereo fallback; speech goes through Prism to the player's own screen
   reader, with braille, at their voice and speed.
 
 ## Network and security
@@ -75,8 +75,8 @@ dotnet run --project src/OpenWorld.Server     # needs OPENWORLD_DATA_KEY
 dotnet run --project src/OpenWorld.Client
 ```
 
-FMOD's native library is not included. With loose Ogg Vorbis or supported
-WAV assets, the client can play through the bundled SDL2 stereo fallback
-without it. Stereo fallback does not support HRTF or encrypted vault
+Windows x64 includes OpenAL Soft and SDL2. OpenAL is the primary output
+for loose Ogg Vorbis or supported WAV assets. If it cannot open an output
+device, the client falls back to SDL2 stereo. Stereo fallback does not support HRTF or encrypted vault
 playback. Speech uses Prism when available and otherwise tries a system
 voice. See [validation](docs/validation.md) for the tested paths and limits.

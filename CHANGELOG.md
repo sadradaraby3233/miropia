@@ -282,17 +282,10 @@ sound library, accessible menus, input-mode stack) and the OWV1 sound vault
 (AES-256-GCM per entry, PBKDF2-HMAC-SHA256, authenticated -- replacing the
 AES-CBC + base64 + reverse + sprinkle stack in `shared/secure_store.nvgt`).
 
-**Sound backend is now FMOD** (`src/OpenWorld.Backends/FmodBackend.cs`, via
-the FmodAudio wrapper, github.com/sunkin351/FmodAudio), replacing the Phase 2
-NAudio backend, which is deleted. True 3D positioning, per-channel low-pass
-occlusion and channel groups mirroring the mixer tree are FMOD's; our
-Spatializer still computes pan/gain/cutoff so tested behaviour is what FMOD
-is told to play. FMOD's licence forbids redistributing its native binaries:
-releases must place `fmod.dll`/`libfmod.so` beside the game (from
-fmod.com/download), and `FmodBackend.Available` + a recording-backend
-fallback keep the game runnable without them. `IAudioVoice` gained
-`SetSourcePosition` and `IAudioBackend` gained `SetListener`/`Update` for
-true-3D backends; `WorldAudio` forwards both.
+The audio interface gained `SetSourcePosition`, `SetListener` and `Update`
+for true 3D backends. `WorldAudio` forwards them and computes distance gain
+and wall muffling. The current Windows client uses OpenAL with an SDL stereo
+fallback.
 
 **Speech backend is now Prism** (`src/OpenWorld.Backends/PrismSpeechSink.cs`,
 via Refractor, github.com/trypsynth/refractor, wrapping

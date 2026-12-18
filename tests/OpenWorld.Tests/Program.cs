@@ -638,6 +638,31 @@ using (var wavWriter = new BinaryWriter(File.Create(stereoWav)))
 var decoded = StereoBackend.Decode(stereoWav);
 Check(decoded is { Channels: 1, Rate: 48000, Frames: 2 } && decoded.Samples.SequenceEqual(new[] { 0.5f, -0.5f }), "stereo: PCM WAV decodes to the expected samples");
 
+// Optional native-device integration check. The caller can select the OpenAL
+// Soft null output driver or force unavailable OpenAL with an invalid driver.
+if (Environment.GetEnvironmentVariable("MIROPIA_EXPECT_AUDIO_BACKEND") is { Length: > 0 } expectedAudio)
+{
+    using var chosenAudio = new DesktopAudioDevice(tmp);
+    Eq(expectedAudio, chosenAudio.Name, "desktop audio: selected the expected native backend");
+    var voice = chosenAudio.Backend.Play(Path.GetFileName(stereoWav), MixerCategory.Sfx, loop: true);
+    Check(voice is not null, "desktop audio: native backend accepted and loaded a WAV fixture");
+    if (voice is not null)
+    {
+        chosenAudio.Backend.SetListener(new ListenerPose(0, 0, 0, 45));
+        voice.SetSourcePosition(1, 0, 0);
+        voice.SetVolumeDb(-18);
+        voice.SetSpatial(1, -6, 1800);
+        voice.SetPitchRatio(1);
+        voice.SeekMilliseconds(0);
+        voice.StartPlayback();
+        System.Threading.Thread.Sleep(60);
+        Check(voice.IsPlaying, "desktop audio: native playback remains active for a looping fixture");
+        voice.Stop();
+        chosenAudio.Backend.Update();
+        Check(!voice.IsPlaying, "desktop audio: stopping releases the playing voice");
+    }
+}
+
 // --- Vault + SecureStore: round-trip, wrong key, tamper  ---
 Directory.CreateDirectory(Path.Combine(tmp, "sfx"));
 File.WriteAllBytes(Path.Combine(tmp, "sfx", "step.ogg"), new byte[] { 1, 2, 3, 4 });

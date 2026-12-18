@@ -10,8 +10,8 @@ dotnet run --project src/OpenWorld.Client
 
 Choose **Play on this computer** to play without a dedicated server. Once
 inside the world, press question mark for the current key guide. The client
-uses FMOD when the native library is present and otherwise plays the loose
-Ogg Vorbis and supported WAV files through SDL2. Speech goes through Prism
+uses OpenAL for loose Ogg Vorbis and supported WAV files, with SDL2 stereo
+as a fallback if OpenAL cannot open a device. Speech goes through Prism
 or a system speech fallback; `--text` is useful for debugging announcements.
 
 `OpenWorld.Engine` is the dependency-free audio, input, timing, form and

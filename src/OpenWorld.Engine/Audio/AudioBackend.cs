@@ -13,7 +13,7 @@ public interface IAudioVoice
     /// <summary>Pan -1..1, extra gain in dB, low-pass cutoff in Hz.</summary>
     void SetSpatial(double pan, double gainDb, double cutoffHz);
     /// <summary>Source position in metres, for backends with true 3D
-    /// (FMOD). Pan-based backends may ignore it; the pan above always
+    /// positioning. Pan-based backends may ignore it; the pan above always
     /// carries the same information in stereo form.</summary>
     void SetSourcePosition(double xMetres, double yMetres, double zMetres) { }
     /// <summary>Start a voice after the caller has configured its initial parameters.</summary>
@@ -25,7 +25,7 @@ public interface IAudioVoice
 /// The audio device seam. The engine (WorldAudio, MusicPlayer, ...) never
 /// touches a device API: it resolves logical names, computes stereo
 /// parameters with Spatializer, and hands entries to this backend.
-/// Implementations: FMOD via OpenWorld.Backends (the shipping backend),
+/// Implementations: OpenAL via OpenWorld.Backends (primary desktop backend),
 /// the software stereo backend, and RecordingAudioBackend for tests. Entry is
 /// a resolved path, or "pack:name" for a vault entry (Phase 5).
 /// </summary>
@@ -36,8 +36,8 @@ public interface IAudioBackend
     /// <summary>Listener position/facing in world units, for true-3D
     /// backends. Called whenever the listener moves.</summary>
     void SetListener(ListenerPose pose) { }
-    /// <summary>Per-iteration pump for backends that need one (FMOD's
-    /// system update). Called by the client loop; harmless otherwise.</summary>
+    /// <summary>Per-iteration pump, for example to reclaim finished voices.
+    /// Called by the client loop; harmless otherwise.</summary>
     void Update() { }
 }
 

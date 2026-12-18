@@ -12,6 +12,17 @@
     <OutputType>WinExe</OutputType>
     <DefineConstants>$(DefineConstants);MIROPIA_WINDOWS_WINDOW</DefineConstants>
   </PropertyGroup>
+  <Import Project="../../third_party/sdl2/Build.props" />
+  <ItemGroup Condition="'$(MiropiaUseVendoredSdl)' == 'true'">
+    <None Include="$(MiropiaVendoredSdlDir)SDL2.dll;$(MiropiaVendoredSdlDir)README-SDL.txt;$(MiropiaVendoredSdlDir)LICENSE-SDL.txt"
+          Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MiropiaUseVendoredSdl)' == 'true'">
+    <None Include="../../third_party/openal-soft/OpenAL32.dll;../../third_party/openal-soft/README-OPENAL.txt;../../third_party/openal-soft/LICENSE-OPENAL.txt"
+          Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../OpenWorld.Client.Core/OpenWorld.Client.Core.csproj" />
     <ProjectReference Include="../OpenWorld.Backends/OpenWorld.Backends.csproj" />

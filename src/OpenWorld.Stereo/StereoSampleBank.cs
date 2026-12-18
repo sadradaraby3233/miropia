@@ -29,9 +29,8 @@ public sealed class StereoSampleBank
         if (entry.StartsWith("pack:", StringComparison.Ordinal)) return null;
         try
         {
-            string path = Path.GetFullPath(Path.Combine(_root, entry));
-            string relative = Path.GetRelativePath(_root, path);
-            if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
+            string? path = ResolveLoosePath(_root, entry);
+            if (path is null) return null;
             if (!_cache.TryGetValue(path, out StereoClip? clip))
             {
                 clip = Decode(path);
@@ -48,6 +47,15 @@ public sealed class StereoSampleBank
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException)
         { return null; }
+    }
+
+    internal static string? ResolveLoosePath(string root, string entry)
+    {
+        if (entry.StartsWith("pack:", StringComparison.Ordinal)) return null;
+        string path = Path.GetFullPath(Path.Combine(root, entry));
+        string relative = Path.GetRelativePath(root, path);
+        return Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            ? null : path;
     }
 
     internal static StereoClip? Decode(string path)
