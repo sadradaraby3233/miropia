@@ -47,6 +47,30 @@ Check(SdlDesktopInput.MapKeyDown('e', 0x240) is null && SdlDesktopInput.MapText(
 Check(SdlDesktopInput.MapText('2') is { Key: GameKey.D2 } && SdlDesktopInput.MapText(' ') is { Key: GameKey.Space },
     "SDL desktop input: digit and space text events keep gameplay bindings");
 
+var touchSpeechSink = new RecordingSpeechSink();
+var touchSpeech = new SpeechOutput(touchSpeechSink);
+var sdlForm = new AudioForm(touchSpeech);
+var sdlBoardTest = new SdlTouchBoard(sdlForm.AddEdit("Name"), touchSpeech, null);
+sdlBoardTest.Pointer(0, 1, true, 20, 120, 720, 548);
+sdlBoardTest.Pointer(1, 1, true, 80, 120, 720, 548);
+Check(sdlBoardTest.Result?.Text == "", "SDL touch board: a contact can explore without inserting text");
+sdlBoardTest.Pointer(2, 1, true, 80, 120, 720, 548);
+Check(sdlBoardTest.Result?.Text == "2", "SDL touch board: release commits only the final key");
+sdlBoardTest.Pointer(0, 1, true, 20, 120, 720, 548);
+sdlBoardTest.Pointer(0, 2, true, 80, 120, 720, 548);
+sdlBoardTest.Pointer(2, 1, true, 20, 120, 720, 548);
+sdlBoardTest.Pointer(2, 2, true, 80, 120, 720, 548);
+Check(sdlBoardTest.Result?.Text == "2", "SDL touch board: overlapping contacts do not type anything");
+sdlBoardTest.Pointer(0, 3, true, 20, 120, 720, 548);
+sdlBoardTest.CancelContacts();
+sdlBoardTest.Pointer(2, 3, true, 20, 120, 720, 548);
+Check(sdlBoardTest.Result?.Text == "2", "SDL touch board: focus loss cancels any incomplete contact");
+var sdlProtectedBoard = new SdlTouchBoard(sdlForm.AddEdit("Password", masked: true), touchSpeech, null);
+sdlProtectedBoard.Key(SdlDesktopInput.MapText('x')!.Value);
+Check(touchSpeech.HistoryNewestFirst().FirstOrDefault() == "star", "SDL touch board: physical protected input speaks a mask, not the character");
+sdlProtectedBoard.Key(SdlDesktopInput.MapKeyDown(27, 0)!.Value);
+Check(sdlProtectedBoard.Done && sdlProtectedBoard.Result is null, "SDL touch board: Escape discards the edit buffer");
+
 // Desktop announcements have one route by default, so a screen reader that
 // reads terminal updates does not get a second copy of the same event.
 var primaryDesktopSpeech = new TrackingSpeechSink();

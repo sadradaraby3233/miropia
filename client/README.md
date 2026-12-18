@@ -32,4 +32,6 @@ to try the resizable SDL2 window with physical keyboard input. SDL2 must be
 installed (on Windows, put `SDL2.dll` beside the executable). The window is
 intentionally blank: speech and game audio still provide the interface.
 The regular console launch is unchanged. This opt-in build still uses the
-console executable, and the embedded touch keyboard is not implemented yet.
+console executable. Press F2 in a writable field to open the touch keyboard
+inside the same SDL2 window. The board also opens on edit focus when SDL2
+detects a touch device.

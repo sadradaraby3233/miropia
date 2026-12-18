@@ -185,25 +185,38 @@ public sealed class Screens : IClientPresentation
         while (!form.Done)
         {
             PumpScreen(pump);
-            if (_input is ConsoleDesktopInput && OperatingSystem.IsWindows() && form.Focused != autoShown)
+            if (form.Focused != autoShown)
             {
                 autoShown = form.Focused;
-                if (WindowsTouchEditor.HasTouch && autoShown is EditControl { ReadOnly: false } automatic)
-                    OpenTouchEditor(automatic, pump);
+                if (autoShown is EditControl { ReadOnly: false } automatic)
+                {
+                    if (_input is SdlDesktopInput { HasTouch: true }) OpenSdlEditor(automatic, pump);
+                    else if (_input is ConsoleDesktopInput && OperatingSystem.IsWindows() && WindowsTouchEditor.HasTouch)
+                        OpenTouchEditor(automatic, pump);
+                }
             }
             if (_input.TryRead(out var raw))
             {
                 _speech.InterruptForInput();
                 var (key, _, typed, shift, alt, control) = raw;
-                if (key == GameKey.F2 && _input is ConsoleDesktopInput && OperatingSystem.IsWindows() && !shift && !alt && !control &&
-                    form.Focused is EditControl { ReadOnly: false } touchField)
-                { OpenTouchEditor(touchField, pump); continue; }
+                if (key == GameKey.F2 && !shift && !alt && !control && form.Focused is EditControl { ReadOnly: false } touchField)
+                {
+                    if (_input is SdlDesktopInput) { OpenSdlEditor(touchField, pump); continue; }
+                    if (OperatingSystem.IsWindows()) { OpenTouchEditor(touchField, pump); continue; }
+                }
                 bool wasEditing = form.Focused is EditControl { ReadOnly: false } or ComboControl;
                 if (form.Handle(key, typed, shift, alt, control) && wasEditing)
                     TypingFeedback?.Physical(key, typed, alt, control);
             }
             else Thread.Sleep(5);
         }
+    }
+
+    private void OpenSdlEditor(EditControl edit, Action pump)
+    {
+        if (_input is SdlDesktopInput sdl && sdl.Edit(edit, _speech, TypingFeedback, () => PumpScreen(pump)) is { } input)
+        { edit.Text = input.Text; edit.Cursor = input.Cursor; }
+        if (edit.Masked) _speech.Say(edit.Label + ", protected.");
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]

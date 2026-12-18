@@ -1,6 +1,8 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using OpenWorld.Engine.Audio;
+using OpenWorld.Engine.Forms;
 using OpenWorld.Engine.Input;
 
 namespace OpenWorld.Client;
@@ -10,13 +12,16 @@ namespace OpenWorld.Client;
 public sealed class SdlDesktopInput : IDesktopInput, IDisposable
 {
     private const uint Video = 0x20, QuitEvent = 0x100, WindowEvent = 0x200,
-        KeyDown = 0x300, KeyUp = 0x301, TextInput = 0x303;
-    private const byte FocusLost = 13, Close = 14;
+        KeyDown = 0x300, KeyUp = 0x301, TextInput = 0x303,
+        MouseMove = 0x400, MouseDown = 0x401, MouseUp = 0x402,
+        FingerDown = 0x700, FingerUp = 0x701, FingerMove = 0x702;
+    private const byte Expose = 3, Resized = 5, SizeChanged = 6, FocusLost = 13, Close = 14;
     private const int ScancodeMask = 1 << 30;
     private const int Centered = 0x2fff0000;
     private readonly Queue<DesktopKeyEvent> _pending = new();
     private readonly uint _windowId;
-    private nint _window;
+    private nint _window, _renderer;
+    private SdlTouchBoard? _board;
     private bool _video;
     private ushort _modifiers;
     public Action? ToggleKeyboardSounds { get; set; }
@@ -30,6 +35,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
             _window = Native.CreateWindow(title, Centered, Centered, 820, 460, 0x4 | 0x20);
             if (_window == 0) throw new InvalidOperationException(Native.Error());
             _windowId = Native.GetWindowId(_window);
+            Native.SetWindowMinimumSize(_window, 520, 300);
             Native.StartTextInput();
         }
         catch { Dispose(); throw; }
@@ -41,17 +47,83 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         return _pending.TryDequeue(out input);
     }
 
+    internal bool HasTouch => Native.GetNumTouchDevices() > 0;
+
+    internal (string Text, int Cursor)? Edit(EditControl source, SpeechOutput speech, ClientTypingFeedback? feedback, Action pump)
+    {
+        if (_renderer == 0) _renderer = Native.CreateRenderer(_window, -1, 1);
+        if (_renderer == 0) { speech.Say("The on-screen keyboard could not open."); return null; }
+        var board = new SdlTouchBoard(source, speech, feedback);
+        _board = board;
+        try
+        {
+            speech.Say(source.Label + ". Touch or click a key. Enter accepts. Escape cancels.");
+            DrawBoard();
+            while (!board.Done)
+            {
+                pump();
+                if (TryRead(out var input)) board.Key(input);
+                else if (!board.Done) Thread.Sleep(5);
+            }
+            return board.Result;
+        }
+        finally
+        {
+            _board = null;
+            Native.CaptureMouse(0);
+            Native.SetRenderDrawColor(_renderer, 0, 0, 0, 255);
+            Native.RenderClear(_renderer);
+            Native.RenderPresent(_renderer);
+        }
+    }
+
+    private void DrawBoard()
+    {
+        if (_board is not { Done: false } board) return;
+        Native.GetWindowSize(_window, out int width, out int height);
+        bool changed = false;
+        board.Draw(width, height, (x, y, w, h, rgb) =>
+        {
+            changed = true;
+            var rect = new Rect { X = x, Y = y, W = w, H = h };
+            Native.SetRenderDrawColor(_renderer, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, 255);
+            Native.RenderFillRect(_renderer, ref rect);
+        });
+        if (changed) Native.RenderPresent(_renderer);
+    }
+
     public void PumpEvents()
     {
         // Bounded polling keeps the game/audio loop live if input floods.
         for (int n = 0; n < 64 && Native.PollEvent(out var e) != 0; n++)
         {
             if (e.Type == QuitEvent) throw new SdlWindowClosedException();
+            if (e.Type is FingerDown or FingerUp or FingerMove)
+            {
+                if (e.TouchId != -1 && e.FingerWindowId == _windowId && _board is { } board)
+                {
+                    Native.GetWindowSize(_window, out int w, out int h);
+                    board.Pointer(e.Type == FingerDown ? 0 : e.Type == FingerMove ? 1 : 2,
+                        e.FingerId, true, e.FingerX * w, e.FingerY * h, w, h);
+                }
+                continue;
+            }
             if (e.WindowId != _windowId) continue;
+            if (e.Type is MouseDown or MouseUp or MouseMove)
+            {
+                if (_board is { } board && e.MouseId != uint.MaxValue && (e.Type == MouseMove || e.MouseButton == 1))
+                {
+                    if (e.Type != MouseMove) Native.CaptureMouse(e.Type == MouseDown ? 1 : 0);
+                    Native.GetWindowSize(_window, out int w, out int h);
+                    board.Pointer(e.Type == MouseDown ? 0 : e.Type == MouseMove ? 1 : 2, 0, false, e.MouseX, e.MouseY, w, h);
+                }
+                continue;
+            }
             if (e.Type == WindowEvent)
             {
                 if (e.WindowKind == Close) throw new SdlWindowClosedException();
-                if (e.WindowKind == FocusLost) { _pending.Clear(); _modifiers = 0; }
+                if (e.WindowKind == FocusLost) { _pending.Clear(); _modifiers = 0; _board?.CancelContacts(); }
+                if (e.WindowKind is Expose or Resized or SizeChanged) _board?.Redraw();
             }
             else if (e.Type is KeyDown or KeyUp)
             {
@@ -67,6 +139,7 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
                     if (_pending.Count < 128 && MapText(c, _modifiers) is { } text) _pending.Enqueue(text);
             }
         }
+        DrawBoard();
     }
 
     // Printable characters come from the text event, not from keydown:
@@ -111,9 +184,13 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
 
     public void Dispose()
     {
+        if (_renderer != 0) { Native.DestroyRenderer(_renderer); _renderer = 0; }
         if (_window != 0) { Native.StopTextInput(); Native.DestroyWindow(_window); _window = 0; }
         if (_video) { Native.QuitSubSystem(Video); _video = false; }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int X, Y, W, H; }
 
     // SDL2's event union is 56 bytes on the supported 32/64-bit ABIs.
     [StructLayout(LayoutKind.Explicit, Size = 56)]
@@ -125,6 +202,15 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         [FieldOffset(13)] public byte Repeat;
         [FieldOffset(20)] public int KeyCode;
         [FieldOffset(24)] public ushort Modifiers;
+        [FieldOffset(12)] public uint MouseId;
+        [FieldOffset(16)] public byte MouseButton;
+        [FieldOffset(20)] public int MouseX;
+        [FieldOffset(24)] public int MouseY;
+        [FieldOffset(8)] public long TouchId;
+        [FieldOffset(16)] public long FingerId;
+        [FieldOffset(24)] public float FingerX;
+        [FieldOffset(28)] public float FingerY;
+        [FieldOffset(44)] public uint FingerWindowId;
         [FieldOffset(12)] public uint T0;
         [FieldOffset(16)] public uint T1;
         [FieldOffset(20)] public uint T2;
@@ -164,6 +250,16 @@ public sealed class SdlDesktopInput : IDesktopInput, IDisposable
         [DllImport(Lib, EntryPoint = "SDL_StartTextInput", CallingConvention = CallingConvention.Cdecl)] internal static extern void StartTextInput();
         [DllImport(Lib, EntryPoint = "SDL_StopTextInput", CallingConvention = CallingConvention.Cdecl)] internal static extern void StopTextInput();
         [DllImport(Lib, EntryPoint = "SDL_PollEvent", CallingConvention = CallingConvention.Cdecl)] internal static extern int PollEvent(out Event e);
+        [DllImport(Lib, EntryPoint = "SDL_SetWindowMinimumSize", CallingConvention = CallingConvention.Cdecl)] internal static extern void SetWindowMinimumSize(nint window, int width, int height);
+        [DllImport(Lib, EntryPoint = "SDL_GetWindowSize", CallingConvention = CallingConvention.Cdecl)] internal static extern void GetWindowSize(nint window, out int width, out int height);
+        [DllImport(Lib, EntryPoint = "SDL_GetNumTouchDevices", CallingConvention = CallingConvention.Cdecl)] internal static extern int GetNumTouchDevices();
+        [DllImport(Lib, EntryPoint = "SDL_CaptureMouse", CallingConvention = CallingConvention.Cdecl)] internal static extern int CaptureMouse(int enabled);
+        [DllImport(Lib, EntryPoint = "SDL_CreateRenderer", CallingConvention = CallingConvention.Cdecl)] internal static extern nint CreateRenderer(nint window, int index, uint flags);
+        [DllImport(Lib, EntryPoint = "SDL_DestroyRenderer", CallingConvention = CallingConvention.Cdecl)] internal static extern void DestroyRenderer(nint renderer);
+        [DllImport(Lib, EntryPoint = "SDL_SetRenderDrawColor", CallingConvention = CallingConvention.Cdecl)] internal static extern int SetRenderDrawColor(nint renderer, byte red, byte green, byte blue, byte alpha);
+        [DllImport(Lib, EntryPoint = "SDL_RenderClear", CallingConvention = CallingConvention.Cdecl)] internal static extern int RenderClear(nint renderer);
+        [DllImport(Lib, EntryPoint = "SDL_RenderFillRect", CallingConvention = CallingConvention.Cdecl)] internal static extern int RenderFillRect(nint renderer, ref Rect rect);
+        [DllImport(Lib, EntryPoint = "SDL_RenderPresent", CallingConvention = CallingConvention.Cdecl)] internal static extern void RenderPresent(nint renderer);
         [DllImport(Lib, EntryPoint = "SDL_GetError", CallingConvention = CallingConvention.Cdecl)] private static extern nint GetError();
         internal static string Error() => Marshal.PtrToStringUTF8(GetError()) ?? "SDL window unavailable";
     }
