@@ -287,10 +287,19 @@ public sealed class Screens : IClientPresentation
         settings.TurnDegrees = turn.FindIndex(r => r.Selected) switch { 0 => 15, 2 => 90, _ => 45 };
         settings.Sizing = (SizingMetric)sizing.FindIndex(r => r.Selected);
         settings.Weight = (WeightMetric)weight.FindIndex(r => r.Selected);
-        settings.Save();
-        _speech.Say("Options saved.", SpeechPriority.Response);
+        bool saved = settings.Save();
+        _speech.Say(OptionsSavedMessage(saved), SpeechPriority.Response);
         return true;
     }
+
+    /// <summary>What the Options screen says after trying to save. A save that
+    /// failed must not be reported as a success: a player who cannot see the
+    /// screen has no other way to find out. The update and typing-sound toggles
+    /// already report a failed save this way. The failure sentence says only
+    /// that the save failed, because what still applies afterwards depends on
+    /// why it failed.</summary>
+    public static string OptionsSavedMessage(bool saved) =>
+        saved ? "Options saved." : "The options could not be saved.";
 
     /// <summary>One line of text (chat, names, quantities): an edit and
     /// two buttons, the smallest form there is. "" if backed out.</summary>

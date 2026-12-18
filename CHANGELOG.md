@@ -8,6 +8,17 @@ names systems and files.
 
 ## Unreleased
 
+### Options save feedback
+
+`Screens.OptionsForm` ignored the result of `SettingsStore.Save()` and always
+said "Options saved." A save fails when the settings file cannot be opened with
+the current key, when the folder is read-only, or when the write itself fails,
+and the player then lost the change at exit with no warning. The screen now says
+so, in the same shape the update toggle and the typing-sound toggle already use.
+`Screens.OptionsSavedMessage` keeps the sentence in one place and the options
+save feedback checks in `tests/OpenWorld.Tests` cover it against a real failed
+save rather than a stand-in.
+
 ### Bicycle audio
 
 The client plays the existing mount, pedal, wheel, freewheel, brake and
