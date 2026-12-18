@@ -25,6 +25,25 @@ void Check(bool ok, string name)
 }
 void Eq<T>(T want, T got, string name) => Check(EqualityComparer<T>.Default.Equals(want, got), $"{name} (want {want}, got {got})");
 
+// Desktop announcements have one route by default, so a screen reader that
+// reads terminal updates does not get a second copy of the same event.
+var primaryDesktopSpeech = new TrackingSpeechSink();
+var consoleDesktopSpeech = new TrackingSpeechSink();
+var routedMenuSpeech = DesktopSpeechRouting.Select([], () => primaryDesktopSpeech, consoleDesktopSpeech);
+var platformMenu = new OpenWorld.Engine.Menus.Menu(new SpeechOutput(routedMenuSpeech), new InputModeStack());
+platformMenu.Add("First", "first"); platformMenu.Add("Second", "second"); platformMenu.MoveNext();
+Check(primaryDesktopSpeech.Spoken.Count == 1 && consoleDesktopSpeech.Spoken.Count == 0,
+    "desktop speech: one menu move speaks once without a console copy");
+Check(ReferenceEquals(consoleDesktopSpeech, DesktopSpeechRouting.Select(["--text"],
+    () => throw new InvalidOperationException("text mode must not load speech"), consoleDesktopSpeech)),
+    "desktop speech: --text uses only the terminal and does not initialize a reader");
+Check(ReferenceEquals(consoleDesktopSpeech, DesktopSpeechRouting.Select([], () => new RecordingSpeechSink(), consoleDesktopSpeech)),
+    "desktop speech: no speech backend falls back to visible terminal output");
+var mirroredSpeech = DesktopSpeechRouting.Select(["--speech-and-text"], () => primaryDesktopSpeech, consoleDesktopSpeech);
+mirroredSpeech.Speak("Mirror this", interrupt: false);
+Check(primaryDesktopSpeech.Spoken.LastOrDefault() == "Mirror this" && consoleDesktopSpeech.Spoken.SequenceEqual(["Mirror this"]),
+    "desktop speech: simultaneous output remains opt-in");
+
 // Android world touch recognition, separate from the menu's two-finger volume.
 var worldTouch = new WorldTouchGesture(swipe: 42, slop: 8, longPress: 500);
 WorldTouchAction WorldSingle(float x, float y, long time)

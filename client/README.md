@@ -19,5 +19,8 @@ dotnet run --project src/OpenWorld.Client
   per-machine key in `settings.key`). They are per machine, never per
   character.
 
-Run the client with `--text` to inspect terminal announcements. In the
+Run the client with `--text` for terminal announcements without game speech.
+Use `--speech-and-text` if you want both speech and terminal announcements.
+The default sends announcements to speech only when a speech backend is
+available, because some screen readers also read terminal output. In the
 world, press question mark for the current controls.

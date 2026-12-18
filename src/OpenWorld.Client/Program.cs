@@ -10,8 +10,8 @@ using OpenWorld.Shared;
 
 // OpenWorld C# client — Phase 4 (see MIGRATION.md).
 // Speech: Prism (the player's own screen reader) by default, the OS
-// voice via the process fallback, console echo always available with
-// --text. Sound: FMOD if available, otherwise the stereo output. Menus are
+// voice via the process fallback. Use --text for console-only output or
+// --speech-and-text for both. Sound: FMOD if available, otherwise the stereo output. Menus are
 // flat; forms speak like a screen reader ("Account name, edit, blank")
 // and only appear where several fields belong together. Every screen
 // pumps the world — nothing here blocks the connection.
@@ -24,9 +24,9 @@ if (!Console.IsOutputRedirected)
 }
 
 bool textOnly = args.Contains("--text");
-ISpeechSink sink = textOnly
-    ? new ConsoleSpeechSink()
-    : new TeeSpeechSink(PrismSpeechSink.CreateDefault(msg => Console.WriteLine(msg)), new ConsoleSpeechSink());
+ISpeechSink sink = DesktopSpeechRouting.Select(args,
+    () => PrismSpeechSink.CreateDefault(Console.WriteLine), new ConsoleSpeechSink());
+using var ownedSpeech = sink as IDisposable;
 var speech = new SpeechOutput(sink);
 var input = new InputModeStack();
 var screens = new Screens(speech);
@@ -339,11 +339,4 @@ internal sealed class ConsoleSpeechSink : ISpeechSink
     public bool IsSpeaking => false;
     public void Speak(string text, bool interrupt) => Console.WriteLine(text);
     public void Stop() { }
-}
-
-internal sealed class TeeSpeechSink(ISpeechSink first, ISpeechSink second) : ISpeechSink
-{
-    public bool IsSpeaking => first.IsSpeaking || second.IsSpeaking;
-    public void Speak(string text, bool interrupt) { first.Speak(text, interrupt); second.Speak(text, interrupt); }
-    public void Stop() { first.Stop(); second.Stop(); }
 }

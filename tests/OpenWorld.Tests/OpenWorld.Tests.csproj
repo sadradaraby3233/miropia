@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="../../src/OpenWorld.Android/WorldInputBuffer.cs" Link="WorldInputBuffer.cs" />
     <Compile Include="../../src/OpenWorld.Client/WindowsDuckChord.cs" Link="WindowsDuckChord.cs" />
+    <Compile Include="../../src/OpenWorld.Client/DesktopSpeechRouting.cs" Link="DesktopSpeechRouting.cs" />
     <Compile Include="../../src/OpenWorld.Android/WorldTouchGesture.cs" Link="WorldTouchGesture.cs" />
     <Compile Include="../../src/OpenWorld.Android/WorldTapGesture.cs" Link="WorldTapGesture.cs" />
     <Compile Include="../../src/OpenWorld.Android/MenuGestureMapping.cs" Link="MenuGestureMapping.cs" />
