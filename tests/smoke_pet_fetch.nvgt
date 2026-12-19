@@ -79,11 +79,18 @@ void main() {
     srv.shutdown();
     game_server cold;
     check("server comes back from cold with the escrow record",cold.start(PORT+1,KEY,true)); cold.set_quiet();
+    bool recovery_blocked=directory_create(fa+".tmp");
     session c;
     c.sign_in("127.0.0.1",PORT+1,A,PASS);
     for (int i=0;i<200 and !c.in_world;i++) { cold.poll(); c.poll(); wait(4); }
     for (int i=0;i<30;i++) { cold.poll(); c.poll(); wait(4); }
-    check("cold rejoin returns exactly one ball and clears escrow without false success",c.in_world and said(@c,"Your fetch ball is back") and bag_count(@cold,1) and !field_bool(pet(@cold),"fetch_escrow") and field_int(pet(@cold),"fetches")==1);
+    check("a failed immediate cold recovery keeps the saved escrow and leaves the client bag empty",recovery_blocked and c.in_world
+        and said(@c,"The ball could not be saved to your bag yet") and c.carrying.find("ball,")<0
+        and bag_count(@cold,0) and field_bool(pet(@cold),"fetch_escrow"));
+    if(recovery_blocked)directory_delete(fa+".tmp");
+    for (int i=0;i<900 and !said(@c,"Your fetch ball is back");i++) { cold.poll(); c.poll(); wait(4); }
+    check("same session recovers exactly one ball without a false successful fetch",c.in_world and said(@c,"Your fetch ball is back")
+        and c.carrying.find("ball,1")>=0 and bag_count(@cold,1) and !field_bool(pet(@cold),"fetch_escrow") and field_int(pet(@cold),"fetches")==1);
     c.leave(); for (int i=0;i<35;i++) { cold.poll(); c.poll(); wait(4); }
     session d;
     d.sign_in("127.0.0.1",PORT+1,A,PASS);

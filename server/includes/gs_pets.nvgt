@@ -267,7 +267,7 @@ mixin class gs_pets {
         heard_at(p,"items/drop/ball",x,y,z,true);
         send_inventory(p);
     }
-    private bool return_fetch_ball(connected_player@ p,pet_state@ pet,bool did_fetch,bool speak=true) {
+    private bool return_fetch_ball(connected_player@ p,pet_state@ pet,bool did_fetch,bool speak=true,bool announce_failure=true) {
         if (!pet.fetch_escrow) return true;
         int bond=pet.bond, fetches=pet.fetches; double cheer=pet.cheer;
         pet.fetch_escrow=false;
@@ -278,7 +278,7 @@ mixin class gs_pets {
         p.carrying.add("ball");
         if (!persist(p)) {
             p.carrying.take("ball"); pet.fetch_escrow=true; pet.bond=bond; pet.fetches=fetches; pet.cheer=cheer;
-            if (speak) notify(p.peer_id,"The ball could not be saved to your bag yet. It is still held by the fetch game.");
+            if (speak and announce_failure) notify(p.peer_id,"The ball could not be saved to your bag yet. It is still held by the fetch game.");
             return false;
         }
         if (pet.fetch_world_id!=0) items.remove(pet.fetch_world_id);
@@ -292,7 +292,8 @@ mixin class gs_pets {
     }
     private void pet_owner_arrived(connected_player@ p) {
         pet_state@ pet=pet_for(p.name);
-        if (@pet!=null and pet.fetch_escrow and pet.fetch_world_id==0) return_fetch_ball(p,pet,false);
+        if (@pet!=null and pet.fetch_escrow and pet.fetch_world_id==0 and !return_fetch_ball(p,pet,false))
+            pet.next_fetch_return=clock.tick_count+120;
     }
     private bool whistle_owned_dog(connected_player@ p) {
         pet_state@ pet=pet_for(p.name); if (@pet==null or !feature_on("pets")) return false;
@@ -330,6 +331,13 @@ mixin class gs_pets {
         animal_state@ a=dog.animal;
         connected_player@ owner=find_name(pet.owner); if (@owner!=null and !owner.playing) @owner=null;
         uint64 now=clock.tick_count;
+        // A cold session may find a saved escrow with no live ball, and its
+        // first recovery write can fail. Keep the claim and retry quietly
+        // without making the player sign out again or counting a fetch.
+        if (@owner!=null and pet.fetch_escrow and pet.fetch_world_id==0
+            and pet.order!="fetch" and pet.order!="return ball" and now>=pet.next_fetch_return) {
+            if (!return_fetch_ball(owner,pet,false,true,false)) pet.next_fetch_return=now+120;
+        }
         bool at_home=dog.z==pet_home_z and dog.within(pet_home_x,pet_home_y,2);
         if (now>=a.next_need) {
             a.next_need=now+TICK_RATE;
