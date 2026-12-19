@@ -39,5 +39,11 @@ void main() {
     check("named sale credits the authored price and saves the bag immediately",purse(A)==18 and a.money==18 and a.carrying.find("stone,1,")==-1);
     srv.give(A,"stone");a.barter_item("stone","tomas");pump();
     check("barter uses the selected shop and does not alter either player's money",purse(A)==18 and purse(B)==20 and a.carrying.find("juice_box,1,")>=0);
+    // Visit Rowan at the real General Store counter, not a test-only vendor.
+    station(market,105,3);srv.teleport(A,104,3,90,0);pump();
+    a.use_here();pump();a.pick_menu(a.menu_name,"trade");pump();
+    check("the General Store lists a football for 8 coins from Rowan",a.trader_fresh and a.trader_npc=="eastgate_market" and a.trader_sells.find("ball,8")>=0);
+    a.buy("ball",a.trader_npc);pump();
+    check("buying the football saves the real ball item and the 8-coin charge",a.money==10 and purse(A)==10 and a.carrying.find("ball,1,")>=0 and said(@a,"You buy ball"));
     srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
 }

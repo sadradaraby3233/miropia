@@ -18,8 +18,8 @@
     }
   ],
   "says": {
-    "default": "Welcome to Eastgate Market. I sell groceries and crafting materials. The hospital is north of Main Street, across the civic plaza.",
-    "shop": "Groceries, crafting supplies and a whistle. Hold it and press Space to blow it."
+    "default": "Welcome to the General Store at Eastgate Market. I sell groceries and crafting materials. The hospital is north of Main Street, across the civic plaza.",
+    "shop": "Groceries, crafting supplies, a whistle and a football. Hold the whistle and press Space to blow it."
   },
   "sells": {
     "bread": 6,
@@ -30,7 +30,8 @@
     "clay": 5,
     "sack": 12,
     "whistle": 6,
-    "pet_brush": 7
+    "pet_brush": 7,
+    "ball": 8
   },
   "shopHours": {
     "opens": 8,
