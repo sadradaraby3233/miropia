@@ -12,8 +12,9 @@ The **Miropia NVGT Android QA build** workflow produces an Actions artifact for
 ARM64 devices running Android 9 or newer. It installs as a separate test app.
 Create a disposable local account. It does not use existing accounts, worlds,
 production signing keys or the stable update channel. Device launch, TalkBack,
-and audio still need hands-on verification. The public release tags still point
-to the original C# builds.
+and audio still need hands-on verification. For Windows x64, use the **Miropia NVGT Windows QA build** workflow's separate
+[preview installer](docs/windows-preview.txt). The public release tags still
+point to the original C# builds.
 
 The standalone preview server listens on loopback only. Do not expose its
 legacy transport or try to load C# account files into it.

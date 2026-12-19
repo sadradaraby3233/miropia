@@ -1,6 +1,19 @@
-name: Miropia NVGT Windows QA tests
+name: Miropia NVGT Windows QA build
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-play-test.yml'
+      - '.gitattributes'
+      - 'client/**'
+      - 'server/**'
+      - 'shared/**'
+      - 'tests/**'
+      - 'installer/**'
+      - 'dist/**'
+      - 'tools/*windows*'
+      - 'tools/qa_audio.nvgt'
   workflow_dispatch:
 
 permissions:
@@ -17,3 +30,29 @@ jobs:
       - name: Build, install in a disposable folder, and run smoke tests
         shell: pwsh
         run: ./tools/windows_qa.ps1
+      - name: Stage the verified ordinary installer and tester notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = (Resolve-Path -LiteralPath 'build/private-qa/Openworld-NVGT-Private-QA-Setup-win-x64.exe').Path
+          if ((Get-AuthenticodeSignature -LiteralPath $installer).Status -ne 'NotSigned') {
+            throw 'QA installer has unexpected Authenticode status. No artifact was retained.'
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'miropia-windows-qa'
+          $null = New-Item -ItemType Directory -Path $out
+          $name = 'Miropia-NVGT-Windows-x64-QA-Setup.exe'
+          $target = Join-Path $out $name
+          Copy-Item -LiteralPath $installer -Destination $target
+          $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          $env:GITHUB_SHA | Set-Content -LiteralPath (Join-Path $out 'SOURCE-COMMIT.txt') -Encoding ascii
+          Copy-Item -LiteralPath 'docs/windows-preview.txt' -Destination (Join-Path $out 'START-HERE.txt')
+          'Unsigned Windows x64 QA installer only. Native CI verified install and local execution using software audio where needed. Real playback, NVDA and title-bar close are not verified. Not a release.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Retain the verified Windows QA installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Miropia-NVGT-Windows-x64-QA
+          path: ${{ runner.temp }}/miropia-windows-qa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

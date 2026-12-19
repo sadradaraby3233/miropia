@@ -1,0 +1,23 @@
+Miropia NVGT, Windows x64 QA preview
+
+1. Download the Miropia-NVGT-Windows-x64-QA artifact from this project's
+   successful GitHub Actions run. Sign into GitHub if prompted. Extract the
+   ZIP. SOURCE-COMMIT.txt identifies the build and SHA256SUMS.txt records the
+   installer checksum.
+2. Run Miropia-NVGT-Windows-x64-QA-Setup.exe from the extracted folder. The
+   installer and Start menu entry are named Openworld NVGT Private QA. The
+   setup is not Authenticode-signed (Windows may show an unknown publisher).
+   Use only the installer from the matching Actions run. If your computer
+   blocks unsigned test apps, follow its administrator's policy.
+3. Leave it in its separate QA folder, not your existing Miropia folder.
+   It installs for the current user and generates its own local data key.
+   Launch Openworld NVGT Private QA from the Start menu. Make a disposable
+   account for local play. Do not enter your existing Miropia account.
+4. Use Escape to return to the main menu, then Escape or Exit to close.
+   The title-bar X is not reliable in the current engine build. Do not launch
+   the standalone server for single-player testing.
+
+This is a local-play preview and requires a working Windows playback device.
+It does not update the C# release or replace any existing account. CI checked
+both programs, install and retention, and used software audio where there was
+no Windows playback device. Real sound output and NVDA are hands-on checks.
