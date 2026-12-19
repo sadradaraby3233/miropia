@@ -1,0 +1,82 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const string USER="stagesfixture", PASS="Fixture7!x", KEY="cooking-stages-fixture-key";
+const uint16 PORT=37562;
+int failures;
+void check(const string&in label,bool ok,const string&in note="") {
+    tlog((ok?"  PASS  ":"  FAIL  ")+label+(note.empty()?"":" -> "+note));if(!ok)failures++;
+}
+void pump(game_server@ srv,session@ s,uint frames=18) {
+    for(uint i=0;i<frames;i++){srv.poll();srv.broadcast_snapshots();s.poll();wait(4);}
+}
+void ticks(game_server@ srv,session@ s,uint64 count) {
+    uint64 until=srv.tick+count;while(srv.tick<until)pump(srv,s,1);pump(srv,s,5);
+}
+bool spoke(session@ s,const string&in text) {
+    for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(text)>=0)return true;return false;
+}
+void add_right(game_server@ srv,session@ s,const string&in item) {
+    s.use_hand(1,item);pump(srv,s);s.interact();pump(srv,s);
+}
+void warm(game_server@ srv,session@ s,uint64 count) {
+    srv.teleport(USER,12,15,90,0);ticks(srv,s,count);
+    srv.teleport(USER,25,25,90,0);pump(srv,s);
+}
+void close_world(game_server@ srv,session@ s) { s.leave();pump(srv,s,28);srv.shutdown(); }
+json_object@ pan_record(const stored_account&in record) {
+    json_object@ body=parse_json(string_base64_decode(record.hands_data));
+    if(@body==null)return null;return parse_json(field_string(body,"left"));
+}
+void main() {
+    string path="../server/players/"+USER+".plinfo";
+    string[] cleanup={path,path+".tmp",path+".bak"};
+    for(uint i=0;i<cleanup.length();i++)if(file_exists(cleanup[i]))file_delete(cleanup[i]);
+    game_server first;check("first stage server starts",first.start(PORT,KEY,true));first.set_quiet();
+    session a;a.create_account("127.0.0.1",PORT,USER,PASS,"cooking@example.invalid",1994,1,2);
+    for(uint i=0;i<300 and !a.in_world;i++)pump(@first,@a,1);
+    check("synthetic account enters",a.in_world);
+    first.teleport(USER,25,25,90,0);pump(@first,@a);
+    first.give(USER,"pan");first.give(USER,"fried_egg");first.give(USER,"egg",2);
+    a.use_hand(0,"pan");pump(@first,@a);add_right(@first,@a,"fried_egg");
+    warm(@first,@a,95);
+    check("one cooked egg begins to catch but is not burnt",spoke(@a,"starting to catch") and !spoke(@a,"has burnt"));
+    add_right(@first,@a,"egg");add_right(@first,@a,"egg");
+    a.notices.resize(0);warm(@first,@a,145);
+    check("raw eggs begin cooking ahead of food already in the pan",spoke(@a,"egg starts to cook") and !spoke(@a,"has burnt") and !spoke(@a,"is done"));
+    close_world(@first,@a);
+    stored_account saved;bool read=first.accounts.load(USER,saved);json_object@ pan=read?pan_record(saved):null;
+    int heat=field_int(pan,"heat"),burn=field_int(pan,"burn");
+    inventory contents;contents.deserialise(field_string(pan,"contents"));
+    check("mixed pan saves both timers and all three items",@pan!=null and heat>=140 and heat<220 and burn>=90 and burn<125 and
+        contents.count_of("egg")==2 and contents.count_of("fried_egg")==1,"heat="+heat+", burn="+burn);
+
+    game_server second;check("cold restart server starts",second.start(PORT+1,KEY,true));second.set_quiet();
+    session b;b.sign_in("127.0.0.1",PORT+1,USER,PASS);
+    for(uint i=0;i<300 and !b.in_world;i++)pump(@second,@b,1);
+    warm(@second,@b,uint64(heat>0 and heat<300?313-heat:130));
+    check("saved raw heat resumes before a full raw interval elapses",spoke(@b,"egg is done") and !spoke(@b,"has burnt"));
+    b.take_out(1,"egg");pump(@second,@b);
+    check("only one raw egg cooked in that interval; the other is still raw",b.right_hand=="egg");
+    b.use_hand(1);pump(@second,@b);
+    warm(@second,@b,uint64(burn>0 and burn<300?313-burn:130));
+    check("the previously paused burn timer resumes before a full burn interval elapses",spoke(@b,"has burnt"));
+    close_world(@second,@b);
+    read=second.accounts.load(USER,saved);@pan=read?pan_record(saved):null;
+    contents.deserialise(field_string(pan,"contents"));
+    check("one cooked egg burnt and the other is still cooked",@pan!=null and contents.count_of("egg")==0 and
+        contents.count_of("fried_egg")==1 and contents.count_of("burnt_egg")==1);
+
+    // Replace only this disposable player's hand field with the old schema.
+    // Previously an already-cooked item carried its burn progress in `heat`.
+    json_object slot,legacy;slot.set("kind","pan");slot.set("contents","fried_egg,1");slot.set("heat",224);
+    legacy.set("left",slot.stringify());saved.hands_data=string_base64_encode(legacy.stringify());
+    check("legacy single-timer synthetic record staged",read and second.accounts.save(saved));
+    game_server third;check("legacy restart server starts",third.start(PORT+2,KEY,true));third.set_quiet();
+    session c;c.sign_in("127.0.0.1",PORT+2,USER,PASS);
+    for(uint i=0;i<300 and !c.in_world;i++)pump(@third,@c,1);
+    warm(@third,@c,93);
+    check("old pan overcook time resumes as burn time without resetting",c.in_world and spoke(@c,"has burnt"));
+    close_world(@third,@c);
+    for(uint i=0;i<cleanup.length();i++)if(file_exists(cleanup[i]))file_delete(cleanup[i]);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

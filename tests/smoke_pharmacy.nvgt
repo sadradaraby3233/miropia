@@ -1,0 +1,48 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37610;
+const string KEY="pharmacy-fixture-key",PASS="Fixture7!x",A="pharmacyalpha",B="pharmacybravo";
+game_server hot,cold;game_server@ srv;
+session a,b,ar,br;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=25) { for(uint i=0;i<n;i++){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();ar.poll();br.poll();wait(4);} }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+bool said(session@ c,const string&in needle) { for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(needle)>=0)return true;return false; }
+void main() {
+    clean();@srv=hot;check("server starts",srv.start(PORT,KEY,true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("both clients enter the same world",a.in_world and b.in_world);
+    npc@ sam=srv.npcs.by_id("eastgate_pharmacy");
+    check("Eastgate General has the authored pharmacist",@sam!=null);
+    if(@sam!=null) {
+        sam.schedule.resize(0);sam.x=162;sam.y=60;sam.z=0;
+        srv.teleport(A,161,60,90,0);srv.teleport(B,160,60,90,0);pump();
+        a.ask_trade();pump();
+        check("the real pharmacy offers an eight-coin health pill",a.trader_npc=="eastgate_pharmacy" and a.trader_sells.find("health_pill,8")>=0);
+        a.buy("health_pill",a.trader_npc);pump();a.buy("health_pill",a.trader_npc);pump();
+        check("two bought pills are in the player's bag and only that purse is charged",a.money==4 and b.money==20 and a.carrying.find("health_pill,2,")>=0);
+        a.use_hand(1,"health_pill");pump();a.use_selected(1);pump();
+        check("using at full health keeps the pill and explains why",a.right_hand=="health_pill" and a.health==HEALTH_MAX and said(@a,"Your health is already full"));
+    }
+    a.leave();pump(35);stored_account seed;
+    bool ready=srv.accounts.load(A,seed);seed.health=850;seed.bone_ticks=int(BONE_MEND_TICKS);seed.arm_ticks=int(BONE_MEND_TICKS);seed.rib_ticks=int(BONE_MEND_TICKS);seed.skull_ticks=int(BONE_MEND_TICKS);
+    check("saved fixture has moderate damage, two pills and all four fractures",ready and srv.accounts.save(seed));
+    srv.shutdown();@srv=cold;check("fresh server starts",srv.start(PORT+1,KEY,true));srv.set_quiet();
+    ar.sign_in("127.0.0.1",PORT+1,A,PASS);br.sign_in("127.0.0.1",PORT+1,B,PASS);
+    for(uint i=0;i<400 and (!ar.in_world or !br.in_world);i++)pump(1);
+    check("right-hand medicine survives cold restart",ar.in_world and ar.right_hand=="health_pill" and ar.leg_broken and ar.ribs_fractured);
+    string temp=path(A)+".tmp";bool blocked=directory_create(temp);ar.use_selected(1);pump();
+    check("failed persistence leaves the pill in hand and doesn't grant healing",blocked and ar.right_hand=="health_pill" and ar.health<900 and said(@ar,"You kept the health pill"));
+    if(blocked)directory_delete(temp);
+    ar.use_selected(1);pump();stored_account one;
+    check("a successful pill use restores about ten percentage points and consumes one right-hand pill",ar.right_hand.empty() and ar.health>=950 and ar.health<975 and said(@ar,"You take the health pill") and srv.accounts.load(A,one) and one.health>=950 and one.health<975);
+    ar.use_hand(0,"health_pill");pump();ar.use_selected(0);pump();ar.ask_inventory();pump();
+    stored_account after;
+    check("the second pill clamps at full health and empties hands and bag",ar.left_hand.empty() and ar.right_hand.empty() and ar.health==HEALTH_MAX and ar.carrying.find("health_pill")==-1 and srv.accounts.load(A,after) and after.health==HEALTH_MAX);
+    check("both pills leave all four fracture timers active at their original recovery pace",ar.leg_broken and ar.ribs_fractured and after.bone_ticks>int(SUPPORTED_MEND_TICKS) and after.arm_ticks>int(SUPPORTED_MEND_TICKS) and after.rib_ticks>int(SUPPORTED_MEND_TICKS) and after.skull_ticks>int(SUPPORTED_MEND_TICKS));
+    check("no patient health message or item appears on the witness account",!said(@br,"You take the health pill") and br.left_hand.empty() and br.right_hand.empty() and br.money==20);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

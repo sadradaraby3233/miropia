@@ -1,0 +1,153 @@
+/* Eastgate University is a fictional play progression, not a medical course
+ * or real-world certification. The authored primer has separate CC BY-SA terms. */
+const string WORK_DIPLOMA="eastgate_diploma";
+const uint64 STUDY_READ_TICKS=4*TICK_RATE;
+class degree_page { string title,body; }
+class degree_question { string prompt;string[] options;int correct; }
+class degree_course {
+    string book,credit;
+    activity_place@ library,university,hospital;
+    degree_page@[] pages;
+    degree_question@[] exam;
+}
+
+mixin class gs_study {
+    private bool degree_enabled() { return @degree!=null and feature_on("study"); }
+    private string[]@ work_options(json_array@ rows,int max_len) {
+        if(@rows==null or rows.length()<2 or rows.length()>5)return null;
+        string[] options;
+        for(uint i=0;i<rows.length();i++) {
+            string label=string(rows[i]);if(!content_text(label,max_len))return null;options.insert_last(label);
+        }
+        return options;
+    }
+    private void load_study() {
+        @degree=null;
+        string text=read_whole(server_file("data/foundations-of-anatomy.json"));
+        if(text.empty() or text.length()>72000 or @details.get(WORK_DIPLOMA)==null)return;
+        try {
+            json_object@ j=parse_json(text);
+            if(@j==null or !j.is_object("library") or !j.is_object("university") or !j.is_object("hospital")
+                or !j.is_array("pages") or !j.is_array("exam"))return;
+            degree_course course;course.book=field_string(j,"book");course.credit=field_string(j,"credit");
+            if(!content_text(course.book,80) or !content_text(course.credit,330))return;
+            @course.library=parse_activity_place(j.get_object("library"),true);
+            @course.university=parse_activity_place(j.get_object("university"),true);
+            @course.hospital=parse_activity_place(j.get_object("hospital"),true);
+            if(@course.library==null or @course.university==null or @course.hospital==null)return;
+            json_array@ pages=j.get_array("pages"),exam=j.get_array("exam");
+            if(pages.length()<2 or pages.length()>12 or exam.length()<3 or exam.length()>20)return;
+            for(uint i=0;i<pages.length();i++) {
+                json_object@ row=cast<json_object@>(pages[i]);degree_page page;
+                page.title=field_string(row,"title");page.body=field_string(row,"body");
+                if(!content_text(page.title,70) or !content_text(page.body,900))return;
+                course.pages.insert_last(@page);
+            }
+            for(uint i=0;i<exam.length();i++) {
+                json_object@ row=cast<json_object@>(exam[i]);if(@row==null or !row.is_array("choices"))return;
+                degree_question q;q.prompt=field_string(row,"prompt");string[]@ choices=work_options(row.get_array("choices"),130);
+                if(!content_text(q.prompt,180) or @choices==null or !bounded_build_integer(field_string(row,"correct"),q.correct)
+                    or q.correct<0 or q.correct>=int(choices.length()))return;
+                q.options=choices;course.exam.insert_last(@q);
+            }
+            @degree=@course;log("WORK loaded the university course: "+course.pages.length()+" pages, "+course.exam.length()+" exam questions.");
+        } catch { log("WORK could not read the university course."); }
+    }
+    private bool protected_study_tile(const int[]&in box) {
+        return @degree!=null and (within_build_box(box,degree.library.x,degree.library.y,degree.library.z)
+            or within_build_box(box,degree.university.x,degree.university.y,degree.university.z)
+            or within_build_box(box,degree.hospital.x,degree.hospital.y,degree.hospital.z));
+    }
+    private string study_op(const string&in op,work_journal@ w,const string&in id="r") { return op+":"+id+":"+w.revision; }
+    private void study_menu(connected_player@ p) {
+        work_journal@ w=p.journal;string title="Eastgate University. ",rows;
+        if(w.credentialed) {
+            title+="Your diploma is on file at Eastgate General. You can work as a doctor in this world.";
+            rows=activity_row("Browse doctor cases","doctor");
+        } else if(w.diploma) {
+            title+="You are carrying your diploma. Hand it in at hospital reception.";
+            if(activity_near(p,degree.hospital))rows+=activity_row("Hand in your diploma",study_op("study_file",w));
+            rows+=activity_row("Directions to hospital reception","study_hospital_guide");
+        } else if(w.exam_passed) {
+            title+="You passed. Go to the university registrar to collect your paper diploma.";
+            if(activity_near(p,degree.university))rows+=activity_row("Pick up your diploma",study_op("study_diploma",w));
+            rows+=activity_row("Directions to the university registrar","study_registrar_guide");
+        } else if(!w.trained or w.shifts<1) title+="Complete the mannequin induction and one paid hospital helper shift before enrolling.";
+        else if(!w.borrowed) {
+            title+="Go to the public library and check out "+degree.book+".";
+            if(activity_near(p,degree.library))rows+=activity_row("Check out the course book",study_op("study_borrow",w));
+            rows+=activity_row("Directions to the library lending desk","study_library_guide");
+        } else if(w.pages_read<int(degree.pages.length())) {
+            title+=degree.book+". Pages read: "+w.pages_read+" of "+degree.pages.length()+".";
+            rows+=activity_row("Read the next page","study_read");
+        } else {
+            title+="Book finished. Pass every question before the registrar issues a diploma. You can review the book first.";
+            rows+=activity_row(w.exam_index==0?"Begin the exam":"Continue the exam","study_exam");
+        }
+        if(w.borrowed and w.pages_read>0)rows+=activity_row("Review pages already read","study_review");
+        rows+="Course sources and license|study_credit\nReturn to work journal|menu";
+        animal_menu(p,"work:study",recipe_menu_text(title),rows);
+    }
+    private bool study_ready(connected_player@ p) { return degree_enabled() and @p.journal!=null; }
+    private void file_diploma(connected_player@ p) {
+        if(!study_ready(p) or !p.journal.diploma or p.journal.credentialed or !can_check_in(p,degree.hospital))return;
+        work_journal@ next=clone_work_journal(p.journal);next.diploma=false;next.credentialed=true;
+        if(save_work_journal(p,next))notify(p.peer_id,"Reception checks and files your diploma. You are now qualified for doctor cases at Eastgate General. This is an in-game credential only.");
+    }
+    private void do_study(connected_player@ p,const string&in op,const string&in id,const string[]&in parts) {
+        if(!study_ready(p)) { notify(p.peer_id,"This world is not offering the university course right now.");return; }
+        work_journal@ w=p.journal;int pages=int(degree.pages.length()),questions=int(degree.exam.length());
+        if(op=="study") { study_menu(p);return; }
+        if(op=="study_credit") { animal_menu(p,"work:study",recipe_menu_text(degree.credit),"Return to university|study");return; }
+        if(op=="study_library_guide") { activity_guide(p,degree.library);return; }
+        if(op=="study_registrar_guide") { activity_guide(p,degree.university);return; }
+        if(op=="study_hospital_guide") { activity_guide(p,degree.hospital);return; }
+        if(op=="study_review" and w.borrowed) {
+            string rows;for(int i=0;i<w.pages_read and i<pages;i++)rows+=activity_row(degree.pages[uint(i)].title,"study_review_page:"+i);
+            animal_menu(p,"work:study","Pages you have finished",rows+"Return to university|study");return;
+        }
+        int index;
+        if(op=="study_review_page" and w.borrowed and bounded_build_integer(id,index) and index>=0 and index<pages and index<w.pages_read) {
+            degree_page@ begun=degree.pages[uint(index)];
+            animal_menu(p,"work:study",recipe_menu_text(begun.title+". "+begun.body),"Return to finished pages|study_review");return;
+        }
+        if(op=="study_read" and w.borrowed and w.pages_read<pages) {
+            if(p.issued_page!=w.pages_read) { p.issued_page=w.pages_read;p.issued_page_tick=clock.tick_count; }
+            degree_page@ page=degree.pages[uint(w.pages_read)];
+            animal_menu(p,"work:study",recipe_menu_text("Page "+(w.pages_read+1)+". "+page.title+". "+page.body),
+                activity_row("Mark this page read",study_op("study_mark",w))+"Listen to this page again|study_read\nClose the book|study");return;
+        }
+        if(op=="study_exam" and w.borrowed and w.pages_read>=pages and !w.exam_passed and w.exam_index<questions) {
+            p.issued_exam=w.exam_index;degree_question@ q=degree.exam[uint(w.exam_index)];string rows;
+            for(uint i=0;i<q.options.length();i++)rows+=activity_row(q.options[i],study_op("study_answer",w,""+i));
+            animal_menu(p,"work:study",recipe_menu_text("Exam question "+(w.exam_index+1)+" of "+questions+". "+q.prompt),rows+"Pause the exam|study");return;
+        }
+        if(parts.length()!=3 or parts[2]!=""+w.revision) { notify(p.peer_id,"Your journal changed. Press J to reopen it.");return; }
+        work_journal@ next=clone_work_journal(w);
+        if(op=="study_borrow" and w.trained and w.shifts>0 and !w.borrowed) {
+            if(!can_check_in(p,degree.library))return;
+            next.borrowed=true;
+            if(save_work_journal(p,next))notify(p.peer_id,"You check out "+degree.book+". Open the university entry in J to start reading.");
+        } else if(op=="study_mark" and w.borrowed and w.pages_read<pages and p.issued_page==w.pages_read) {
+            if(clock.tick_count-p.issued_page_tick<STUDY_READ_TICKS) { notify(p.peer_id,"Give the page time to read out. You can reopen it from J.");return; }
+            next.pages_read++;
+            if(save_work_journal(p,next)) { p.issued_page=-1;study_menu(p); }
+        } else if(op=="study_answer" and w.borrowed and w.pages_read>=pages and !w.exam_passed and w.exam_index<questions
+            and p.issued_exam==w.exam_index and bounded_build_integer(id,index) and index>=0 and index<int(degree.exam[uint(w.exam_index)].options.length())) {
+            bool correct=index==degree.exam[uint(w.exam_index)].correct;
+            next.exam_index=correct?w.exam_index+1:0;next.exam_passed=correct and next.exam_index==questions;
+            if(save_work_journal(p,next)) {
+                p.issued_exam=-1;
+                notify(p.peer_id,next.exam_passed?"Exam passed. Walk to the university registrar to pick up the paper diploma.":
+                    (correct?"Correct. Open the exam again for the next question.":"That answer was incorrect. Review the book, then try the exam again from question one."));
+            }
+        } else if(op=="study_diploma" and w.exam_passed and !w.diploma and !w.credentialed) {
+            if(!can_check_in(p,degree.university))return;
+            if(!w.active.empty()) { notify(p.peer_id,"Sign off your current assignment before collecting the diploma.");return; }
+            if(!p.right_hand.empty() or !work_supply(p).empty()) { notify(p.peer_id,"Clear your right hand before taking the diploma.");return; }
+            next.diploma=true;
+            if(save_work_journal(p,next))notify(p.peer_id,"The registrar hands you the paper diploma. Carry it to Eastgate General reception and hand it in.");
+        } else if(op=="study_file" and w.diploma) file_diploma(p);
+        else notify(p.peer_id,"That step is not available. Open the university entry in J to check your progress.");
+    }
+}

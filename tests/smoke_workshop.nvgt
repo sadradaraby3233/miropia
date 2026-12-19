@@ -1,0 +1,108 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37553;
+const string KEY="workshop-fixture-key",PASS="Fixture7!x", A="routebuilder", B="routetester", C="routehelper";
+const string CATALOG="../server/data/activities.json",BACKUP="../server/players/activities-last-good.json", ID="workshop_fixture";
+game_server srv;
+session editor,player,helper;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if(!ok)failures++; }
+void pump(uint n=24) { for(uint i=0;i<n;i++) {srv.poll();srv.broadcast_snapshots();editor.poll();player.poll();helper.poll();wait(4);} }
+bool said(session@ s,const string&in text) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(text)>=0)return true;return false; }
+bool write_text(const string&in path,const string&in text) { file f;if(!f.open(path,"wb"))return false;uint n=f.write(text);f.close();return n==text.length(); }
+void clean() {
+    string[] names={A,B,C};
+    for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}
+}
+bool seed(const string&in name,const string&in rank) {
+    stored_account r;string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(name,name+"@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,r);
+    r.rank=rank;return v.ok and srv.accounts.save(r);
+}
+json_object@ profile(const string&in name) {
+    stored_account r;return srv.accounts.load(name,r) and !r.activity_data.empty()?parse_json(string_base64_decode(r.activity_data)):null;
+}
+bool balance_and_bag(const string&in name,int coins,int books) {
+    stored_account r;if(!srv.accounts.load(name,r))return false;
+    inventory bag;bag.deserialise(r.inventory);return r.money==coins and bag.count_of("book")==books;
+}
+void pick(session@ s,const string&in menu,const string&in op) { s.pick_menu(menu,op);pump(); }
+void menu_pick(session@ s,const string&in op) { pick(s,s.menu_name,op); }
+void new_draft(int pay,int cooldown) {
+    json_object fields;fields.set("id",ID);fields.set("name","A new test route");fields.set("summary","Deliver one book, choose, and finish.");
+    fields.set("pay",pay);fields.set("cooldown",cooldown);fields.set("label","fixture start");fields.set("approach","Walk to the fixture start.");
+    editor.submit_workshop(@fields,"new");pump();
+}
+void add_step(const string&in action,const string&in item="",const string&in left="",const string&in right="") {
+    json_object j;j.set("label","fixture objective");j.set("approach","Walk to the fixture objective.");
+    j.set("action_text",action);j.set("result","That fixture objective is done.");j.set("item",item);
+    j.set("choice_a",left);j.set("choice_b",right);
+    editor.submit_workshop(@j,"step");pump();
+}
+string preview() {
+    @editor.workshop_form_data=null;pick(@editor,"workshop:draft","preview");
+    return @editor.workshop_form_data!=null and editor.workshop_form_data.is_object("values")?field_string(editor.workshop_form_data.get_object("values"),"token"):"";
+}
+void publish(session@ s,const string&in token) { json_object j;j.set("token",token);s.submit_workshop(@j,"publish");pump(); }
+void start_route(session@ s,const string&in id) {
+    s.activities();pump();menu_pick(s,"details:"+id);
+    string[]@ rows=s.menu_items.split("\n");
+    for(uint i=0;i<rows.length();i++){
+        int cut=rows[i].find("|");if(cut<0)continue;
+        string op=rows[i].substr(cut+1);if(op.starts_with("start:")){menu_pick(s,op);return;}
+    }
+}
+void main() {
+    string original=read_whole(CATALOG),backup=read_whole(BACKUP);
+    if(original.empty() or file_exists(CATALOG+".editor-tmp") or file_exists(CATALOG+".editor-bak") or directory_exists(CATALOG+".editor-tmp")) {
+        check("workshop only runs on disposable authored files",false);tlog("1 FAILURES");tlog_close();return;
+    }
+    clean();check("server starts",srv.start(PORT,KEY,true));srv.set_quiet();
+    check("stored Builder and Wayfinder roles seeded",seed(A,"worldwright") and seed(C,"wayfinder"));
+    editor.sign_in("127.0.0.1",PORT,A,PASS);helper.sign_in("127.0.0.1",PORT,C,PASS);
+    player.create_account("127.0.0.1",PORT,B,PASS,"visitor@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!editor.in_world or !player.in_world or !helper.in_world);i++)pump(1);
+    check("players are signed in on three separate sessions",editor.in_world and player.in_world and helper.in_world);
+    editor.activities();pump();menu_pick(@editor,"workshop");
+    check("F12 opens the staff workshop, not an ordinary activity",editor.menu_name=="workshop:home" and editor.menu_items.find("Make an activity here")>=0);
+    pick(@helper,"activity:board","workshop");
+    check("Wayfinder cannot open the Builder workshop",said(@helper,"requires Builder access"));
+    srv.teleport(A,42,16,90,0);pump();
+    new_draft(10,0);
+    check("paid activity with no cooldown is refused",said(@editor,"valid payout and cooldown") and read_whole(CATALOG)==original);
+    new_draft(10,60);
+    check("draft starts at the selected world tile without publishing",editor.menu_name=="workshop:draft" and editor.menu_intro.find("0 objectives")>=0 and read_whole(CATALOG)==original);
+    check("empty activity cannot be previewed or published",preview().empty() and said(@editor,"at least one valid objective"));
+    srv.teleport(A,43,16,90,0);pump();add_step("Hand in the book","book");
+    srv.teleport(A,44,16,90,0);pump();add_step("Choose whether to finish","","Continue","Leave");
+    srv.teleport(A,45,16,90,0);pump();add_step("Finish at the last location");
+    check("three objectives and mixed delivery/choice steps are drafted",editor.menu_intro.find("3 objectives")>=0 and editor.menu_items.find("Edit objective: Hand in the book")>=0);
+    string token=preview();
+    check("spoken preview names objective actions and payout",!token.empty() and field_string(editor.workshop_form_data,"title").find("10 coins")>=0 and read_whole(CATALOG)==original);
+    publish(@player,token);
+    check("another client cannot publish the operator's draft",said(@player,"requires Builder access") and read_whole(CATALOG)==original);
+    bool blocked=directory_create(CATALOG+".editor-tmp");publish(@editor,token);
+    check("failed publication preserves the running catalog and exact file",blocked and said(@editor,"previous version is still running") and read_whole(CATALOG)==original);
+    if(blocked)directory_delete(CATALOG+".editor-tmp");
+    token=preview();publish(@editor,token);
+    check("confirmed workshop draft publishes to the existing live board",said(@editor,"Published A new test route") and read_whole(CATALOG).find(ID)>=0);
+    srv.teleport(B,42,16,90,0);srv.give(B,"book");pump();start_route(@player,ID);
+    srv.teleport(B,43,16,90,0);pump();player.activities();pump();pick(@player,"activity:board","do:1");
+    check("published route consumes one book and saves the live branch objective",field_string(profile(B),"step")=="step_2" and balance_and_bag(B,20,0));
+    srv.teleport(A,101,5,90,0);pump();start_route(@editor,"market_orientation");
+    check("a different run is active to detect accidental resets",field_string(profile(A),"step")=="market_entry");
+    pick(@editor,"developer","workshop");pick(@editor,"workshop:home","edit:"+ID);
+    json_object meta;meta.set("name","A revised test route");meta.set("summary","The route now has new instructions.");meta.set("pay",12);meta.set("cooldown",60);
+    editor.submit_workshop(@meta,"details");pump();token=preview();publish(@editor,token);
+    check("updating a published route reconciles only players on that route",said(@editor,"Published A revised test route") and field_string(profile(A),"step")=="market_entry"
+        and balance_and_bag(B,25,1) and player.x==42 and !profile(B).exists("run"));
+    check("editing metadata preserves the authored forward choices",read_whole(CATALOG).find("\"label\":\"Continue\"")>=0 and read_whole(CATALOG).find("\"next\":\"leave\"")>=0);
+    pick(@editor,"developer","workshop");pick(@editor,"workshop:home","edit:"+ID);token=preview();
+    string outside=read_whole(CATALOG)+"\n";bool wrote=write_text(CATALOG,outside);
+    publish(@editor,token);
+    check("host change after preview prevents a stale publish and remains intact",wrote and said(@editor,"preview is stale") and read_whole(CATALOG)==outside);
+    srv.shutdown();clean();
+    check("stock authored catalog bytes restored",write_text(CATALOG,original));
+    if(!backup.empty())write_text(BACKUP,backup);else if(file_exists(BACKUP))file_delete(BACKUP);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,432 @@
+/* gs_builder.nvgt - building the world from inside it.
+ *
+ * A developer tool. The client marks two corners by standing at them, picks
+ * what to build and which surface or material it is made of, and sends one map
+ * statement. The server checks who is asking, runs the statement through the
+ * ordinary map parser, applies it to the live world, and appends the same line
+ * to the map file so it is there next time.
+ *
+ * The shape is taken from Vengeance of the Mocking Jay's builder, whose good
+ * idea is not the editing but the *choosing*: you arrow through the surfaces
+ * and hear each one as you land on it, so you pick gravel because it sounded
+ * like gravel rather than because it was called gravel. That part is the
+ * client's (client/includes/builder_ui.nvgt); this is the half with authority.
+ *
+ * THREE RULES, AND THEY ARE ALL THE SAME RULE
+ * -------------------------------------------
+ * 1. Staff only. Editing the map is the most attackable verb in the game --
+ *    a wall removed is a locked room opened -- so it is checked against the
+ *    server's own idea of the caller's rank, never anything the client says.
+ * 2. The statement goes through the map parser, not around it. A built wall
+ *    and a wall in the file are the same line taking the same path, so they
+ *    cannot drift apart.
+ * 3. Every build is logged with who did it. A world that changed with no
+ *    record of who changed it cannot be put back.
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+/* WHAT CAN BE BUILT IS THE SERVER'S KNOWLEDGE, AND IT IS SENT
+ * -----------------------------------------------------------
+ * The client used to hold its own list of the things it could build, hard
+ * coded in its builder screen, and the server held this one to check against.
+ * Two copies of the same fact, and the day somebody adds a statement to the
+ * map parser only one of them changes.
+ *
+ * So the list lives here, once, and the menu is *sent*. That is Vengeance of
+ * the Mocking Jay's shape: `builder_menu` asks, the server answers with a
+ * `server_menu` of the types it knows how to write, and the choice comes back.
+ * The server owns the map format, so the server says what a map can contain.
+ *
+ * Each entry carries what the client needs to ask for it, because that is part
+ * of the format too:
+ *
+ * Fields are pipe separated and parts comma separated, both chosen because
+ * they are visible in the source. A tab would do the same job and be
+ * impossible to see, which is how a delimiter gets eaten by an editor.
+ *
+ *   verb    the map statement it writes
+ *   label   what the menu says
+ *   shape   solid  two corners, with height  -- box.solid()
+ *           flat   two corners, ground only  -- box.flat()
+ *           point  where the builder stands   -- no corners needed
+ *   parts   what follows the box, in the order the statement wants it:
+ *           palette,<folder>,<title>,<prefix>  choose by ear from that folder
+ *                                              (`-` prefix means the bare name)
+ *           text,<title>,<required|optional>   a line of typing
+ *           number,<title>,<default>           a number, with a suggestion
+ *
+ * Statements not listed cannot be built at all -- name, surface, bounds and
+ * spawn reconfigure the whole map and belong in the file, written by hand.
+ */
+const string[] BUILDABLE_MENU = {
+	"tile|Build a tile, the ground you walk on|flat|palette,tiles/,Surface,-;text,Name,optional",
+	"zone|Build a zone, a named place|solid|palette,tiles/,Surface,-;text,Name,required",
+	"wall|Build a wall|solid|palette,walls/,Material,-;text,Name,optional",
+	"door|Build a door|solid|palette,doors/,Door sound,-;text,Name,required",
+	"doorway|Build a doorway, the threshold you stand in|solid|text,Doorway,required",
+	"ambience|Build an ambience|solid|palette,ambiences/,Ambience,ambiences/;number,Volume,-18",
+	"music_zone|Build a music zone|solid|palette,music/,Music,music/;number,Volume,-12",
+	"sign|Build a sign|solid|text,Sign,required",
+	"heat|Build a heat source|solid|text,Heat,required",
+	"shower|Build a shower|solid|text,Shower,required",
+	"platform|Build a platform or a staircase|solid|palette,tiles/,Surface,-;text,Name,required",
+	"item|Place an item where you stand|point|text,Item,required"
+};
+
+// The verbs alone, for the check that a built line is one of them.
+const string[] BUILDABLE = {
+	"tile", "zone", "wall", "door", "doorway", "ambience", "music_zone", "sign",
+	"item", "heat", "shower", "platform"
+};
+
+mixin class gs_builder {
+	// What this run appended, newest last. Undo works off this so it can only
+	// ever take back the builder's own lines, never an author's.
+	private string[] built_this_run, built_owners;
+	private uint[] built_before;
+
+	// The loose item each build dropped, 0 for the ones that dropped none, one
+	// for one with built_this_run. A reload leaves loose items alone, so this
+	// is the only way to lift that exact one back off the ground.
+	private uint64[] built_item_ids;
+
+	// Set by finish_statement, read straight after by do_build.
+	private uint64 last_dropped_id = 0;
+
+	private void built(connected_player@ p, bool ok, const string&in statement,
+	                   const string&in problem) {
+		json_object b;
+		b.set("action", ACT_BUILT);
+		b.set("ok", ok);
+		b.set("statement", statement);
+		b.set("problem", problem);
+		send_to(p.peer_id, b.stringify(), CH_EVENT);
+	}
+
+	/* Replace the authored file before changing live geometry. The temp is
+	 * verified byte for byte. On hosts where rename cannot replace an
+	 * existing file, keep a recoverable backup during the second rename. */
+	private bool write_live_map(const string&in previous,const string&in next) {
+		string path=editable_map_path;
+		if (path.empty() or previous.empty() or read_whole(path)!=previous or next.empty()) return false;
+		string staged=path+".builder-tmp",backup=path+".builder-bak";
+		file f;
+		if (!f.open(staged,"wb")) return false;
+		uint count=f.write(next); f.close();
+		if (count!=next.length() or read_whole(staged)!=next or read_whole(path)!=previous) { file_delete(staged); return false; }
+		if ((file_exists(backup) and !file_delete(backup)) or !file_move(path,backup)) { file_delete(staged); return false; }
+		if (!file_move(staged,path)) {
+			file_delete(staged);
+			if (!file_move(backup,path)) log("BUILD: could not restore map name from last good backup");
+			return false;
+		}
+		if (file_exists(backup)) file_delete(backup);
+		editable_map_digest=string_hash_sha256(next);
+		return true;
+	}
+
+	private bool bounded_build_integer(const string&in text,int&out n) {
+		uint start=text.starts_with("-") or text.starts_with("+")?1:0;
+		if (text.length()<=start or text.length()-start>6) return false;
+		for (uint i=start;i<text.length();i++) {
+			string ch=text.substr(i,1);
+			if (ch<"0" or ch>"9") return false;
+		}
+		n=parse_int(text);
+		return n>=-100000 and n<=100000;
+	}
+
+	private bool valid_build_asset(const string&in name,bool path=false) {
+		if (name.empty() or name.length()>80 or name.find("..")>=0 or name.starts_with("/") or name.ends_with("/")) return false;
+		for (uint i=0;i<name.length();i++) {
+			string c=name.substr(i,1);
+			if ((c>="0" and c<="9") or (c>="a" and c<="z") or (c>="A" and c<="Z") or c=="_" or c=="-" or (path and c=="/")) continue;
+			return false;
+		}
+		return true;
+	}
+	private bool valid_build_number(const string&in number,double low,double high) {
+		if (number.empty() or number.length()>10) return false;
+		uint start=number.starts_with("-") or number.starts_with("+")?1:0;
+		bool dot=false,digit=false;
+		for (uint i=start;i<number.length();i++) {
+			string ch=number.substr(i,1);
+			if (ch=="." and !dot) { dot=true; continue; }
+			if (ch<"0" or ch>"9") return false;
+			digit=true;
+		}
+		double value=parse_double(number);
+		return digit and value>=low and value<=high;
+	}
+
+	private bool within_build_box(const int[]&in v,int x,int y,int z) {
+		return ((x>=v[0] and x<=v[2]) or (x>=v[2] and x<=v[0]))
+		   and ((y>=v[1] and y<=v[3]) or (y>=v[3] and y<=v[1]))
+		   and ((z>=v[4] and z<=v[5]) or (z>=v[5] and z<=v[4]));
+	}
+
+	private bool builder_box_occupied(const int[]&in v) {
+		for (uint i=0;i<players.length();i++) {
+			connected_player@ p=players[i]; if (!p.playing) continue;
+			if (within_build_box(v,p.x,p.y,p.z) or within_build_box(v,p.x,p.y,p.z+1) or within_build_box(v,p.x,p.y,p.z+2)) return true;
+		}
+		for (uint i=0;i<npcs.all.length();i++) {
+			npc@ n=npcs.all[i];
+			if (within_build_box(v,n.x,n.y,n.z) or within_build_box(v,n.x,n.y,n.z+1)) return true;
+		}
+		if (within_build_box(v,spawn_x,spawn_y,spawn_z)) return true;
+		if (!pet_home_label.empty() and within_build_box(v,pet_home_x,pet_home_y,pet_home_z)) return true;
+		if (protected_activity_tile(v) or protected_work_tile(v) or induction_route_tile(v) or protected_study_tile(v)) return true;
+		int x0=minint(v[0],v[2]), y0=minint(v[1],v[3]), z0=minint(v[4],v[5]);
+		int x1=maxint(v[0],v[2]), y1=maxint(v[1],v[3]), z1=maxint(v[4],v[5]);
+		for (uint i=0;i<loader.doors.all.length();i++) {
+			door@ d=loader.doors.all[i];
+			if (d.maxx>=x0 and d.minx<=x1 and d.maxy>=y0 and d.miny<=y1 and d.maxz>=z0 and d.minz<=z1) return true;
+		}
+		return false;
+	}
+	private int minint(int a,int b) { return a<b?a:b; }
+	private int maxint(int a,int b) { return a>b?a:b; }
+
+	private string check_live_map_line(const string&in line) {
+		if (line.empty() or line.length()>240 or line.find("#")>=0 or line.find(";")>=0 or line.find(",")>=0 or line.find("|")>=0)
+			return "Enter one map line of up to 240 bytes without comments or separators.";
+		for (uint i=0;i<line.length();i++) if (line.substr(i,1)<" ") return "Enter one map line without control characters.";
+		string[]@ words=split_statement(line);
+		if (words.length()==0) return "There was nothing to build.";
+		string verb=words[0].lower();
+		if (BUILDABLE.find(verb)<0) return verb+" cannot be built from in here.";
+		int[] box(6);
+		if (verb=="item") {
+			int x,y,z;
+			if (words.length()!=5 or !bounded_build_integer(words[2],x) or !bounded_build_integer(words[3],y) or !bounded_build_integer(words[4],z))
+				return "Use an item kind and three whole coordinates.";
+			if (!items.has(words[1])) return "Use an existing item kind.";
+			item_kind@ k=items.kind_of(words[1]);
+			box={x-k.span_back,y-k.span_back,x+k.span_forward,y+k.span_forward,z,z+(k.height>0?k.height-1:0)};
+			if (!room_for(k,x,y,z) or !w.inside_bounds(box[0],box[1],box[4]) or !w.inside_bounds(box[2],box[3],box[5])) return "The item needs a clear footprint inside the world.";
+			if (k.solid and builder_box_occupied(box)) return "That addition would obstruct a player, character, doorway or protected site.";
+		} else {
+			if (words.length()<7) return "Enter six whole coordinates for the two corners and both heights.";
+			for (uint i=0;i<6;i++) {
+				int v;
+				if (!bounded_build_integer(words[i+1],v)) return "Map coordinates must be whole numbers inside the world.";
+				box[i]=v;
+			}
+			if (!w.inside_bounds(box[0],box[1],box[4]) or !w.inside_bounds(box[2],box[3],box[5])
+				or abs(box[0]-box[2])>64 or abs(box[1]-box[3])>64 or abs(box[4]-box[5])>20)
+				return "Keep one addition within 65 by 65 tiles, with no more than 21 levels, inside the world.";
+			if ((verb=="wall" or verb=="door" or verb=="platform") and builder_box_occupied(box))
+				return "That addition would obstruct a player, character, doorway or protected site.";
+		}
+        if (words.length()>7 and (verb=="tile" or verb=="zone" or verb=="wall" or verb=="door" or verb=="platform") and !valid_build_asset(words[7]))
+            return "Use a surface or material name, not a file path.";
+        if (verb=="ambience" or verb=="music_zone") {
+            string prefix=verb=="ambience"?"ambiences/":"music/";
+            if (words.length()<8 or !words[7].starts_with(prefix) or words[7].length()==prefix.length() or !valid_build_asset(words[7],true))
+                return "Use an in-game sound from "+prefix+".";
+            if ((words.length()>8 and !valid_build_number(words[8],-100,12)) or (words.length()>9 and (verb!="music_zone" or !valid_build_number(words[9],25,250))) or words.length()>10)
+                return "Choose a supported volume or pitch.";
+        }
+		world shadow;
+		map_loader probe;
+		probe.init(@shadow);
+		return probe.add_statement(line);
+	}
+
+	private void clear_build_draft(connected_player@ p) {
+		p.build_statement=""; p.build_token=""; p.build_map_digest=""; p.build_expires=0;
+	}
+	private void send_build_preview(connected_player@ p,const string&in statement,const string&in problem="") {
+		json_object j;
+		j.set("action",ACT_BUILD_PREVIEW); j.set("token",p.build_token); j.set("request",p.build_request);
+		j.set("statement",statement); j.set("problem",problem);
+		send_to(p.peer_id,j.stringify(),CH_EVENT);
+	}
+
+	/* Things the parser records but does not act on, because at load time
+	 * something else acts on them later. A statement built at run time has no
+	 * "later", so those are finished here.
+	 */
+	private void finish_statement(connected_player@ p, const string&in verb) {
+		if (verb == "item") {
+			item_decl@ d = loader.last_item_placement;
+			// The id is kept so undo can lift this exact one back off the ground.
+			if (@d != null) last_dropped_id = items.drop(d.kind, d.x, d.y, d.z, clock.tick_count);
+			return;
+		}
+		// Doors, ambiences and music zones reached every client on join and
+		// nowhere else, so a new one has to be sent to everybody who is
+		// already here or it exists for the server alone until they next sign
+		// in.
+		/* A door built now needs its threshold now.
+		 *
+		 * At load time make_doorways runs once over the finished file; a door
+		 * built from inside the world has no "once the file is finished", so
+		 * it gets the same call and the same naming, which is what stops a
+		 * built door and a written one behaving differently.
+		 */
+		if (verb == "door") loader.make_doorways();
+		if (verb == "door" or verb == "ambience" or verb == "music_zone") {
+			string msg = world_packet();
+			for (uint i = 0; i < players.length(); i++)
+				if (players[i].playing) send_to(players[i].peer_id, msg, CH_EVENT);
+		}
+	}
+
+	/* The builder's menu, on request. Staff only, and silent to everyone else.
+	 *
+	 * The same answer whatever was asked for: a refusal that named the menu
+	 * would tell somebody without rank that a builder exists and what it can
+	 * do, which is the first half of finding a way into it.
+	 */
+	/* Every menu the server knows how to send, by name.
+	 *
+	 * One entry point rather than one action per menu: adding a menu is a case
+	 * here and a builder of its items, and neither half of the wire changes.
+	 */
+	private void do_menu_ask(connected_player@ p, json_object@ j) {
+		string menu=field_string(j,"menu");
+		if (menu=="builder") do_build_menu(p);
+		else if (menu=="developer") open_developer(p);
+	}
+
+	/* The builder's menu, on request. Staff only, and refused out loud.
+	 *
+	 * Refused with the same words do_build uses, rather than with silence.
+	 * Silence hides the builder from people without rank, which sounds like
+	 * the safer choice until you are the developer whose own account has no
+	 * rank yet: the key does nothing, says nothing, and there is no telling
+	 * that from a key that is not bound. And it hides nothing anyway -- a
+	 * refused build has always answered in words, so anyone curious already
+	 * knows the builder is there.
+	 */
+	private void do_build_menu(connected_player@ p) {
+		if (!can_build_world(p)) {
+			notify(p.peer_id, "You cannot do that.");
+			log(p.name + " asked for the builder without rank");
+			return;
+		}
+		string items;
+		for (uint i = 0; i < BUILDABLE_MENU.length(); i++) {
+			// label|id, one per line -- and the id is the whole description,
+			// so the client needs no table of its own.
+			string[]@ f = BUILDABLE_MENU[i].split("|");
+			if (f.length() < 4) continue;
+			if (!items.empty()) items += ascii_to_character(10);
+			items += f[1] + "|" + BUILDABLE_MENU[i];
+		}
+		json_object m;
+		m.set("action", ACT_MENU);
+		m.set("menu", "builder");
+		m.set("intro", "Builder");
+		m.set("items", items);
+		send_to(p.peer_id, m.stringify(), CH_EVENT);
+	}
+
+	private void do_build(connected_player@ p, json_object@ j) {
+		string op=field_string(j,"op");
+		if (op=="preview") p.build_request=field_int(j,"request");
+		if (op=="discard") { clear_build_draft(p); return; }
+		if (!can_build_world(p)) {
+			clear_build_draft(p);
+			if (op=="preview") send_build_preview(p,"","You cannot do that.");
+			else built(p,false,"","You cannot do that.");
+			return;
+		}
+		if (op=="preview") {
+			clear_build_draft(p);
+			string line=field_string(j,"statement");
+			if (line.length()>240) { send_build_preview(p,"","Keep the statement within 240 bytes."); return; }
+			while (line.starts_with(" ")) line=line.substr(1);
+			while (line.ends_with(" ")) line=line.substr(0,line.length()-1);
+			string problem=check_live_map_line(line);
+			if (!problem.empty()) { send_build_preview(p,line,problem); return; }
+			if (editable_map_digest.empty() or string_hash_sha256(read_whole(editable_map_path))!=editable_map_digest) {
+				send_build_preview(p,line,"The map file changed outside the running world. Reopen the world before editing."); return;
+			}
+			p.build_statement=line; p.build_map_digest=editable_map_digest;
+			p.build_token=string_base64_encode(random_bytes(18)); p.build_expires=clock.tick_count+90*TICK_RATE;
+			send_build_preview(p,line);
+			return;
+		}
+		if (op!="apply" or p.build_token.empty() or field_string(j,"token")!=p.build_token or clock.tick_count>=p.build_expires) {
+			built(p,false,"","Open a fresh Builder preview and confirm Apply."); return;
+		}
+		string line=p.build_statement,digest=p.build_map_digest;
+		clear_build_draft(p);
+		string before=read_whole(editable_map_path);
+		if (digest!=editable_map_digest or before.empty() or string_hash_sha256(before)!=digest) {
+			built(p,false,line,"The map changed after the preview. Nothing was built."); return;
+		}
+		string problem=check_live_map_line(line);
+		if (!problem.empty()) { built(p,false,line,problem); return; }
+		string nl=before.find("\r\n")>=0?"\r\n":"\n";
+		string after=before+(before.ends_with("\n")?"":nl)+line+nl;
+		if (!write_live_map(before,after)) { built(p,false,line,"The map could not be saved. Nothing was built."); return; }
+		problem=loader.add_statement(line);
+		if (!problem.empty()) {
+			bool rolled_back=write_live_map(after,before);
+			built(p,false,line,rolled_back?problem:"The live parser failed and the saved map could not be rolled back. Ask the host to inspect the map.");
+			return;
+		}
+		last_dropped_id=0;
+		string[]@ words=split_statement(line);
+		finish_statement(p,words[0].lower());
+		built_this_run.insert_last(line);
+		built_item_ids.insert_last(last_dropped_id);
+		built_owners.insert_last(p.name);
+		built_before.insert_last(before.length());
+		built(p,true,line,"");
+		log("BUILD "+p.name+": "+line);
+	}
+
+	/* Take back the last thing built, from the file and from the world.
+	 *
+	 * apply() only ever adds -- a tile laid over another wins by being later,
+	 * not by replacing it -- so the way back is the file without the line, read
+	 * again. Same rule the builder already runs on: the parser decides what the
+	 * world is. An item is lifted by its own id, since the reload skips those.
+	 */
+	private void do_unbuild(connected_player@ p, json_object@ j) {
+		if (!can_build_world(p)) {
+			built(p, false, "", "You cannot do that.");
+			log(p.name + " attempted to unbuild without rank");
+			return;
+		}
+		if (built_this_run.length() == 0) {
+			built(p, false, "", "You have not built anything since the server started.");
+			return;
+		}
+		uint last = built_this_run.length() - 1;
+		string line = built_this_run[last];
+		if (built_owners[last]!=p.name and !is_staff(p)) {
+			built(p,false,line,"Only its builder or an operator can undo that addition."); return;
+		}
+		string previous=read_whole(editable_map_path);
+		if (previous.empty() or string_hash_sha256(previous)!=editable_map_digest or built_before[last]>=previous.length()) {
+			built(p,false,line,"The map file changed outside the world, so it was left alone."); return;
+		}
+		string[]@ command=split_statement(line);
+		if (command[0].lower()=="platform") {
+			int[] box(6);
+			for (uint i=0;i<6;i++) box[i]=parse_int(command[i+1]);
+			if (builder_box_occupied(box)) { built(p,false,line,"The platform is in use. Nothing was removed."); return; }
+		}
+		if (!write_live_map(previous,previous.substr(0,built_before[last]))) {
+			built(p,false,line,"The map could not be saved. Nothing was removed."); return;
+		}
+		uint64 dropped = built_item_ids[last];
+		built_this_run.remove_at(last);
+		built_item_ids.remove_at(last);
+		built_owners.remove_at(last); built_before.remove_at(last);
+		if (dropped > 0) items.remove(dropped);
+		// The file is already cut, so a failed rebuild leaves an empty world.
+		string problem = reload_world()
+			? ""
+			: "the line is gone from the map file, but the world could not be read again";
+		built(p, problem.empty(), line, problem);
+		log("UNBUILD " + p.name + ": " + line);
+	}
+}

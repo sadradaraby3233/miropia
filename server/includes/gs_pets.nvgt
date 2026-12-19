@@ -1,0 +1,429 @@
+/* Adoptions are account-owned, not attached to a transient peer ID. Keep
+ * the existing owner and animal state recoverable if a save is refused. */
+class pet_state {
+    string owner, dog_id, order = "home";
+    double energy=90, cheer=65, clean=85;
+    int bond=5, food_bowl, water_bowl, fetches;
+    bool roaming, fetch_escrow;
+    int anchor_x, anchor_y, anchor_z;
+    uint64 next_care, next_save, fetch_world_id, next_fetch, fetch_expires, next_fetch_return;
+}
+
+mixin class gs_pets {
+    private pet_state@ pet_for(const string&in owner) {
+        pet_state@ pet; pets_by_owner.get(owner.lower(),@pet); return pet;
+    }
+    private pet_state@ pet_of(npc@ dog) {
+        pet_state@ pet; pets_by_dog.get(dog.id,@pet); return pet;
+    }
+    private double pet_clamp(double v) { return v<0?0:(v>100?100:v); }
+    private void load_pets() {
+        pets_by_owner.delete_all(); pets_by_dog.delete_all(); adoptable_dogs.resize(0);
+        pet_trail_x.resize(0); pet_trail_y.resize(0); pet_home_label="";
+        string path=server_file("data/pets.json"); if (path.empty()) return;
+        json_object@ cfg=parse_json(read_whole(path));
+        if (@cfg==null or !cfg.is_array("adoptable") or !cfg.is_object("home")) { log("pets: invalid adoption config"); return; }
+        json_object@ home=cfg.get_object("home");
+        pet_home_x=field_int(home,"x"); pet_home_y=field_int(home,"y"); pet_home_z=field_int(home,"z");
+        pet_home_label=field_string(home,"label"); pet_home_hint=field_string(home,"approach");
+        if (pet_home_label.empty() or w.try_move(pet_home_x,pet_home_y,pet_home_z,0,0).blocked) { pet_home_label=""; log("pets: invalid home tile"); return; }
+        json_array@ ids=cfg.get_array("adoptable");
+        for (uint i=0;i<ids.length() and i<32;i++) {
+            string id=string(ids[i]); npc@ dog=npcs.by_id(id);
+            if (@dog!=null and @dog.animal!=null and dog.animal.species=="dog") adoptable_dogs.insert_last(id);
+        }
+        if (cfg.is_array("homeTrail")) {
+            json_array@ routes=cfg.get_array("homeTrail");
+            for (uint i=0;i<routes.length() and i<32;i++) {
+                json_object@ stop=cast<json_object@>(routes[i]); if (@stop==null) continue;
+                pet_trail_x.insert_last(field_int(stop,"x")); pet_trail_y.insert_last(field_int(stop,"y"));
+            }
+        }
+        string[]@ names=accounts.saved_names();
+        for (uint i=0;i<names.length();i++) {
+            stored_account acc;
+            if (!accounts.load(names[i],acc) or acc.pet_data.empty() or acc.pet_data.length()>4096) continue;
+            json_object@ row=parse_json(string_base64_decode(acc.pet_data)); if (@row==null) continue;
+            string id=field_string(row,"id"); npc@ dog=npcs.by_id(id);
+            if (adoptable_dogs.find(id)<0 or @dog==null or @dog.animal==null or @pet_of(dog)!=null or @pet_for(acc.name)!=null) continue;
+            pet_state@ pet=pet_state(); pet.owner=acc.name; pet.dog_id=id;
+            pet.energy=pet_clamp(field_double(row,"energy")); pet.cheer=pet_clamp(field_double(row,"cheer")); pet.clean=pet_clamp(field_double(row,"clean"));
+            pet.bond=int(pet_clamp(field_int(row,"bond")));
+            int food=field_int(row,"food_bowl"), water=field_int(row,"water_bowl");
+            pet.food_bowl=food>=0 and food<=4?food:0; pet.water_bowl=water>=0 and water<=4?water:0;
+            pet.fetch_escrow=field_bool(row,"fetch_escrow");
+            int fetches=field_int(row,"fetches"); pet.fetches=fetches>0?fetches:0;
+            pet.roaming=field_bool(row,"roaming"); pet.order=pet.roaming?"roam":"home";
+            uint64 now=TIME_STAMP, saved=uint64(field_double(row,"needs_at"));
+            uint64 gap=saved>0 and now>saved?now-saved:0;
+            if (gap>3600) gap=3600;
+            dog.animal.hunger=pet_clamp(field_double(row,"hunger")+gap*0.28);
+            dog.animal.thirst=pet_clamp(field_double(row,"thirst")+gap*0.48);
+            dog.animal.health=int(pet_clamp(field_int(row,"health")));
+            if (dog.animal.health==0) dog.animal.recover_at=35*TICK_RATE;
+            int x=field_int(row,"x"), y=field_int(row,"y"), z=field_int(row,"z");
+            if (pet.roaming and z==dog.z and !w.try_move(x,y,z,0,0).blocked and animal_tile_free(dog,x,y)) { dog.x=x; dog.y=y; }
+            else {
+                int hx,hy;
+                if (pet_home_tile(dog,hx,hy)) { dog.x=hx; dog.y=hy; dog.z=pet_home_z; }
+            }
+            pet.anchor_x=field_int(row,"anchor_x",dog.x); pet.anchor_y=field_int(row,"anchor_y",dog.y); pet.anchor_z=dog.z;
+            pets_by_owner.set(pet.owner,@pet); pets_by_dog.set(id,@pet);
+        }
+    }
+    private bool pet_home_tile(npc@ dog,int&out x,int&out y) {
+        const int[] xs={0,-1,1,0,0,-1,1,2,-2}, ys={0,0,0,1,-1,1,-1,0,0};
+        for (uint i=0;i<xs.length();i++) {
+            x=pet_home_x+xs[i]; y=pet_home_y+ys[i];
+            if (!w.try_move(x,y,pet_home_z,0,0).blocked and animal_tile_free(dog,x,y)) return true;
+        }
+        return false;
+    }
+    private string pet_save(pet_state@ pet) {
+        if (@pet==null) return "";
+        npc@ dog=npcs.by_id(pet.dog_id); if (@dog==null or @dog.animal==null) return "";
+        json_object j; j.set("id",pet.dog_id);
+        j.set("energy",pet.energy); j.set("cheer",pet.cheer); j.set("clean",pet.clean); j.set("bond",pet.bond);
+        j.set("food_bowl",pet.food_bowl); j.set("water_bowl",pet.water_bowl);
+        j.set("fetch_escrow",pet.fetch_escrow); j.set("fetches",pet.fetches);
+        j.set("hunger",dog.animal.hunger); j.set("thirst",dog.animal.thirst); j.set("health",dog.animal.health);
+        j.set("roaming",pet.roaming); j.set("x",dog.x); j.set("y",dog.y); j.set("z",dog.z);
+        j.set("anchor_x",pet.anchor_x); j.set("anchor_y",pet.anchor_y); j.set("needs_at",double(TIME_STAMP));
+        return string_base64_encode(j.stringify());
+    }
+    private bool pet_can_use_hands(connected_player@ p) {
+        return !p.airborne and !p.riding and !p.sitting and !is_down(p) and p.dragging==0
+            and p.patient.empty() and p.balance_until==0;
+    }
+    private bool pet_handle_allowed(connected_player@ p,npc@ dog) {
+        return pet_can_use_hands(p) and animal_in_reach(dog,p);
+    }
+    private bool can_adopt(connected_player@ p,npc@ dog) {
+        return adoptable_dogs.find(dog.id)>=0 and @pet_of(dog)==null and @pet_for(p.name)==null;
+    }
+    private void adopt_dog(connected_player@ p,npc@ dog) {
+        if (!can_adopt(p,dog)) { notify(p.peer_id,"This dog already has an owner, is not available, or you already have an adopted dog."); return; }
+        if (!pet_handle_allowed(p,dog) or dog.animal.threatened or dog.animal.health<25) { notify(p.peer_id,"Get beside the dog on foot while it is calm."); return; }
+        pet_state@ pet=pet_state(); pet.owner=p.name; pet.dog_id=dog.id; pet.order="follow";
+        pet.anchor_x=dog.x; pet.anchor_y=dog.y; pet.anchor_z=dog.z;
+        pets_by_owner.set(p.name,@pet); pets_by_dog.set(dog.id,@pet);
+        if (!persist(p)) {
+            pets_by_owner.delete(p.name); pets_by_dog.delete(dog.id);
+            notify(p.peer_id,"The adoption could not be saved. No owner changed."); return;
+        }
+        dog.animal.called=false; dog.animal.clear_route();
+        notify(p.peer_id,"You adopt "+dog.display_name+". Your dog will follow you. Press Alt plus P for pet care.");
+    }
+    private void open_pet_menu(connected_player@ p) {
+        pet_state@ pet=pet_for(p.name);
+        if (@pet==null) {
+            string entries;
+            for (uint i=0;i<adoptable_dogs.length();i++) {
+                npc@ dog=npcs.by_id(adoptable_dogs[i]); if (@dog==null or !can_adopt(p,dog)) continue;
+                if (!entries.empty()) entries+="\n";
+                entries+="Find "+recipe_menu_text(dog.display_name)+"|"+dog.id;
+            }
+            if (pet_home_label.empty()) notify(p.peer_id,"This world does not have pet adoption.");
+            else if (entries.empty()) notify(p.peer_id,"All dogs in the adoption program have a home right now.");
+            else animal_menu(p,"pet:adoptable","Visit a dog and use F7 to adopt it in person.",entries);
+            return;
+        }
+        npc@ dog=npcs.by_id(pet.dog_id); if (@dog==null) return;
+        animal_menu(p,"pet:mine",recipe_menu_text("Your dog: "+dog.display_name+". "+dog.animal.activity+"."),
+            "Check needs and bond|status\nFind your dog|guide\nDirections to the home bed and bowls|home_guide\nFollow me|follow\nSit and stay here|stay\nGo to the home bed|home\nLet your dog roam nearby|roam\nPet and praise|pet\nBrush your dog|groom\nPlay fetch with a ball|fetch\nOffer food now|feed\nStock the home food dish|food_bowl\nFill the home water bowl|water_bowl");
+    }
+    private bool handle_pet_menu(connected_player@ p,const string&in menu,const string&in op) {
+        if (!menu.starts_with("pet:")) return false;
+        if (menu=="pet:adoptable") {
+            npc@ dog=npcs.by_id(op);
+            if (@dog==null or !can_adopt(p,dog)) notify(p.peer_id,"That dog is no longer available.");
+            else notify(p.peer_id,dog.display_name+", "+animal_position(dog,p)+". Get beside the dog, then use F7 to adopt.");
+            return true;
+        }
+        pet_state@ pet=pet_for(p.name);
+        if (menu!="pet:mine" or @pet==null) { notify(p.peer_id,"You do not own a pet."); return true; }
+        npc@ dog=npcs.by_id(pet.dog_id); if (@dog==null) return true;
+        animal_state@ a=dog.animal;
+        if (op=="status") {
+            notify(p.peer_id,dog.display_name+". "+a.activity+". Hunger "+int(a.hunger)+", thirst "+int(a.thirst)
+                +", energy "+int(pet.energy)+", happiness "+int(pet.cheer)+", cleanliness "+int(pet.clean)+", bond "+pet.bond+", health "+a.health+", out of 100."
+                +" Food dish "+pet.food_bowl+" of 4. Water bowl "+pet.water_bowl+" of 4. Fetches "+pet.fetches+".");
+            return true;
+        }
+        if (op=="guide") { notify(p.peer_id,dog.display_name+", "+animal_position(dog,p)+". This points straight toward your dog, not around walls."); return true; }
+        if (op=="home_guide") {
+            npc target; target.x=pet_home_x; target.y=pet_home_y; target.z=pet_home_z;
+            notify(p.peer_id,pet_home_label+", "+animal_position(@target,p)+". "+pet_home_hint); return true;
+        }
+        if (op=="food_bowl" or op=="water_bowl") { stock_pet_bowl(p,pet,dog,op=="water_bowl"); return true; }
+        if (op=="feed") { if (pet_handle_allowed(p,dog)) open_animal_supplies(p,dog,false); else notify(p.peer_id,"Stand beside your dog with nothing in the way."); return true; }
+        if (!pet_handle_allowed(p,dog)) { notify(p.peer_id,"Get beside your dog to give that command. A whistle can call your dog from farther away."); return true; }
+        if (op=="fetch") { start_pet_fetch(p,pet,dog); return true; }
+        if (op=="follow" or op=="home" or op=="stay" or op=="roam") {
+            if (pet.fetch_escrow and !return_fetch_ball(p,pet,false)) return true;
+            bool before=pet.roaming; int bx=pet.anchor_x, by=pet.anchor_y, bz=pet.anchor_z;
+            pet.roaming=op=="roam";
+            if (pet.roaming) { pet.anchor_x=dog.x; pet.anchor_y=dog.y; pet.anchor_z=dog.z; }
+            if (before!=pet.roaming and !persist(p)) {
+                pet.roaming=before; pet.anchor_x=bx; pet.anchor_y=by; pet.anchor_z=bz;
+                notify(p.peer_id,"That command could not be saved."); return true;
+            }
+            pet.order=op; a.clear_route();
+            a.activity=op=="follow"?"following you":op=="stay"?"sitting and staying":op=="roam"?"roaming nearby":"going home";
+            notify(p.peer_id,dog.display_name+" is "+a.activity+"."); return true;
+        }
+        if (op!="pet" and op!="groom") return true;
+        if (a.health==0) { notify(p.peer_id,"Give your dog a little time to recover."); return true; }
+        if (clock.tick_count<pet.next_care) { notify(p.peer_id,"Give your dog a moment before trying again."); return true; }
+        if (op=="groom" and p.left_hand!="pet_brush" and p.right_hand!="pet_brush" and p.carrying.count_of("pet_brush")==0) { notify(p.peer_id,"You need a dog brush. Eastgate Market sells them."); return true; }
+        if (op=="groom" and pet.clean>=96) { notify(p.peer_id,"Your dog is already clean."); return true; }
+        int bond=pet.bond; double cheer=pet.cheer,clean=pet.clean;
+        pet.bond=int(pet_clamp(pet.bond+2)); pet.cheer=pet_clamp(pet.cheer+12);
+        if (op=="groom") pet.clean=pet_clamp(pet.clean+38);
+        if (!persist(p)) { pet.bond=bond; pet.cheer=cheer; pet.clean=clean; notify(p.peer_id,"Pet care could not be saved. Try again."); return true; }
+        pet.next_care=clock.tick_count+420;
+        notify(p.peer_id,op=="groom"?"You brush "+dog.display_name+". The coat is cleaner.":dog.display_name+" leans into your hand and wags. Your bond grows.");
+        return true;
+    }
+    private void stock_pet_bowl(connected_player@ p,pet_state@ pet,npc@ dog,bool water) {
+        if (!pet_can_use_hands(p)) {
+            notify(p.peer_id,"Stand on the ground and free yourself from what you are doing first."); return;
+        }
+        if (p.z!=pet_home_z or !p.within(pet_home_x,pet_home_y,ANIMAL_REACH) or !w.passable(pet_home_x,pet_home_y,pet_home_z)
+            or w.blockage_between(p.x,p.y,p.z,pet_home_x,pet_home_y,pet_home_z)>=0.001) {
+            notify(p.peer_id,"Get beside "+pet_home_label+", with nothing in the way."); return;
+        }
+        int before=water?pet.water_bowl:pet.food_bowl;
+        if (before>=4) { notify(p.peer_id,"That bowl is already full."); return; }
+        string[]@ bag=p.carrying.names_list();
+        string supply;
+        for (uint i=0;i<bag.length();i++) {
+            if (!animal_supply_ok(dog,bag[i],water)) continue;
+            if (water and bag[i]=="opened_water_bottle") continue;
+            supply=bag[i]; break;
+        }
+        if (supply.empty() or !p.carrying.take(supply)) {
+            notify(p.peer_id,water?"Put a water item in your bag to fill the bowl.":"Put suitable food in your bag to fill the dish."); return;
+        }
+        if (water) pet.water_bowl++; else pet.food_bowl++;
+        if (!persist(p)) {
+            if (water) pet.water_bowl=before; else pet.food_bowl=before;
+            p.carrying.add(supply);
+            notify(p.peer_id,"Stocking the bowl could not be saved. Nothing was spent."); return;
+        }
+        send_inventory(p);
+        notify(p.peer_id,"You put "+items.display_of(supply)+" in the home "+(water?"water bowl.":"food dish."));
+    }
+    private bool drink_pet_offer(pet_state@ pet,npc@ dog) {
+        world_item@ item=items.nearest_water_offer(pet.owner,dog.x,dog.y,dog.z,15);
+        if (@item==null) return false;
+        animal_state@ a=dog.animal;
+        if (dog.within(item.x,item.y,1) and w.blockage_between(dog.x,dog.y,dog.z,item.x,item.y,item.z)<0.001) {
+            a.thirst=pet_clamp(a.thirst-(item.kind=="mug"?35:64));
+            if (item.kind=="water_bottle") items.became(item.id,"opened_water_bottle",clock.tick_count);
+            item.water_servings=0; item.water_kind="";
+            a.clear_route(); a.activity="drinking from the water you set down";
+            return true;
+        }
+        const int[] xs={0,1,-1,0,0}, ys={0,0,0,1,-1};
+        for (uint i=0;i<xs.length();i++) {
+            int x=item.x+xs[i],y=item.y+ys[i];
+            if (!w.passable(x,y,dog.z) or !animal_tile_free(dog,x,y) or w.blockage_between(x,y,dog.z,item.x,item.y,item.z)>=0.001) continue;
+            if (move_animal(dog,x,y)) { a.activity="walking to the water you set down"; return true; }
+        }
+        return false;
+    }
+    private void start_pet_fetch(connected_player@ p,pet_state@ pet,npc@ dog) {
+        uint64 now=clock.tick_count;
+        animal_state@ a=dog.animal;
+        if (pet.fetch_escrow or now<pet.next_fetch or pet.energy<24 or a.thirst>78 or a.health==0) {
+            notify(p.peer_id,"Your dog needs a break and enough water before playing fetch again."); return;
+        }
+        if (p.carrying.count_of("ball")<1) { notify(p.peer_id,"Put a football in your bag to play fetch."); return; }
+        int course=int(nearest_multiple(p.facing,45.0)),dx=heading_dx(course),dy=heading_dy(course);
+        int x=p.x,y=p.y,z=p.z;
+        for (int step=0;step<7;step++) {
+            int nx=x+dx,ny=y+dy;
+            if (w.try_move(x,y,z,dx,dy).blocked or w.floor_under(nx,ny,z)!=z or animal_water(nx,ny,z)) break;
+            if (dx!=0 and dy!=0 and (w.try_move(x,y,z,dx,0).blocked or w.try_move(x,y,z,0,dy).blocked)) break;
+            x=nx; y=ny;
+        }
+        if ((x==p.x and y==p.y) or (x==dog.x and y==dog.y) or !plan_animal_route(dog,x,y,false)) {
+            a.clear_route(); notify(p.peer_id,"Face some clear ground to roll the ball a short way."); return;
+        }
+        p.carrying.take("ball");
+        double before=pet.energy;
+        pet.fetch_escrow=true; pet.energy=pet_clamp(pet.energy-18);
+        if (!persist(p)) {
+            p.carrying.add("ball"); pet.fetch_escrow=false; pet.energy=before; a.clear_route();
+            notify(p.peer_id,"Fetch could not be saved. The ball is still in your bag."); return;
+        }
+        pet.fetch_world_id=items.drop("ball",x,y,z,now);
+        items.by_id(pet.fetch_world_id).fetch_for=pet.owner;
+        pet.order="fetch"; pet.next_fetch_return=0; pet.next_fetch=now+6*TICK_RATE; pet.fetch_expires=now+25*TICK_RATE;
+        a.activity="chasing the ball";
+        notify(p.peer_id,"You roll the ball and "+dog.display_name+" chases it.");
+        // The owner hears the same world position, not a personal cue.
+        heard_at(p,"items/drop/ball",x,y,z,true);
+        send_inventory(p);
+    }
+    private bool return_fetch_ball(connected_player@ p,pet_state@ pet,bool did_fetch,bool speak=true) {
+        if (!pet.fetch_escrow) return true;
+        int bond=pet.bond, fetches=pet.fetches; double cheer=pet.cheer;
+        pet.fetch_escrow=false;
+        if (did_fetch) {
+            pet.bond=int(pet_clamp(pet.bond+4)); pet.cheer=pet_clamp(pet.cheer+28);
+            if (pet.fetches<2147483647) pet.fetches++;
+        }
+        p.carrying.add("ball");
+        if (!persist(p)) {
+            p.carrying.take("ball"); pet.fetch_escrow=true; pet.bond=bond; pet.fetches=fetches; pet.cheer=cheer;
+            if (speak) notify(p.peer_id,"The ball could not be saved to your bag yet. It is still held by the fetch game.");
+            return false;
+        }
+        if (pet.fetch_world_id!=0) items.remove(pet.fetch_world_id);
+        pet.fetch_world_id=0; pet.order="follow";
+        if (speak) {
+            npc@ dog=npcs.by_id(pet.dog_id);
+            send_inventory(p);
+            notify(p.peer_id,did_fetch and @dog!=null ? dog.display_name+" brings your ball back. It is back in your bag." : "Your fetch ball is back in your bag.");
+        }
+        return true;
+    }
+    private void pet_owner_arrived(connected_player@ p) {
+        pet_state@ pet=pet_for(p.name);
+        if (@pet!=null and pet.fetch_escrow and pet.fetch_world_id==0) return_fetch_ball(p,pet,false);
+    }
+    private bool whistle_owned_dog(connected_player@ p) {
+        pet_state@ pet=pet_for(p.name); if (@pet==null or !feature_on("pets")) return false;
+        npc@ dog=npcs.by_id(pet.dog_id); if (@dog==null) return true;
+        if (!dog.within(p.x,p.y,ANIMAL_CALL_RANGE) or dog.z!=p.z or dog.animal.health==0) {
+            notify(p.peer_id,dog.display_name+" is too far away or unable to come. Alt plus P tells you where to look."); return true;
+        }
+        if (pet.fetch_escrow and !return_fetch_ball(p,pet,false)) return true;
+        bool before=pet.roaming; pet.roaming=false;
+        if (before and !persist(p)) { pet.roaming=true; notify(p.peer_id,"That command could not be saved."); return true; }
+        pet.order="follow"; dog.animal.clear_route(); dog.animal.activity="coming to your whistle";
+        notify(p.peer_id,dog.display_name+" comes to your whistle."); return true;
+    }
+    private void pet_owner_left(connected_player@ p) {
+        pet_state@ pet=pet_for(p.name); if (@pet==null) return;
+        if (pet.fetch_escrow and !return_fetch_ball(p,pet,false,false)) {
+            // A failed save must leave the escrow durable but not strand a
+            // second physical copy. The next login will retry the return.
+            if (pet.fetch_world_id!=0) items.remove(pet.fetch_world_id);
+            pet.fetch_world_id=0;
+        }
+        pet.order=pet.roaming?"roam":"home";
+        npc@ dog=npcs.by_id(pet.dog_id); if (@dog!=null) dog.animal.clear_route();
+    }
+    private void save_offline_pets() {
+        string[]@ owners=pets_by_owner.get_keys();
+        for (uint i=0;i<owners.length();i++) {
+            connected_player@ live=find_name(owners[i]); if (@live!=null and live.playing) continue;
+            stored_account acc;
+            if (accounts.load(owners[i],acc)) { acc.pet_data=pet_save(pet_for(owners[i])); if (!accounts.save(acc)) log("pets: offline state could not be saved"); }
+        }
+    }
+    private bool step_adopted_dog(npc@ dog) {
+        pet_state@ pet=pet_of(dog); if (@pet==null) return false;
+        animal_state@ a=dog.animal;
+        connected_player@ owner=find_name(pet.owner); if (@owner!=null and !owner.playing) @owner=null;
+        uint64 now=clock.tick_count;
+        bool at_home=dog.z==pet_home_z and dog.within(pet_home_x,pet_home_y,2);
+        if (now>=a.next_need) {
+            a.next_need=now+TICK_RATE;
+            if (a.health==0 and now>=a.recover_at) { a.health=35; if (a.hunger>80) a.hunger=80; if (a.thirst>80) a.thirst=80; }
+            a.hunger=pet_clamp(a.hunger+0.28); a.thirst=pet_clamp(a.thirst+(pet.order=="fetch"?0.85:0.48));
+            if ((a.thirst>94 or a.hunger>96) and a.health>20) a.health--;
+            else if (a.health>0 and a.health<100 and a.thirst<70 and a.hunger<76) a.health++;
+            pet.energy=pet_clamp(pet.energy+(at_home or pet.order=="stay"?1.65:-0.24));
+            pet.cheer=pet_clamp(pet.cheer-(a.hunger>70 or a.thirst>70?0.58:0.12));
+            pet.clean=pet_clamp(pet.clean-(w.surface_at(dog.x,dog.y,dog.z)=="mud"?0.85:0.16));
+            if (at_home and a.health>0 and w.blockage_between(dog.x,dog.y,dog.z,pet_home_x,pet_home_y,pet_home_z)<0.001
+                and ((pet.water_bowl>0 and a.thirst>=50) or (pet.food_bowl>0 and a.hunger>=55))) {
+                int water=pet.water_bowl,food=pet.food_bowl; double thirst=a.thirst,hunger=a.hunger;
+                if (water>0 and thirst>=50) { pet.water_bowl--; a.thirst=pet_clamp(a.thirst-53); }
+                if (food>0 and hunger>=55) { pet.food_bowl--; a.hunger=pet_clamp(a.hunger-46); }
+                bool saved=false;
+                if (@owner!=null) saved=persist(owner);
+                else {
+                    stored_account acc;
+                    if (accounts.load(pet.owner,acc)) { acc.pet_data=pet_save(pet); saved=accounts.save(acc); }
+                }
+                if (!saved) { pet.water_bowl=water; pet.food_bowl=food; a.thirst=thirst; a.hunger=hunger; }
+            }
+            if (now>=pet.next_save) {
+                pet.next_save=now+1800;
+                if (@owner!=null) mark_dirty(owner);
+                else { stored_account acc; if (accounts.load(pet.owner,acc)) { acc.pet_data=pet_save(pet); if (!accounts.save(acc)) log("pets: offline state could not be saved"); } }
+            }
+        }
+        if (@owner!=null and pet.fetch_escrow and now>=pet.fetch_expires and (pet.order=="fetch" or pet.order=="return ball")) {
+            if (!return_fetch_ball(owner,pet,false)) pet.fetch_expires=now+120;
+            return true;
+        }
+        if (a.health==0 or now<a.next_step) return true;
+        a.next_step=now+a.step_ticks;
+        if (@owner==null) pet.order=pet.roaming?"roam":"home";
+        if (@owner!=null and pet.order=="fetch") {
+            world_item@ ball=items.by_id(pet.fetch_world_id);
+            if (@ball==null) {
+                if (now>=pet.next_fetch_return and !return_fetch_ball(owner,pet,false)) pet.next_fetch_return=now+120;
+                return true;
+            }
+            a.activity="chasing the ball";
+            if (dog.z==ball.z and dog.x==ball.x and dog.y==ball.y) {
+                items.remove(pet.fetch_world_id); pet.fetch_world_id=0;
+                pet.order="return ball"; a.clear_route();
+            } else move_animal(dog,ball.x,ball.y);
+            return true;
+        }
+        if (@owner!=null and pet.order=="return ball") {
+            a.activity="bringing back the ball";
+            if (dog.z==owner.z and dog.within(owner.x,owner.y,2) and animal_in_reach(dog,owner)) {
+                if (now>=pet.next_fetch_return and !return_fetch_ball(owner,pet,true)) pet.next_fetch_return=now+120;
+            } else if (dog.z==owner.z and dog.within(owner.x,owner.y,70)) approach_animal_target(dog,owner);
+            return true;
+        }
+        if (a.thirst>=24 and animal_water(dog.x,dog.y,dog.z)) { a.activity="drinking at the water"; a.thirst=a.thirst>47?a.thirst-47:0; return true; }
+        if (a.thirst>=28 and drink_pet_offer(pet,dog)) return true;
+        if (pet.order=="stay") { a.activity="sitting and staying"; return true; }
+        if (pet.order=="follow" and @owner!=null) {
+            if (dog.within(owner.x,owner.y,2) and animal_in_reach(dog,owner)) a.activity="beside you";
+            else if (dog.z==owner.z and dog.within(owner.x,owner.y,70) and approach_animal_target(dog,owner)) a.activity="following you";
+            else a.activity="waiting for you to come closer";
+            return true;
+        }
+        if (pet.order=="roam") {
+            if (@owner!=null and owner.z==dog.z and dog.within(owner.x,owner.y,72)) { pet.anchor_x=owner.x; pet.anchor_y=owner.y; }
+            if (a.thirst>=ANIMAL_SEEK_WATER and ((a.water_route and a.route_at<a.route_x.length()) or now>=a.next_water_search)) {
+                if (move_animal(dog,0,0,true)) { a.activity="walking to water"; return true; }
+                a.next_water_search=now+4*TICK_RATE;
+            }
+            npc@ baker=npcs.by_id("baker_nilo");
+            if (a.hunger>=75 and @baker!=null and baker.z==dog.z and baker.within(pet.anchor_x,pet.anchor_y,34)) {
+                if (dog.within(baker.x,baker.y,2) and w.blockage_between(dog.x,dog.y,dog.z,baker.x,baker.y,baker.z)<0.001) { a.hunger-=43; a.activity="eating food Nilo the baker shared"; return true; }
+                if (move_animal(dog,baker.x,baker.y+1) or move_animal(dog,baker.x+1,baker.y)) { a.activity="walking to the baker"; return true; }
+            }
+            const int[] xs={10,4,-8,-10,2,0}, ys={2,10,6,-2,-8,0};
+            a.activity="roaming nearby";
+            if (!move_animal(dog,pet.anchor_x+xs[a.patrol],pet.anchor_y+ys[a.patrol])) a.patrol=(a.patrol+1)%xs.length();
+            return true;
+        }
+        if (at_home) { a.activity="resting by the home bed"; return true; }
+        a.activity="walking home";
+        int gx,gy; if (!pet_home_tile(dog,gx,gy)) return true;
+        int distance=dog.distance_to(gx,gy), best=distance;
+        if (distance>36) {
+            int bx=gx,by=gy;
+            for (uint i=0;i<pet_trail_x.length();i++) {
+                int x=pet_trail_x[i],y=pet_trail_y[i],score=distance_between(x,y,gx,gy);
+                if (score+8<distance and score<best and dog.within(x,y,48) and !dog.within(x,y,1)) { best=score; bx=x; by=y; }
+            }
+            gx=bx; gy=by;
+        }
+        move_animal(dog,gx,gy);
+        return true;
+    }
+}

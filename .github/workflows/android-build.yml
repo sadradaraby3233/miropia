@@ -1,66 +1,72 @@
-name: Miropia Android build
+name: Miropia NVGT Android QA build
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
-      version_code:
-        description: Android application version code for this QA build
-        type: string
-        required: true
-        default: '5'
-      version_name:
-        description: Miropia version shown on the phone
-        type: string
-        required: true
-        default: '1.1.0'
+      retention_pair:
+        description: Also build a separately installed same-signer retention QA pair
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   android:
-    name: Build and verify Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    env:
-      QA_VERSION_CODE: ${{ inputs.version_code }}
-      QA_VERSION_NAME: ${{ inputs.version_name }}
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Validate version inputs
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install the pinned build tools and verify the NVGT archive
+        shell: bash
         run: |
-          if [[ ! "$QA_VERSION_CODE" =~ ^[1-9][0-9]{0,8}$ ]]; then
-            echo 'Version code must be a positive integer of at most nine digits.' >&2
-            exit 1
+          set -euo pipefail
+          sdkmanager="${ANDROID_HOME:?Android SDK missing}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then sdkmanager="$(command -v sdkmanager)"; fi
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools'
+          root="$RUNNER_TEMP/nvgt-2026-12-15"
+          archive="$RUNNER_TEMP/nvgt.tar.gz"
+          mkdir -p "$root"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/samtupy/nvgt/releases/download/latest/nvgt_0.90.0_dev.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' f6026c1714315709df578707dd389aa9df13d98bafb5b9fe1cad9ad58cc5ddf9 "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$root"
+          test -x "$root/nvgt"
+          test -f "$root/stub/nvgt_android.bin"
+          printf 'NVGT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Build, sign and verify the separate Android QA app
+        shell: bash
+        env:
+          RETENTION_PAIR: ${{ inputs.retention_pair }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/miropia-android-qa"
+          mkdir -p "$out"
+          python3 tools/build-android-private.py --nvgt "$NVGT_ROOT/nvgt" \
+            --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --output "$out/Miropia-NVGT-Android-ARM64-QA.apk"
+          if [[ "$RETENTION_PAIR" == true ]]; then
+            python3 tools/build-android-private.py --nvgt "$NVGT_ROOT/nvgt" \
+              --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --output "$out/Miropia-NVGT-Retention-1-QA.apk" \
+              --upgrade-output "$out/Miropia-NVGT-Retention-2-QA.apk"
           fi
-          if [[ ! "$QA_VERSION_NAME" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; then
-            echo 'Version name must have three numeric parts, such as 1.1.0.' >&2
-            exit 1
-          fi
-      - uses: ./.github/actions/setup-miropia-android
-      - name: Clean build for ARM64 and x86-64
-        run: |
-          dotnet build src/OpenWorld.Android/OpenWorld.Android.csproj -t:Rebuild -c Release --disable-build-servers -m:1 \
-            "-p:AndroidSdkDirectory=$ANDROID_HOME" "-p:JavaSdkDirectory=${JAVA_HOME:?JDK missing}" \
-            "-p:ApplicationVersion=$QA_VERSION_CODE" "-p:ApplicationDisplayVersion=$QA_VERSION_NAME"
-      - name: Verify installer, launcher symbols, and signatures
-        run: |
-          apk=src/OpenWorld.Android/bin/Release/net10.0-android/game.miropia.client-Signed.apk
-          tools="$ANDROID_HOME/build-tools/36.0.0"
-          python3 tools/verify-android-qa.py "$apk"
-          "$tools/apksigner" verify --verbose "$apk"
-          "$tools/apksigner" verify --min-sdk-version 34 --max-sdk-version 34 "$apk"
-          badging="$("$tools/aapt" dump badging "$apk")"
-          grep -F "package: name='game.miropia.client' versionCode='$QA_VERSION_CODE' versionName='$QA_VERSION_NAME'" <<< "$badging"
-          grep -Fx "sdkVersion:'24'" <<< "$badging"
-          grep -Fx "targetSdkVersion:'36'" <<< "$badging"
-          bytes=$(stat -c %s "$apk")
-          hash=$(sha256sum "$apk" | cut -d ' ' -f1)
-          printf 'Miropia %s (build %s): %s bytes\nSHA-256: %s\n' \
-            "$QA_VERSION_NAME" "$QA_VERSION_CODE" "$bytes" "$hash" >> "$GITHUB_STEP_SUMMARY"
-          printf '\nQA debug signature. No artifact, release, or deployment was published.\n' >> "$GITHUB_STEP_SUMMARY"
+          cd "$out"
+          sha256sum ./*.apk > SHA256SUMS.txt
+          printf '%s\n' "$GITHUB_SHA" > SOURCE-COMMIT.txt
+          printf '%s\n' 'ARM64 Android 9+ QA only. Separately installed app, no production key or account migration. Build verified; device launch, TalkBack and playback are not yet verified. This is not a GitHub Release.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the verified Android QA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Miropia-NVGT-Android-ARM64-QA
+          path: ${{ runner.temp }}/miropia-android-qa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

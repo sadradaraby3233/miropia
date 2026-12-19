@@ -7,7 +7,7 @@ with this folder:
     music music/town -12
     music_zone 0 40 0 40 0 10 music/town -12
 
-`music/menuloop` is the one name the game asks for by itself: if a file of that
+`music/menu` is the one name the game asks for by itself: if a file of that
 name is here, it plays under the main menu, and if it is not, the menu is
 silent. Nothing else is assumed — every other track is named by a map.
 

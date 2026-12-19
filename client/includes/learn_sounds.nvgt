@@ -1,0 +1,59 @@
+#include "world_audio.nvgt"
+
+const string[] SOUND_LESSON_CATEGORIES={"Footsteps and surfaces","Doors","Bumps and impacts","Items and the ball","Movement and injuries","Interface and tracking","Vehicles","Surroundings and music","Other game audio"};
+class sound_lesson { string cue,label;int category; }
+string cue_words(string value) { value=value.replace("_"," ");return value.replace("-"," "); }
+sound_lesson@ describe_lesson(const string&in cue) {
+    string[]@ segments=cue.split("/");
+    string leaf=cue_words(segments[segments.length()-1]),path;
+    for(uint i=1;i<segments.length();i++){if(i>1)path+=", ";path+=cue_words(segments[i]);}
+    sound_lesson lesson;lesson.cue=cue;
+    string root=segments[0];
+    if(root=="tiles"){lesson.category=0;lesson.label=segments.length()==2?"Footsteps on "+leaf+".":"Surface sound: "+path+".";}
+    else if(root=="doors"){lesson.category=1;lesson.label="Door sound: "+leaf+".";}
+    else if(root=="walls"){lesson.category=2;lesson.label="Bump or impact material: "+leaf+".";}
+    else if(root=="items"){lesson.category=3;lesson.label="Item sound: "+path+".";}
+    else if(root=="player"){lesson.category=4;lesson.label="Body sound: "+leaf+".";}
+    else if(root=="ui"){lesson.category=5;lesson.label="Interface cue: "+path+".";}
+    else if(root=="vehicles"){lesson.category=6;lesson.label="Vehicle sound: "+path+".";}
+    else if(root=="ambiences" or root=="fire" or root=="music"){lesson.category=7;lesson.label=(root=="music"?"Music: ":"Surrounding sound: ")+path+".";}
+    else {lesson.category=8;lesson.label="Game sound: "+(path.empty()?leaf:path)+".";}
+    if(cue=="walls/person")lesson.label="Person contact. You bumped into someone, without injuring them.";
+    else if(cue=="items/use/whistle")lesson.label="Whistle. A nearby player used a whistle to call a dog.";
+    else if(cue=="items/drop/ball")lesson.label="Football contact. You hear this on a kick, a bounce, or a ball underfoot.";
+    else if(cue=="player/bonebreak")lesson.label="Fracture. A serious landing, collision, or repeated head-on impacts can break a bone.";
+    else if(cue=="player/blackout")lesson.label="Blackout. You lost consciousness and woke up at home.";
+    else if(cue=="player/fall")lesson.label="Fall. You stepped off an edge or lost your balance.";
+    else if(cue=="player/dragstart")lesson.label="Drag started. You took hold of the item in front of you.";
+    else if(cue=="player/dragstop")lesson.label="Drag stopped. You let go of the item.";
+    else if(cue=="ui/playerbeacon")lesson.label="Player beacon. Its position points to a nearby player when beacons are on.";
+    else if(cue=="ui/pm")lesson.label="Private message received.";
+    else if(cue=="ui/onposition")lesson.label="Arrival. The locator has stopped because you reached what you were following.";
+    else if(cue=="ambiences/rainroof_owlstorm")lesson.label="Rain heard under cover. The roof changes the rain you hear.";
+    return lesson;
+}
+sound_lesson@[]@ sound_lessons(sound_library@ bank) {
+    sound_lesson@[] result;if(@bank==null)return result;
+    string[]@ names=bank.names();string[] order;dictionary lookup;
+    for(uint i=0;i<names.length();i++) {
+        if(names[i].empty())continue;
+        sound_lesson@ cue=describe_lesson(names[i]);
+        string key=""+cue.category+"/"+cue.label.lower()+"/"+cue.cue;
+        order.insert_last(key);lookup.set(key,@cue);
+    }
+    for(uint i=1;i<order.length();i++){string key=order[i];int j=int(i)-1;while(j>=0 and order[j]>key){order[j+1]=order[j];j--;}order[j+1]=key;}
+    for(uint i=0;i<order.length();i++){sound_lesson@ cue;if(lookup.get(order[i],@cue) and @cue!=null)result.insert_last(cue);}
+    return result;
+}
+/* A preview owns exactly its own sound. No global stop or mixer changes. */
+class lesson_preview {
+    private sound@ playing;
+    bool get_active() const property { return @playing!=null and playing.active; }
+    bool play(world_audio@ output_audio,sound_library@ bank,const string&in cue) {
+        stop();if(@bank==null or @output_audio==null)return false;
+        string path=bank.resolve(cue);if(path.empty())return false;
+        @playing=output_audio.play_plain_ui(path,cue,-6.0,0,100.0);
+        return active;
+    }
+    void stop(){if(@playing!=null){playing.close();@playing=null;}}
+}

@@ -1,0 +1,68 @@
+#include "../shared/secure_store.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	string key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+	tlog("-- the sprinkle survives data that contains 69 --");
+	// This is the whole reason positions are fixed rather than random.
+	string tricky = "69696969696969696969";
+	check("a payload of nothing but 69s round-trips",
+		sprinkle_out(sprinkle_in(tricky)) == tricky,
+		"[" + sprinkle_out(sprinkle_in(tricky)) + "]");
+	string b64ish = "aG9sZDY5aGVyZTY5MTIzNDU2Nzg5";
+	check("realistic base64 containing 69 round-trips",
+		sprinkle_out(sprinkle_in(b64ish)) == b64ish);
+	tlog("");
+
+	tlog("-- reversing --");
+	check("reverse is its own inverse", reverse_string(reverse_string("hello world")) == "hello world");
+	check("reverse actually reverses", reverse_string("abc") == "cba", reverse_string("abc"));
+	tlog("");
+
+	tlog("-- full round trip --");
+	string secret = "player=kitsune;email=someone@example.com;hash=abc123";
+	string stored = secure_encode(secret, key);
+	check("encoding produced something", !stored.empty());
+	check("stored form is not the plaintext", stored.find("kitsune") < 0);
+	check("stored form does not leak the email", stored.find("example.com") < 0);
+	check("decodes back exactly", secure_decode(stored, key) == secret,
+		"[" + secure_decode(stored, key) + "]");
+	tlog("");
+
+	tlog("-- the 69s are actually present --");
+	check("sprinkled markers appear", stored.find("69") >= 0);
+	tlog("");
+
+	tlog("-- a wrong key yields nothing, not garbage --");
+	string wrong = secure_decode(stored, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+	check("wrong key returns empty", wrong.empty(), "[" + wrong + "]");
+	tlog("");
+
+	tlog("-- corrupt input does not crash or half-decode --");
+	check("truncated input", secure_decode(stored.substr(0, stored.length() / 2), key) != secret);
+	check("empty input", secure_decode("", key).empty());
+	check("empty key refuses to encode", secure_encode(secret, "").empty());
+	tlog("");
+
+	tlog("-- awkward payloads --");
+	string[] cases = {"", "a", "ab", "abcdefg", "abcdefgh",
+		"unicode: nai\xcc\x88ve caf\xc3\xa9", "line1\nline2\ttabbed"};
+	bool all_ok = true;
+	for (uint i = 0; i < cases.length(); i++) {
+		if (cases[i].empty()) continue;
+		string round = secure_decode(secure_encode(cases[i], key), key);
+		if (round != cases[i]) { all_ok = false; tlog("    failed on [" + cases[i] + "] -> [" + round + "]"); }
+	}
+	check("boundary lengths, unicode and newlines all survive", all_ok);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

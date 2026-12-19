@@ -1,0 +1,669 @@
+/* gs_hands.nvgt - two hands and the things that go in them.
+ *
+ * Taking out and putting away, picking up and throwing, containers, the
+ * bag and gathering. Part of game_server; see game_server.nvgt.
+ */
+
+/* How often a player can take from the ground.
+ *
+ * Half a second, so gathering is an action rather than a held key. The same
+ * reasoning as the bike's pedal cooldown: something you do repeatedly should
+ * cost attention, or it is just a number going up.
+ */
+const uint64 GATHER_COOLDOWN_TICKS = 30;
+
+// File scope, not class members: AngelScript rejects const class properties
+// with "Class properties cannot be declared as const".
+const double THROW_DISTANCE = 8.0;         // metres a light thing carries
+
+const double THROW_HEAVY_DISTANCE = 2.5;
+
+mixin class gs_hands {
+	private string hand_name(int hand) { return hand == 0 ? "left hand" : "right hand"; }
+
+	private string held(connected_player@ p, int hand) {
+		return hand == 0 ? p.left_hand : p.right_hand;
+	}
+
+	private void set_held(connected_player@ p, int hand, const string&in what) {
+		// Hand state belongs to this instance, not the kind. A new container
+		// of the same kind must not inherit the previous one's contents.
+		items.clear_held_container(p.peer_id, hand);
+		if (hand == 0) p.left_hand = what; else p.right_hand = what;
+		mark_dirty(p);
+	}
+
+	private bool hand_has_contents(connected_player@ p, int hand) {
+		world_item@ state = items.current_container(p.peer_id, hand);
+		return @state != null and state.kind == held(p, hand) and state.contents.kinds > 0;
+	}
+
+	private string save_hands(connected_player@ p) {
+		if (p.left_hand.empty() and p.right_hand.empty()) return "";
+		json_object result;
+		for (int hand = 0; hand < 2; hand++) {
+			string kind = held(p, hand);
+			if (kind.empty()) continue;
+			json_object state;
+			state.set("kind", kind);
+			world_item@ instance = items.current_container(p.peer_id, hand);
+			if (@instance != null and instance.kind == kind) {
+				state.set("contents", instance.contents.serialise());
+				state.set("heat", double(instance.heat_ticks));
+				state.set("burn", double(instance.burn_ticks));
+			}
+			result.set(hand == 0 ? "left" : "right", state.stringify());
+		}
+		return string_base64_encode(result.stringify());
+	}
+
+	private void restore_hands(connected_player@ p, const string&in saved) {
+		if (saved.empty()) return;
+		try {
+			json_object@ doc = parse_json(string_base64_decode(saved));
+			if (@doc == null) { log("Could not restore held items for " + p.name + "."); return; }
+			for (int hand = 0; hand < 2; hand++) {
+				string slot = field_string(doc, hand == 0 ? "left" : "right");
+				if (slot.empty()) continue;
+				json_object@ state = parse_json(slot);
+				if (@state == null) continue;
+				string kind = field_string(state, "kind").lower();
+				if (kind.empty()) continue;
+				if (hand == 0) p.left_hand = kind; else p.right_hand = kind;
+				string contents = field_string(state, "contents");
+				item_detail@ detail = details.get(kind);
+				bool containing = items.kind_of(kind).containing;
+				if (containing or (@detail != null and detail.holds_anything)) {
+					world_item@ instance = items.held_container(p.peer_id, hand, kind);
+					if (containing) instance.contents.deserialise(contents);
+					int heat=field_int(state,"heat"),burn=field_int(state,"burn");
+					if(containing and !state.exists("burn")) {
+						// Older NVGT records used a single timer and processed the
+						// first cookable kind, regardless of its stage. Preserve
+						// that timer, not the newer priority rule, when reopening.
+						string[]@ inside=instance.contents.names_list();
+						for(uint c=0;c<inside.length();c++){
+							if(@items.recipe_for_raw(inside[c])!=null)break;
+							if(@items.recipe_for_cooked(inside[c])!=null){burn=heat;heat=0;break;}
+						}
+					}
+					instance.heat_ticks=heat>0 and heat<1800000?uint64(heat):0;
+					instance.burn_ticks=burn>0 and burn<1800000?uint64(burn):0;
+				}
+				if (!containing and !contents.empty()) {
+					// Preserve contents if a catalog update removes the container flag.
+					inventory recovered; recovered.deserialise(contents);
+					string[]@ names = recovered.names_list();
+					for (uint i=0;i<names.length();i++) p.carrying.add(names[i], recovered.count_of(names[i]));
+				}
+			}
+		} catch { log("Could not restore held items for " + p.name + "."); }
+	}
+
+	/* What the two hands weigh, in kilograms.
+	 *
+	 * The item files have carried a weight since they were written and nothing
+	 * ever read it. This is what reads it. A kind nobody has weighed counts as
+	 * nothing, which is the right answer for a resource that is a number in a
+	 * bag rather than a thing with heft.
+	 */
+	/* A bag as "kind,count,kilograms,display name;..." for the client.
+	 *
+	 * Here rather than on the catalogue because the catalogue holds how big a
+	 * thing is and the details registry holds how heavy it is, and this is the
+	 * one place both are in scope.
+	 *
+	 * The weight rides along because the client has no catalogue and never
+	 * will -- what a thing weighs is server data. Always kilograms: what a
+	 * thing weighs is a fact about the thing, and whether the player hears it
+	 * as pounds is a question about the sentence, settled at the far end by
+	 * shared/measure.nvgt.
+	 *
+	 * Weight is worth saying here and nowhere else. It is what slows your
+	 * steps, and the pace is deliberately the whole of the *felt* effect --
+	 * but knowing a bicycle is twelve kilos before you take it into your hands
+	 * is something no footstep can tell you.
+	 */
+	private string serialise_bag(connected_player@ p) {
+		// Not `out`: reserved for &out parameters, and the error it gives
+		// points at the following line rather than at the name itself.
+		string packed;
+		string[]@ names = p.carrying.names_list();
+		for (uint i = 0; i < names.length(); i++) {
+			item_detail@ d = details.get(names[i]);
+			if (!packed.empty()) packed += ";";
+			/* The kind id stays first, where it has always been.
+			 *
+			 * Everything that reads this list keys off it -- taking a thing
+			 * out of the bag names the kind, not the words. Putting the
+			 * display name here instead read perfectly and quietly broke every
+			 * lookup, because "stored water" is not "stored_water".
+			 */
+			packed += names[i] + "," + p.carrying.count_of(names[i])
+				+ "," + (@d == null ? 0.0 : d.weight)
+				+ "," + track_pack_label(items.display_of(names[i]));
+		}
+		return packed;
+	}
+
+	private double hands_weight(connected_player@ p) {
+		double kg = courier_load(p)+work_supply_kg(p);
+		for (int hand = 0; hand < 2; hand++) {
+			string what = held(p, hand);
+			if (what.empty()) continue;
+			item_detail@ d = details.get(what);
+			if (@d != null) kg += d.weight;
+		}
+		return kg;
+	}
+
+	private void send_hands(connected_player@ p, const string&in message = "",
+	                        const string&in sound_name = "") {
+		json_object j;
+		j.set("action", ACT_HANDS);
+		j.set("left", p.left_hand);
+		string right=work_supply(p);if(right.empty())right=p.right_hand;
+		j.set("right", right);
+		// The names too, so the client can say them without a round trip.
+		j.set("left_name", p.left_hand.empty() ? "" : items.display_of(p.left_hand));
+		j.set("right_name", right.empty() ? "" : items.display_of(right));
+		// With the packet that changes it. A state packet carries it too, but
+		// none is sent for a hand change, so the client would have gone on
+		// asking for steps at the old pace until it next moved.
+		j.set("hands_kg", hands_weight(p));
+		if (!sound_name.empty()) j.set("sound", sound_name);
+		/* Said once, when it changes, and never again while it holds.
+		 *
+		 * The pace itself is the ongoing cue -- a slower footstep is already
+		 * the sound of being weighed down, and aidocks/01 is explicit that a
+		 * thing with a sound is not also narrated. What a line is for is the
+		 * moment it starts and the moment it stops, because those are the two
+		 * you could otherwise miss.
+		 */
+		string text = message;
+		bool heavy = carrying_heavy(hands_weight(p));
+		if (heavy != p.burdened) {
+			p.burdened = heavy;
+			if (!text.empty()) text += " ";
+			text += heavy ? "That is heavy. You will be slower carrying it."
+			              : "Your hands are light again.";
+		}
+		if (!text.empty()) j.set("text", text);
+		send_to(p.peer_id, j.stringify(), CH_EVENT);
+	}
+
+	/* Take from the bag into a hand, or put back.
+	 *
+	 * One key does both, which is what makes it usable without looking: press
+	 * the hand key and something happens, rather than choosing a verb first.
+	 */
+	private void do_hand(connected_player@ p, json_object@ j) {
+		int hand = field_int(j, "hand");
+		string want = field_string(j, "what");
+		string have = held(p, hand);
+
+		if (!have.empty() and want.empty()) {
+			if (hand_has_contents(p, hand)) {
+				send_hands(p, "Empty it first. What is inside would be lost.");
+				return;
+			}
+			/* Putting away, or setting down.
+			 *
+			 * A thing small enough to pocket goes in the bag. A thing you
+			 * would walk into does not: it is set down where it can stand, and
+			 * it stays a thing in the world. That is what makes leaving a
+			 * bicycle a double tap on the hand holding it rather than a
+			 * separate verb, and what stops one ever becoming a row in a list.
+			 *
+			 * No words either way. The sound of it going down and the hands
+			 * packet that follows are the whole of what happened.
+			 */
+			if (!items.kind_of(have).pocketable) {
+				if (!place_down(p, have)) return;   // said why
+				set_held(p, hand, "");
+				string surface = w.surface_at(p.x, p.y, p.z);
+				send_hands(p, "", "tiles/" + surface + "/land");
+				heard_by_others(p, "tiles/" + surface + "/land");
+				return;
+			}
+			p.carrying.add(have, 1);
+			set_held(p, hand, "");
+			send_hands(p);
+			// The bag changed, so say so. Without this the bag screen browses
+			// a list from before the hand was used, and an item taken out is
+			// still offered.
+			send_inventory(p);
+			return;
+		}
+
+		if (want.empty()) { send_hands(p); return; }
+
+		if (!have.empty()) {
+			send_hands(p, "Your " + hand_name(hand) + " is full.");
+			return;
+		}
+		if (p.carrying.count_of(want) < 1) {
+			send_hands(p, "You are not carrying that.");
+			return;
+		}
+		p.carrying.take(want, 1);
+		set_held(p, hand, want.lower());
+		// Not named: you chose it, and the hand key says it back on a tap.
+		send_hands(p, "", "items/draw/" + want.lower());
+		send_inventory(p);
+		heard_by_others(p, "items/draw/" + want.lower());
+	}
+
+	/* Enter: use what is here.
+	 *
+	 * Something on the ground within reach goes into a free hand; failing
+	 * that, the sign you are standing in is read; failing that, the door in
+	 * reach opens or closes; failing that, say so. One key for "the thing in
+	 * front of me", which is how it is used without looking.
+	 *
+	 * A sign comes after the ground and before the door on purpose. A notice
+	 * beside a door is the common case, and picking something up or opening
+	 * the door is the thing you came to do -- the words are still one press
+	 * away once your hands are full and the door is dealt with.
+	 */
+	/* The thing you are pointed at, or null.
+	 *
+	 * One step ahead, in the direction faced, and nothing else. Every verb
+	 * that touches a loose thing asks this and no other question, so "can I
+	 * reach it" has exactly one answer in the whole server.
+	 */
+	/* REACHING UP IS STILL REACHING IN FRONT
+	 *
+	 * One question, asked by every verb that touches a loose thing: is it in
+	 * the tile one step ahead, in the direction faced. Height is not part of
+	 * that question -- a thing on a shelf above your head is in front of you,
+	 * and an arm goes up.
+	 *
+	 * Nothing special-cases being airborne. Jumping raises your feet and the
+	 * band goes up with them, which is all a jump ever did here; requiring one
+	 * meant timing a keypress inside four fifths of a second, and a thing you
+	 * can only take by timing a jump is a thing nobody takes.
+	 */
+	private world_item@ reachable_item(connected_player@ p) {
+		return items.in_front_of(p.x, p.y, p.z, p.facing);
+	}
+
+	private void do_use(connected_player@ p) {
+		if (try_npc_care(p) or use_work_supply(p)) return;
+		if (@reachable_item(p) != null and work_supply(p).empty()) {
+			pick_up(p, 0);
+			return;
+		}
+		/* Somebody in front of you opens what you can do with them.
+		 *
+		 * Enter is the main interaction key, so it does not pick one of the
+		 * things you might want from a person -- it asks them. The menu is
+		 * built by the server from that person's own file, so somebody with no
+		 * work to offer has no work in their menu and somebody who trades
+		 * nothing has no trade in it.
+		 *
+		 * Before the sign, because a person you are standing with is more
+		 * urgent than words painted on the ground.
+		 */
+		if (open_person_menu(p)) return;
+		if (try_shower(p)) return;
+		if (read_sign(p)) return;
+		if (!use_door(p)) notify(p.peer_id, "There is nothing here to use.");
+	}
+
+	/* Enter in an active shower describes it. The named zone itself enables
+	 * washing, so the player doesn't have to find an invisible switch.
+	 *
+	 * A shower is an area in the map, the way a stove is. It used to be found
+	 * by matching the word "shower" in the text of whatever sign you were
+	 * standing on, which meant the mechanism lived in the prose: the sign could
+	 * not stop telling the player what to do without the shower ceasing to
+	 * exist, and it would have stopped working the day anything was translated.
+	 *
+	 */
+	private bool try_shower(connected_player@ p) {
+		if(!showering_at(p))return false;
+		notify(p.peer_id,"You are in the shower. It runs while you stand here.");return true;
+	}
+
+	/* Read the sign underfoot, if there is one.
+	 *
+	 * The text lives here and is sent when it is read, never shipped to the
+	 * client with the map: a sign is a thing you walk to, and a client that
+	 * held every sign in the world could read the whole map without leaving
+	 * the bedroom.
+	 */
+	private bool read_sign(connected_player@ p) {
+		sign@ s = loader.signs.here(p.x, p.y, p.z);
+		if (@s == null) return false;
+		notify(p.peer_id, s.text, "ui/notify");
+		return true;
+	}
+
+	private void do_pickup(connected_player@ p, json_object@ j) {
+		pick_up(p, field_int(j, "hand"));
+	}
+
+	/* Picking something up puts it in the bag. Anything, including the bike.
+	 *
+	 * Hands are for the thing you are using; the bag is for the things you
+	 * have. Picking up into a hand meant every pickup cost you one of two
+	 * hands and had to be put away by hand afterwards, which made gathering
+	 * anything a chore. Take things out of the bag into a hand from the bag
+	 * screen, which is where you can see what you have.
+	 *
+	 * THERE IS NO SIZE THAT REFUSES THE BAG
+	 * -------------------------------------
+	 * A `bulky` flag used to send big things into a hand instead, on the
+	 * reasoning that you cannot carry a bicycle in a rucksack. It made one
+	 * rule into two: some things arrived in the bag and some in a hand, and
+	 * which was which was invisible until it happened. One destination for
+	 * everything is the rule you can hold in your head, and getting on the
+	 * bike is then the same two steps as using anything else -- open the bag,
+	 * put it in a hand.
+	 *
+	 * ONE STEP AHEAD, AND FACING IT
+	 * -----------------------------
+	 * This used to take anything within a metre and a half in any direction,
+	 * which meant you could pick up a thing behind you, take the wrong one of
+	 * two lying together, and sweep up whatever you happened to be standing
+	 * over without ever having looked at it. Reaching is directional: the
+	 * thing has to be in the tile one step in front of where you stand, and if
+	 * it is not, this does nothing to it.
+	 */
+	private void pick_up(connected_player@ p, int hand) {
+		if(!feature_on("bag")){notify(p.peer_id,"Inventory actions are paused in this world.");return;}
+		world_item@ thing = reachable_item(p);
+		if (@thing == null) {
+			notify(p.peer_id, "There is nothing in front of you to pick up.");
+			return;
+		}
+		if (!thing.fetch_for.empty()) {
+			notify(p.peer_id,"That ball is already in a game of fetch."); return;
+		}
+		if(item_airborne(thing)) { notify(p.peer_id,"Let it land before you pick it up.");return; }
+		string kind = thing.kind;
+		/* A thing you would walk into goes into a hand, never into the bag.
+		 *
+		 * There is no way to pocket a bicycle, so there has to be a hand free
+		 * for one -- and unlike everything else, this pickup can be refused.
+		 * That is the size talking rather than a rule of its own: a player who
+		 * has walked into the thing already knows what sort of thing it is.
+		 */
+		if (!items.kind_of(kind).pocketable) {
+			int free_hand = p.left_hand.empty() ? 0 : (p.right_hand.empty() ? 1 : -1);
+			if (free_hand < 0) {
+				notify(p.peer_id, "You need a hand free to pick up "
+					+ items.display_of(kind) + ".");
+				return;
+			}
+			if (thing.id == p.dragging) let_go(p);
+			items.remove(thing.id);
+			set_held(p, free_hand, kind);
+			// Heard, not said: the sound is the thing coming off the ground.
+			send_hands(p, "", "items/get/" + kind);
+			heard_by_others(p, "items/get/" + kind);
+			return;
+		}
+		if (thing.id == p.dragging) let_go(p);
+		p.carrying.add(kind, 1);
+		string liquid = thing.water_kind;
+		int servings = thing.water_servings;
+		if (!thing.offered_by.empty()) {
+			if (!liquid.empty() and servings > 0) p.carrying.add(liquid, servings);
+			if (!persist(p)) {
+				p.carrying.take(kind);
+				if (!liquid.empty() and servings > 0) p.carrying.take(liquid, servings);
+				notify(p.peer_id, "You could not save the pickup. The vessel is still on the ground.");
+				return;
+			}
+		}
+		items.remove(thing.id);
+		mark_dirty(p);
+		// Heard, not said. The sound is what happened and the bag is where it
+		// went; naming it back was narration of something already obvious.
+		notify(p.peer_id, "", "items/get/" + kind);
+		heard_by_others(p, "items/get/" + kind);
+		send_inventory(p);
+	}
+
+	/* Throw what is in a hand.
+	 *
+	 * It lands somewhere real and stays there. Heavy things do not go far,
+	 * which is the difference between throwing a book and throwing a bicycle.
+	 */
+	private void do_throw(connected_player@ p, json_object@ j) {
+		int hand = field_int(j, "hand");
+		string what = held(p, hand);
+		if (what.empty()) {
+			send_hands(p, "Your " + hand_name(hand) + " is empty.");
+			return;
+		}
+		item_kind@ k = items.kind_of(what);
+		if (hand_has_contents(p, hand)) {
+			send_hands(p, "Not with things inside it.");
+			return;
+		}
+		if (!k.throwable) {
+			send_hands(p, "You cannot throw " + k.display_name + ".");
+			return;
+		}
+		release_held_flight(p,hand);
+	}
+
+	private void do_take_out(connected_player@ p, json_object@ j) {
+		int hand = field_int(j, "hand");
+		int other = hand == 0 ? 1 : 0;
+		string want = field_string(j, "what");
+		string vessel = held(p, other);
+		if (vessel.empty() or !items.kind_of(vessel).containing) {
+			send_hands(p, "You are not holding anything that opens.");
+			return;
+		}
+		world_item@ box = items.held_container(p.peer_id, other, vessel);
+		if (want.empty()) {
+			send_hands(p, items.display_of(vessel) + ". " + box.describe_contents(@items));
+			return;
+		}
+		if (!held(p, hand).empty()) {
+			send_hands(p, "Your " + hand_name(hand) + " is full.");
+			return;
+		}
+		if (!box.contents.take(want, 1)) {
+			send_hands(p, "There is none of that in there.");
+			return;
+		}
+		set_held(p, hand, want.lower());
+		send_hands(p, "You take " + items.display_of(want) + " out.");
+	}
+
+	/* Where a thing you put down lands: the tile in front of you.
+	 *
+	 * In front rather than at your feet, and for two reasons that are really
+	 * one. Picking something up now means facing it a step away, so a thing
+	 * dropped underneath you would be a thing you had to step back from before
+	 * you could take it again -- put down and pick up have to be the same
+	 * place or the pair does not work. And a thing big enough to walk into,
+	 * set down on top of you, could enclose you: a bicycle is nearly a metre
+	 * across each way, which is more than a step in every direction.
+	 *
+	 * So a solid thing goes in front, or in whichever of the eight headings
+	 * has room, or nowhere -- and nowhere is said out loud rather than being a
+	 * key that quietly did not work. Something small and flat has no such
+	 * problem and simply lands at your feet if the way ahead is a wall.
+	 *
+	 * Returns false when there was nowhere to put it, having said so.
+	 */
+	// Whether every tile a thing of this kind would cover here is free.
+	private bool room_for(item_kind@ k, int x, int y, int z) {
+		for (int dx = -k.span_back; dx <= k.span_forward; dx++)
+			for (int dy = -k.span_back; dy <= k.span_forward; dy++)
+				if (!w.passable(x + dx, y + dy, z)) return false;
+		return true;
+	}
+
+	private bool place_down(connected_player@ p, const string&in kind) {
+		uint64 id;
+		return place_down(p,kind,id);
+	}
+
+	private bool place_down(connected_player@ p, const string&in kind, uint64&out id) {
+		item_kind@ k = items.kind_of(kind);
+		/* Outward as well as around.
+		 *
+		 * A bicycle wants better than a metre of clear ground, which is more
+		 * than a stride -- so a ring of eight points at one step can be
+		 * entirely blocked by the last thing somebody put down there, and
+		 * setting yours down fails while there is obvious room two paces
+		 * further on. Rings, nearest first, so it still lands at arm's length
+		 * when arm's length is free.
+		 */
+		/* Outward as well as around, a tile at a time.
+		 *
+		 * A ring of eight tiles at arm's length can be entirely blocked by the
+		 * last thing somebody put down there, and setting yours down should
+		 * not fail while there is obvious room two paces further on. Nearest
+		 * ring first, so it still lands at arm's length when arm's length is
+		 * free.
+		 *
+		 * A wide thing needs every tile it covers to be free, not just the one
+		 * it is centred on -- otherwise a bicycle set down beside a wall has
+		 * half of itself inside the wall.
+		 */
+		for (int ring = 1; ring <= 3; ring++) {
+			for (int turn = 0; turn < 8; turn++) {
+				int heading = int(normalise_angle(p.facing + double(turn) * 45.0));
+				int tx = p.x + heading_dx(heading) * ring;
+				int ty = p.y + heading_dy(heading) * ring;
+				if (!room_for(k, tx, ty, p.z)) continue;
+				id = items.drop(kind, tx, ty, p.z, clock.tick_count);
+				return true;
+			}
+		}
+		if (k.solid) {
+			notify(p.peer_id, "There is no room to put " + k.display_name + " down here.");
+			return false;
+		}
+		// Small and flat: it can lie under you without being in the way.
+		id = items.drop(kind, p.x, p.y, p.z, clock.tick_count);
+		return true;
+	}
+
+	// From the bag to the ground in front of you.
+	private void do_drop(connected_player@ p, json_object@ j) {
+		string item = field_string(j, "item").lower();
+		if (item.empty() or p.carrying.count_of(item) < 1) {
+			notify(p.peer_id, "You are not carrying that.");
+			return;
+		}
+		bool filled_mug = item == "mug" and field_bool(j,"fill_mug");
+		string liquid;
+		if (filled_mug) {
+			liquid = p.carrying.count_of("water") > 0 ? "water" : p.carrying.count_of("boiled_water") > 0 ? "boiled_water" : "";
+			if (liquid.empty()) { notify(p.peer_id,"Put some water in your bag before setting down a filled mug."); return; }
+		} else if (item == "opened_water_bottle" and p.carrying.count_of("stored_water") > 0) liquid = "stored_water";
+		bool water_offer = !liquid.empty() or item == "water_bottle";
+		if (water_offer and (p.airborne or p.riding or p.sitting or p.dragging!=0 or is_down(p))) {
+			notify(p.peer_id,"Get on your feet and free yourself before setting water down."); return;
+		}
+		// Find a place before touching the bag; roll back both sides if the
+		// inventory change cannot be saved. Ground items are session-local.
+		uint64 id;
+		if (!place_down(p, item, id)) return;
+		p.carrying.take(item, 1);
+		if (water_offer) {
+			if (!liquid.empty()) p.carrying.take(liquid);
+			if (!persist(p)) {
+				items.remove(id); p.carrying.add(item);
+				if (!liquid.empty()) p.carrying.add(liquid);
+				notify(p.peer_id,"Setting down water could not be saved. Everything is still in your bag."); return;
+			}
+			world_item@ vessel = items.by_id(id);
+			vessel.offered_by=p.name; vessel.water_kind=liquid; vessel.water_servings=1;
+			notify(p.peer_id, filled_mug ? "You set down a mug of water. Your thirsty dog can come drink." : "You set down the water bottle. Your thirsty dog can come drink.");
+		} else mark_dirty(p);
+		string surface = w.surface_at(p.x, p.y, p.z);
+		// Heard, not said: you chose it from the bag and it landed.
+		notify(p.peer_id, "", "tiles/" + surface + "/land");
+		heard_by_others(p, "tiles/" + surface + "/land");
+		send_inventory(p);
+	}
+
+	private void do_describe(connected_player@ p, json_object@ j) {
+		string item = field_string(j, "item").lower();
+		if (item.empty()) return;
+		item_kind@ k = items.kind_of(item);
+		string text = k.display_name + ".";
+		if (k.containing) text += " Things can go inside it.";
+		if (k.throwable) text += k.has(ITEM_HEAVY) ? " Heavy to throw." : " Can be thrown.";
+		notify(p.peer_id, text);
+	}
+
+	private void send_inventory(connected_player@ p) {
+		json_object j;
+		j.set("action", ACT_CARRYING);
+		j.set("list", serialise_bag(p));
+		j.set("text", p.carrying.describe(@items));
+		send_to(p.peer_id, j.stringify(), CH_EVENT);
+	}
+
+	/* Take something from the ground.
+	 *
+	 * Whether this ground yields anything comes from the map, not from a list
+	 * in the code, so adding a gatherable surface is a line of map file.
+	 *
+	 * Refused with a reason rather than silently ignored: a key that sometimes
+	 * does nothing and never says why is indistinguishable from a key that is
+	 * not bound.
+	 */
+	private void do_gather(connected_player@ p, json_object@ j) {
+		if(!feature_on("bag")){notify(p.peer_id,"Inventory actions are paused in this world.");return;}
+		// The server's own hands, never a flag the client sent: a modified
+		// client must not be able to gather with full hands.
+		if (!p.left_hand.empty() or !p.right_hand.empty() or !work_supply(p).empty()) {
+			notify(p.peer_id, "Your hands are full.");
+			return;
+		}
+		if (p.airborne) return;
+		if (p.riding) { notify(p.peer_id, "Not from the saddle."); return; }
+		if (refuse_if_down(p)) return;
+		// last_gather_tick of zero means "never", not "at tick zero" -- without
+		// this the cooldown silently swallowed a player's first ever gather.
+		if (p.last_gather_tick != 0
+			and clock.tick_count - p.last_gather_tick < GATHER_COOLDOWN_TICKS) return;
+
+		string surface = w.surface_at(p.x, p.y, p.z);
+		string resource = w.gatherable_from(surface);
+		if (resource.empty()) {
+			notify(p.peer_id, "There is nothing to take from the " + surface + " here.");
+			return;
+		}
+		p.last_gather_tick = clock.tick_count;
+		p.carrying.add(resource, 1);
+		json_object g;
+		g.set("action", ACT_NOTICE);
+		/* NOTHING IS SAID. THE SOUND IS THE WHOLE OF IT.
+		 *
+		 * "You take some dirt. You have 1." was three things the player either
+		 * already knew or did not ask for. You pressed the key, so you know you
+		 * took something; the sound says what; and how many you now have is
+		 * what the bag is for. Digging a dozen times running turned into a
+		 * dozen sentences read over each other, which is the chatter
+		 * aidocks/01 forbids and the one thing a repeated action must not do.
+		 *
+		 * Every *refusal* above still speaks, and that asymmetry is the point:
+		 * a key that worked is heard, and a key that did not is explained.
+		 * Silence on failure is what makes a key indistinguishable from one
+		 * that is not bound.
+		 *
+		 * Heard as the thing you got, not as the ground you got it from. The
+		 * step sound was wrong twice over: it is the sound of walking, so
+		 * gathering was indistinguishable from taking a step, and it says
+		 * nothing about what you now have. items/get/<kind> falls back to the
+		 * generic pick-up when a resource has no sound of its own.
+		 */
+		g.set("sound", "items/get/" + resource);
+		send_to(p.peer_id, g.stringify(), CH_EVENT);
+		heard_by_others(p, "items/get/" + resource);
+	}
+}

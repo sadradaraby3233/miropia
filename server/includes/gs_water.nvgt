@@ -1,0 +1,305 @@
+/* gs_water.nvgt - space: using the one thing in the hand you have selected.
+ *
+ * T combines your two hands. Space uses one of them, and **the item decides
+ * what that means**: a bottle is drunk from, a tin is eaten, a bike is got on,
+ * a knife is swung. The key asks the thing what it is for, so adding a thing
+ * that does something new is a file in server/items and not a branch in here.
+ *
+ * With the selected hand empty, space is about where you are standing instead:
+ * water underfoot is drunk from, and ground that yields something is dug.
+ *
+ * THE ORDER, AND WHY
+ * ------------------
+ *   riding                          get off
+ *   on water, holding a vessel      fill it
+ *   at a fire, holding firewood     put it on the fire
+ *   holding something               do whatever that thing does
+ *   on water, empty hand            drink from the water
+ *   empty hands                     take from the ground
+ *
+ * Filling comes before using because somebody standing in a stream holding a
+ * pot means to fill the pot; if using won an empty pot would say it was empty
+ * while they were stood in the answer. Feeding a fire is there for the same
+ * reason: somebody stood over one holding a log means to put the log on it.
+ *
+ * WHY WATER IS COUNTED AND NOT CARRIED
+ * ------------------------------------
+ * Water is a number in the bag, not an object, because a mouthful is not a
+ * thing you can hold. What stops you carrying a river is that vessels *hold*
+ * an amount -- a pot ten, an opened bottle fifty -- and the bag refuses more
+ * than the vessels you have can hold. Two pots is twenty. The ceiling falls
+ * out of the objects rather than being a number kept on the player.
+ *
+ * A pot takes plain water and a bottle takes stored water, so what a vessel
+ * gives you is a property of the vessel.
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+mixin class gs_water {
+	// The vessel in this hand that could take water, or "".
+	private string fillable_in(connected_player@ p, int hand) {
+		string what = held(p, hand);
+		if (what.empty()) return "";
+		item_detail@ d = details.get(what);
+		if (@d == null or !d.holds_anything) return "";
+		return what;
+	}
+
+	/* Fill a vessel from the water you are standing in.
+	 *
+	 * To the brim, because nobody dips a pot repeatedly. What it fills with is
+	 * the vessel's own first kind: plain water for a pot, stored water for a
+	 * bottle.
+	 */
+	private bool fill_from_water(connected_player@ p, int hand) {
+		string vessel = fillable_in(p, hand);
+		if (vessel.empty()) return false;
+		item_detail@ d = details.get(vessel);
+		string resource = d.fills_with;
+		if (resource.empty()) return false;
+		int room = capacity_for(p, resource) - p.carrying.count_of(resource);
+		if (room <= 0) {
+			notify(p.peer_id, items.display_of(vessel) + " is already full.");
+			return true;
+		}
+		p.carrying.add(resource, room);
+		mark_dirty(p);
+		notify(p.peer_id, "You fill " + items.display_of(vessel) + ". You have "
+			+ p.carrying.count_of(resource) + " " + items.display_of(resource) + ".",
+			"cooking/fill");
+		heard_by_others(p, "cooking/fill");
+		send_inventory(p);
+		return true;
+	}
+
+	/* Drink straight from the water at your feet.
+	 *
+	 * Nothing is carried away, because there is nothing to carry it in -- that
+	 * is what the pot is for. Hands have to be empty: somebody holding a
+	 * vessel meant to fill it.
+	 */
+	private void drink_from_source(connected_player@ p) {
+		p.thirst -= 35.0;
+		if (p.thirst < 0) p.thirst = 0;
+		mark_dirty(p);
+		notify(p.peer_id, "You cup your hands and drink.", "player/drink");
+		heard_by_others(p, "player/drink");
+	}
+
+	/* Use what is in the selected hand, whatever that thing does.
+	 *
+	 * Returns false when the hand is empty or the thing has no use, so the
+	 * caller can fall through to what the ground offers.
+	 */
+	private bool use_held(connected_player@ p, int hand) {
+		string what = held(p, hand);
+		if (what.empty()) return false;
+		item_detail@ d = details.get(what);
+		if (@d == null or !d.usable) {
+			notify(p.peer_id, "There is nothing to do with " + items.display_of(what) + ".");
+			return true;
+		}
+
+		if (d.use_does == "whistle") {
+			if (p.last_whistle == 0 or clock.tick_count - p.last_whistle >= 42) {
+				p.last_whistle = clock.tick_count == 0 ? 1 : clock.tick_count;
+				body_sound(p,"items/use/whistle");
+				if (feature_on("animals")) call_nearby_dog(p);
+			}
+			return true;
+		}
+		if (use_health_medicine(p, hand, d) or use_injury_support(p, hand, d)) return true;
+
+		if(d.use_does=="drink" and !d.holds_anything and d.use_consumes==what and d.use_amount==1) {
+			// A self-contained drink is already in the hand, not in the bag.
+			p.thirst-=d.thirst_restore;if(p.thirst<0)p.thirst=0;
+			set_held(p,hand,"");send_hands(p,"You drink the "+items.display_of(what)+".","player/drink");
+			heard_by_others(p,"player/drink");return true;
+		}
+		if (d.use_does == "drink") {
+			/* A vessel gives back whatever is actually in it.
+			 *
+			 * `consumes` names what it is normally filled with, but a pot that
+			 * has been over the heat is full of boiled water rather than
+			 * water, and drinking only ever looked for the one kind it was
+			 * told about -- so boiling a pot turned ten mouthfuls into ten
+			 * mouthfuls of something nothing in the game could drink, and the
+			 * only thing boiling did was destroy your water.
+			 *
+			 * So the named kind is a preference, not a rule: if there is none
+			 * of it, anything else the vessel says it holds will do.
+			 */
+			string drinking = d.use_consumes;
+			if (p.carrying.count_of(drinking) < d.use_amount) {
+				for (uint i = 0; i < d.holds_kinds.length(); i++) {
+					if (p.carrying.count_of(d.holds_kinds[i]) < d.use_amount) continue;
+					drinking = d.holds_kinds[i];
+					break;
+				}
+			}
+			int have = p.carrying.count_of(drinking);
+			if (have < d.use_amount) {
+				notify(p.peer_id, items.display_of(what) + " is empty.");
+				return true;
+			}
+			p.carrying.take(drinking, d.use_amount);
+			string msg = "You drink. " + p.carrying.count_of(drinking)
+				+ " " + items.display_of(drinking) + " left.";
+			if (d.thirst_restore > 0) {
+				p.thirst -= d.thirst_restore;
+				if (p.thirst < 0) p.thirst = 0;
+			}
+			mark_dirty(p);
+			notify(p.peer_id, msg, "player/drink");
+			heard_by_others(p, "player/drink");
+			send_inventory(p);
+			return true;
+		}
+
+		if (d.use_does == "eat") {
+			// The thing itself is what is eaten, so it leaves the hand.
+			if (d.hunger_restore > 0) {
+				p.hunger -= d.hunger_restore;
+				if (p.hunger < 0) p.hunger = 0;
+			}
+			mark_dirty(p);
+			set_held(p, hand, "");
+			send_hands(p, "You eat " + items.display_of(what) + ".", "player/eat");
+			heard_by_others(p, "player/eat");
+			return true;
+		}
+
+		if (d.use_does == "ride") {
+			// Mounting has its own rules -- sitting first, not on a broken
+			// leg -- and they live with the riding, not here.
+			json_object j;
+			j.set("hand", hand);
+			do_mount(p, j);
+			return true;
+		}
+
+		if (d.use_does == "light") {
+			// Striking a light has its own rules -- what is in the other hand,
+			// what the ground is worth -- and they live with the fire.
+			light_from_hand(p, hand);
+			return true;
+		}
+
+		if (d.use_does == "dry") {
+			if (p.wetness <= 0.0) {
+				notify(p.peer_id, "You are already dry.");
+				return true;
+			}
+			p.wetness -= 15.0;
+			if (p.wetness < 0.0) p.wetness = 0.0;
+			mark_dirty(p);
+			notify(p.peer_id, "You dry yourself with the towel.", "player/bodymove");
+			heard_by_others(p, "player/bodymove");
+			return true;
+		}
+
+		if (d.use_does == "swing") {
+			/* A swing, and nothing to swing at.
+			 *
+			 * There is no combat, and this does not pretend there is: it is
+			 * the sound of a blade moving, heard by anyone near enough. When
+			 * there is something to hit, this is where hitting it goes.
+			 */
+			notify(p.peer_id, "You swing " + items.display_of(what) + ".", "player/bodymove");
+			heard_by_others(p, "player/bodymove");
+			return true;
+		}
+
+		notify(p.peer_id, "There is nothing to do with " + items.display_of(what) + ".");
+		return true;
+	}
+
+    private bool medicine_kind(item_detail@ d) {
+        return @d!=null and (d.use_does=="restore_health" or d.use_does=="support_leg" or d.use_does=="support_arm" or d.use_does=="support_ribs" or d.use_does=="support_skull");
+    }
+    private bool medicine_ready(connected_player@ p,item_detail@ d) {
+        if(!medicine_kind(d))return false;
+        if(d.use_does=="restore_health")return p.health<HEALTH_MAX and d.use_amount>0;
+        uint64 due=d.use_does=="support_leg"?p.bone_mend_at:(d.use_does=="support_arm"?p.arm_mend_at:(d.use_does=="support_ribs"?p.rib_mend_at:p.skull_mend_at));
+        return due>clock.tick_count+SUPPORTED_MEND_TICKS;
+    }
+    private bool food_vessel_ready(connected_player@ p,int hand,item_detail@ d) {
+        if(@d==null)return false;
+        if(d.use_does=="eat")return true;
+        if(d.use_does!="drink")return false;
+        if(!d.holds_anything and d.use_consumes==held(p,hand) and d.use_amount==1)return true;
+        if(p.carrying.count_of(d.use_consumes)>=d.use_amount)return true;
+        for(uint i=0;i<d.holds_kinds.length();i++)if(p.carrying.count_of(d.holds_kinds[i])>=d.use_amount)return true;
+        return false;
+    }
+    private void contextual_use(connected_player@ p,int hand,bool on_water) {
+        int[] order={hand,1-hand};int unavailable_medicine=-1;
+        for(uint i=0;i<order.length();i++) {
+            item_detail@ d=details.get(held(p,order[i]));
+            if(@d!=null and d.use_does=="whistle" and feature_on("animals")){use_held(p,order[i]);return;}
+        }
+        for(uint i=0;i<order.length();i++) {
+            item_detail@ d=details.get(held(p,order[i]));
+            if(medicine_ready(p,d)){use_held(p,order[i]);return;}
+            if(medicine_kind(d) and unavailable_medicine<0)unavailable_medicine=order[i];
+        }
+        if(unavailable_medicine>=0){use_held(p,unavailable_medicine);return;}
+        if(use_ball(p,hand))return;
+        if(feature_on("fire") and @fires.within_reach(p.x,p.y,p.z)!=null) {
+            for(uint i=0;i<order.length();i++)if(feed_nearby_fire(p,order[i]))return;
+            notify(p.peer_id,"The fire crackles. Bring something burnable to feed it.");return;
+        }
+        for(uint i=0;i<order.length();i++) {
+            item_detail@ d=details.get(held(p,order[i]));
+            if(@d!=null and d.use_does=="light" and use_held(p,order[i]))return;
+        }
+        // Preserve reusable vessels and water-source filling from the NVGT
+        // world instead of treating an empty pot as a disposable drink.
+        if(on_water)for(uint i=0;i<order.length();i++)if(fill_from_water(p,order[i]))return;
+        for(uint i=0;i<order.length();i++) {
+            item_detail@ d=details.get(held(p,order[i]));
+            if(food_vessel_ready(p,order[i],d) and use_held(p,order[i]))return;
+        }
+        if(try_read_ground_book(p) or read_sign(p) or use_door(p))return;
+        if(on_water){drink_from_source(p);return;}
+        if(use_held(p,hand) or use_held(p,1-hand))return;
+        notify(p.peer_id,"There is nothing here to use.");
+    }
+
+	/* Space. One key, and the server decides all of it.
+	 *
+	 * The hand comes from the client because which hand is selected is the one
+	 * thing here that is genuinely the client's -- it is a cursor, not a fact
+	 * about the world. Everything it is used for is checked here.
+	 */
+	private void do_space(connected_player@ p, json_object@ j) {
+		if (p.riding) { do_dismount(p); return; }
+		if (refuse_if_down(p)) return;
+		if (p.airborne) return;
+
+		int hand = field_int(j, "hand", 0);
+		if (hand < 0 or hand > 1) hand = 0;
+		bool on_water = w.is_water(w.surface_at(p.x, p.y, p.z));
+
+        if(field_bool(j,"context")){contextual_use(p,hand,on_water);return;}
+        if(field_bool(j,"hand_only")) {
+            string what=held(p,hand);
+            if(what.empty()){notify(p.peer_id,"That hand is empty.");return;}
+            if(items.kind_of(what).has("bouncy")){release_held_flight(p,hand);return;}
+            if((on_water and fill_from_water(p,hand)) or feed_nearby_fire(p,hand))return;
+            use_held(p,hand);return;
+        }
+		item_detail@ selected=details.get(held(p,hand));
+		if(@selected!=null and (selected.use_does=="whistle" or selected.use_does=="restore_health" or selected.use_does.starts_with("support_")) and use_held(p,hand))return;
+		if(use_ball(p,hand))return;
+		if (on_water and fill_from_water(p, hand)) return;
+		if (feed_nearby_fire(p, hand)) return;
+		if (use_held(p, hand)) return;
+		if (held(p, hand).empty() and try_read_ground_book(p)) return;
+		if (on_water) { drink_from_source(p); return; }
+		// Nothing in hand and no water: what the ground offers.
+		json_object none;
+		do_gather(p, none);
+	}
+}

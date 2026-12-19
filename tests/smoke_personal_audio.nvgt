@@ -1,0 +1,40 @@
+#include "harness.nvgt"
+#include "../client/includes/world_audio.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool passed) {
+    tlog((passed ? "  PASS  " : "  FAIL  ") + label);
+    if (!passed) failures++;
+}
+
+void main() {
+    sound_library sfx;
+    sfx.scan("../client/sounds/");
+    mixers.init();
+    world_audio a;
+    a.init(@sfx);
+    a.listener(4, 4, 0, 0);
+    string footstep = "tiles/concrete";
+    int own = a.play_own(footstep);
+    int here = a.play_here(footstep);
+    int world = a.play_at(footstep, 4, 4, 0);
+    a.listener(5, 6, 0, 90);
+    check("own step remains stationary when the listener moves and turns",
+        own >= 0 and a.pool.items[own].stationary);
+    check("local play_here cue is stationary, not tethered to the old tile",
+        here >= 0 and a.pool.items[here].stationary);
+    check("separate sound at the old tile is still spatial",
+        world >= 0 and !a.pool.items[world].stationary);
+    a.use_pool = false;
+    a.listener(4, 4, 0, 0);
+    string path = sfx.resolve(footstep);
+    sound@ direct_own = a.play_plain_ui(path, footstep, -3, 0, 100);
+    sound@ direct_world = sound_play(path, vector(2, 2, 0), mix = mixers.sfx);
+    a.listener(5, 6, 0, 90);
+    check("direct personal sound is explicitly nonspatial after movement",
+        @direct_own != null and !direct_own.spatialization_enabled);
+    check("direct world sound stays enabled for spatialization",
+        @direct_world != null and direct_world.spatialization_enabled);
+    tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+    tlog_close();
+}

@@ -1,0 +1,96 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37539;
+const string A="fetchfirst", B="fetchsecond", PASS="Fixture7!x", KEY="fetch-fixture-key";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(4); } }
+void ticks(uint64 n) { uint64 end=srv.tick+n; while(srv.tick<end) pump(1); pump(7); }
+bool said(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+bool heard_ball(session@ s,int x,int y) {
+    string prefix="items/drop/ball,"+x+","+y+",";
+    for (uint i=0;i<s.heard.length();i++) if (s.heard[i].starts_with(prefix)) return true;
+    return false;
+}
+json_object@ pet(game_server@ s) {
+    stored_account r;
+    return s.accounts.load(A,r) and !r.pet_data.empty() ? parse_json(string_base64_decode(r.pet_data)) : null;
+}
+bool bag_count(game_server@ s,int wanted) {
+    stored_account r; if (!s.accounts.load(A,r)) return false;
+    inventory bag; bag.deserialise(r.inventory); return bag.count_of("ball")==wanted;
+}
+void main() {
+    string fa="../server/players/"+A+".plinfo",fb="../server/players/"+B+".plinfo";
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    check("server started",srv.start(PORT,KEY,true)); srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,"first@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,"second@example.com",1994,4,4);
+    for (uint i=0;i<310 and (!a.in_world or !b.in_world);i++) pump(1);
+    check("both clients joined",a.in_world and b.in_world);
+    npc@ dog=srv.npcs.by_id("plaza_dog");
+    dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+2400; dog.animal.next_need=srv.tick+2400;
+    srv.teleport(A,130,23,90,0); srv.teleport(B,136,23,90,0); pump();
+    a.pick_menu("animal:actions:plaza_dog","adopt"); pump(); a.pets(); pump();
+    check("owner's menu has the fetch action",a.menu_name=="pet:mine" and a.menu_items.find("Play fetch with a ball|fetch")>=0);
+    a.pick_menu("pet:mine","fetch"); b.pick_menu("pet:mine","fetch"); pump();
+    check("missing ball and nonowner are both rejected",said(@a,"Put a football in your bag") and said(@b,"You do not own a pet"));
+    srv.give(A,"ball");
+    bool blocked=directory_create(fa+".tmp");
+    a.pick_menu("pet:mine","fetch"); pump();
+    check("a failed save does not put the ball into the world",blocked and said(@a,"The ball is still in your bag") and !field_bool(pet(@srv),"fetch_escrow"));
+    if (blocked) directory_delete(fa+".tmp");
+    a.pick_menu("pet:mine","fetch"); pump();
+    // Obstructions can shorten the seven-tile roll. Read the landing cue
+    // from a client, then check the actual world object at that location.
+    int bx=0,by=0;
+    for (uint i=0;i<a.heard.length();i++) {
+        string[]@ fields=a.heard[i].split(",");
+        if (fields.length()<4 or fields[0]!="items/drop/ball") continue;
+        bx=parse_int(fields[1]); by=parse_int(fields[2]);
+    }
+    world_item@ ball=srv.items.nearest_within(bx,by,0,0);
+    check("one real reserved ball is on clear ground, and escrow is already saved",@ball!=null and ball.kind=="ball" and ball.fetch_for==A and field_bool(pet(@srv),"fetch_escrow") and bag_count(@srv,0));
+    check("the bounce is heard from the same ground position by both clients",@ball!=null and heard_ball(@a,ball.x,ball.y) and heard_ball(@b,ball.x,ball.y));
+    if (@ball!=null) srv.teleport(B,int(ball.x)-1,int(ball.y),90,0);
+    pump(); b.pick_up(0); b.drag(); pump();
+    check("the second client cannot take or move the fetch ball",said(@b,"That ball is already in a game of fetch") and b.carrying.find("ball,")<0 and @ball!=null and srv.items.by_id(ball.id) is ball);
+    srv.teleport(B,131,20,90,0); pump();
+    dog.animal.next_step=0;
+    for (int i=0;i<18 and !said(@a,"brings your ball back");i++) ticks(25);
+    check("the dog runs to the real object, returns to reach, and gives back exactly one ball",said(@a,"brings your ball back") and @ball!=null and srv.items.by_id(ball.id) is null and bag_count(@srv,1));
+    check("successful fetch clears escrow and increases the saved bond and fetch count",!field_bool(pet(@srv),"fetch_escrow") and field_int(pet(@srv),"fetches")==1 and field_int(pet(@srv),"bond")==9);
+    a.pick_menu("pet:mine","status"); pump();
+    check("public status names the successful count",said(@a,"Fetches 1."));
+    ticks(380);
+    srv.teleport(A,130,23,90,0); pump(); dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+2400;
+    a.pick_menu("pet:mine","fetch"); pump();
+    check("a second fetch can enter escrow",field_bool(pet(@srv),"fetch_escrow") and bag_count(@srv,0));
+    a.pick_menu("pet:mine","stay"); pump();
+    check("cancel returns the ball without crediting a fetch",!field_bool(pet(@srv),"fetch_escrow") and field_int(pet(@srv),"fetches")==1 and bag_count(@srv,1));
+    ticks(380); dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+2400;
+    a.pick_menu("pet:mine","fetch"); pump();
+    check("third fetch is interrupted while the live world holds the only ball",field_bool(pet(@srv),"fetch_escrow") and bag_count(@srv,0));
+    srv.shutdown();
+    game_server cold;
+    check("server comes back from cold with the escrow record",cold.start(PORT+1,KEY,true)); cold.set_quiet();
+    session c;
+    c.sign_in("127.0.0.1",PORT+1,A,PASS);
+    for (int i=0;i<200 and !c.in_world;i++) { cold.poll(); c.poll(); wait(4); }
+    for (int i=0;i<30;i++) { cold.poll(); c.poll(); wait(4); }
+    check("cold rejoin returns exactly one ball and clears escrow without false success",c.in_world and said(@c,"Your fetch ball is back") and bag_count(@cold,1) and !field_bool(pet(@cold),"fetch_escrow") and field_int(pet(@cold),"fetches")==1);
+    c.leave(); for (int i=0;i<35;i++) { cold.poll(); c.poll(); wait(4); }
+    session d;
+    d.sign_in("127.0.0.1",PORT+1,A,PASS);
+    for (int i=0;i<200 and !d.in_world;i++) { cold.poll(); d.poll(); wait(4); }
+    for (int i=0;i<30;i++) { cold.poll(); d.poll(); wait(4); }
+    check("another sign-in doesn't mint another ball",d.in_world and !said(@d,"Your fetch ball is back") and bag_count(@cold,1));
+    cold.shutdown();
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

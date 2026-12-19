@@ -1,4 +1,6 @@
-
+# Per-machine NVGT location. Every contributor's is different; never commit it.
+# Create with: python tools/find_nvgt.py --set /path/to/nvgt
+.nvgt-path
 
 # Build output. dist/ holds the shipped docs, which ARE tracked -- the in-game
 # changelog and readme menus read them at runtime -- so only built binaries go.
@@ -21,6 +23,7 @@ server/players/*
 server/logs/*
 !server/logs/README.md
 
+# Buffers exported from inside the game land beside the client, because NVGT
 # sets the working directory to the running script's folder.
 client/logs/
 server/tempbans.dat
@@ -43,8 +46,11 @@ desktop.ini
 client/*.zip
 client/main.exe
 
-# obfuscation, not a secret (see tools/generate_key.py).
+# Local keys and generated runtime files are never committed.
 
+# Scratch probes. Real tests live in tests/ and are named smoke_*.nvgt
+/*.nvgt
+!client/*.nvgt
 
 # Test output written by the harness for console-less interpreters
 tests/_testout.txt
@@ -52,23 +58,20 @@ client/crash.txt
 client/trace.txt
 client/dumps/
 
-# C# build output
-[Bb]in/
-[Oo]bj/
-src/OpenWorld.sln.user
+# Local development keys and generated NVGT build output.
+/datakey.txt
+/packkey.txt
+/client/settings.dat
+/client/*.tar.gz
+/server/*.tar.gz
+/server/*.zip
+/tests/nvgt_exception.txt
+/server/players/help-desk.dat*
+/server/players/developer-policy.json*
+/server/players/activities-last-good.json*
+*.editor-tmp
+*.editor-bak
+*.builder-tmp
+*.builder-bak
 
-# C# cut-over (Phase 5): per-machine settings key, packed sound vault,
-# and the retired loose keys (tracked copies remain until Phase 7 solely
-# so the legacy build still runs; they are treated as known/compromised).
-settings.key
-sounds.owv
-
-# Legacy key files are retired: keys come from the environment now.
-datakey.txt
-packkey.txt
-
-# The build workers' output folder (build.sh / build.bat)
-/dist/OpenWorld/
-
-/release-stage/
-/release-output/
+/server/admins.txt

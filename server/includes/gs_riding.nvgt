@@ -1,0 +1,443 @@
+/* gs_riding.nvgt - the bike, ridden by the server.
+ *
+ * Mounting from the saddle, the controls, ticking every rider against the
+ * world with the physics in shared/vehicle.nvgt, and being thrown. Part
+ * of game_server; see game_server.nvgt.
+ */
+
+mixin class gs_riding {
+	private void send_riding(connected_player@ p, bool on, int events) {
+		json_object r;
+		r.set("action", ACT_RIDING);
+		r.set("on", on);
+		r.set("events", events);
+		r.set("speed", @p.ride == null ? 0.0 : p.ride.speed);
+		r.set("top_speed", @p.ride == null ? BIKE_MAX_SPEED : p.ride.top_speed);
+		r.set("vehicle", p.vehicle);
+		send_to(p.peer_id, r.stringify(), CH_EVENT);
+	}
+
+	// Which hand holds something rideable, or -1.
+	private int rideable_hand(connected_player@ p) {
+		for (int hand = 0; hand < 2; hand++)
+			if (!held(p, hand).empty() and items.kind_of(held(p, hand)).rideable) return hand;
+		return -1;
+	}
+
+	/* Get on.
+	 *
+	 * The bike leaves the hand: it is under you, not in your grip, so the hand
+	 * is free again and you can carry something while riding. Heading starts
+	 * as the way you were facing.
+	 */
+	private void do_mount(connected_player@ p, json_object@ j) {
+		if (p.riding) { notify(p.peer_id, "You are already riding."); return; }
+		if (refuse_if_down(p) or p.airborne) return;
+		if (p.leg_broken) { notify(p.peer_id, "Not on that leg."); return; }
+		int hand = field_int(j, "hand", -1);
+		if (hand < 0 or hand > 1 or held(p, hand).empty()) hand = rideable_hand(p);
+		world_item@ ground_bike;
+		if(hand<0) {
+			world_item@[]@ nearby=items.within(p.x,p.y,p.z,2);
+			int best=5;
+			for(uint i=0;i<nearby.length();i++) {
+				world_item@ it=nearby[i];int d=distance_squared(p.x,p.y,it.x,it.y);
+				if(it.z!=p.z or d>=best or !items.kind_of(it.kind).rideable or it.roll_speed>0 or it.contents.kinds>0 or prop_is_dragged(it.id))continue;
+				if(w.blockage_between(p.x,p.y,p.z,it.x,it.y,it.z)>=0.22)continue;
+				@ground_bike=it;best=d;
+			}
+			if(@ground_bike==null){notify(p.peer_id,"You are not holding anything you can ride, and no bicycle is close enough.");return;}
+		}
+		string what=@ground_bike!=null?ground_bike.kind:held(p,hand);
+		item_kind@ k=items.kind_of(what);
+		if(!k.rideable){notify(p.peer_id,"You cannot ride "+k.display_name+".");return;}
+		if(@ground_bike==null and !p.sitting){notify(p.peer_id,"Sit down first, then press B or Space to get on.");return;}
+		vehicle@ v = make_vehicle(what);
+		if (@v == null) { notify(p.peer_id, "Nobody knows how to ride " + k.display_name + "."); return; }
+		let_go(p);
+		p.sitting = false;
+		if(@ground_bike!=null)items.remove(ground_bike.id);
+		else set_held(p,hand,"");
+		p.vehicle = what;
+		@p.ride = v;
+		v.x = p.x; v.y = p.y; v.z = p.z;
+		v.mount(p.facing);p.rode.reset();p.rode_course=-1;p.last_ride_graze=0;
+		p.controls = vehicle_controls();
+		send_hands(p, "You get on " + k.display_name
+			+ ". Up pedals, down brakes, Q and E steer, and B gets off.",
+			"vehicles/bike/draw");
+		send_riding(p, true, VEHICLE_EVENT_NONE);
+		log(p.name + " got on " + what);
+	}
+
+	/* Step off a moving bicycle and the ground has an opinion.
+	 *
+	 * Not refused, and not a graceful stop: you leave carrying the speed you
+	 * had, and the ground takes it back off you over a distance. The bicycle
+	 * keeps its own speed and goes on without you -- down on its side it sheds
+	 * speed a little more slowly than a body does, so it pulls away from you
+	 * while you both slow, which is what coming off one sounds like from the
+	 * outside.
+	 *
+	 * The numbers behind both are in shared/vehicle.nvgt and are measured
+	 * ones rather than invented.
+	 */
+	private void bail_out(connected_player@ p) {
+		string what = p.vehicle;
+		bool backward=p.ride.bounce>p.ride.speed;
+		double speed=backward?p.ride.bounce:p.ride.speed;
+		double heading=normalise_angle(p.ride.rotation+(backward?180.0:0.0));
+		p.vehicle = "";
+		@p.ride = null;
+		p.sitting = false;
+		cancel_pending_step(p);
+
+		/* YOU AND IT HAVE TO PART COMPANY BEFORE EITHER OF YOU MOVES
+		 *
+		 * A bicycle is solid, and dropping one on the spot the rider still
+		 * occupies puts them inside a metre of it: the first thing the slide
+		 * tries is a step into the bike they just came off, so nobody goes
+		 * anywhere and the whole thing reads as hitting a wall on the spot.
+		 *
+		 * So a gap is made first, and it is made in the order the physics
+		 * suggests: the bike carries on ahead, because that is what it is
+		 * doing; failing that you go backwards, because that is what you are
+		 * doing. If neither has room -- a wall directly in front and something
+		 * behind -- then you simply kept hold of it, which is the one outcome
+		 * that cannot leave anybody standing inside anything.
+		 */
+		/* One tile clear of you for every tile the thing is wide.
+		 *
+		 * A bicycle three tiles across wants its middle two tiles away, or an
+		 * end of it lands on top of you. Whole tiles, so there is nothing to
+		 * round and no gap that is very nearly enough.
+		 */
+		item_kind@ vehicle = items.kind_of(what);
+		int gap = vehicle.span_back + 1;
+		int dx = heading_dx(heading), dy = heading_dy(heading);
+		move_result ahead = w.try_move(p.x, p.y, p.z, dx * gap, dy * gap);
+		bool parted = true;
+		int bx = p.x, by = p.y;
+		if (!ahead.blocked) {
+			bx = ahead.x; by = ahead.y;
+		} else {
+			move_result back = w.try_move(p.x, p.y, p.z, -dx * gap, -dy * gap);
+			if (!back.blocked) { p.x = back.x; p.y = back.y; }
+			else parted = false;
+		}
+		if (!parted) {
+			// Nowhere for either of you to go: you are still holding it.
+			int hand = p.left_hand.empty() ? 0 : (p.right_hand.empty() ? 1 : -1);
+			if (hand >= 0) set_held(p, hand, what);
+			else items.roll(items.by_id(items.drop(what, bx, by, p.z,
+				clock.tick_count)), 0.0, heading, bike_slide_decay());
+		} else {
+			uint64 id = items.drop(what, bx, by, p.z, clock.tick_count);
+			items.roll(items.by_id(id), speed, heading, bike_slide_decay());
+		}
+
+		// And so do you, until the ground has finished with you.
+		p.slide_speed = speed;
+		p.slide_dir = heading;
+		p.last_scrape_tick = 0;
+		/* Down for as long as the slide lasts, plus getting up afterwards.
+		 * v over a is how long friction needs to stop you, which is the honest
+		 * answer rather than a number somebody picked.
+		 */
+		uint64 slide_ticks = uint64((speed / body_slide_decay()) * double(TICK_RATE));
+		p.down_until = clock.tick_count + slide_ticks + BAIL_RECOVERY_TICKS;
+		p.down_told = false;
+
+		send_riding(p, false, VEHICLE_EVENT_CRASH | VEHICLE_EVENT_THROWN);
+		// Heard, not said: you are in the air and then you are not.
+		notify(p.peer_id, "", "player/fall");
+		heard_by_others(p, "vehicles/bike/crash");
+		hurt(p, int(speed * BAIL_DAMAGE_PER_MS), "Coming off",
+			speed >= CRASH_BREAK_SPEED);
+		send_state(p, "");
+		log("BAIL " + p.name + " came off at " + speed + " m/s");
+	}
+
+	/* Get off. The bike goes back into a free hand, or onto the ground.
+	 *
+	 * Heading snaps to the nearest walking direction, which the physics was
+	 * already easing toward, so you never dismount facing a way you cannot
+	 * walk.
+	 */
+	private void do_dismount(connected_player@ p) {
+		if (!p.riding) return;
+		if(p.airborne){notify(p.peer_id,"Wait until the bicycle lands.");return;}
+		// Moving? Then this is not getting off. It is coming off.
+		if (p.ride.moving) { bail_out(p); return; }
+		string what=p.vehicle;
+        int hand=p.left_hand.empty()?0:(p.right_hand.empty()?1:-1);
+        if(hand<0 and !place_down(p,what))return;
+		p.facing=normalise_angle(nearest_multiple(p.ride.rotation,45.0));
+		p.vehicle="";@p.ride=null;
+		p.sitting=false;
+		// The bike is either in a free hand or already parked, never in the bag.
+		if(hand>=0)set_held(p,hand,what);
+		send_hands(p,"","player/stand");
+		send_riding(p, false, VEHICLE_EVENT_STOPPED);
+		send_state(p, "");
+		log(p.name + " got off " + what);
+	}
+
+	/* Ride controls. A pedal is a tap and is kept until a tick consumes it;
+	 * brake and steering are whatever is held right now.
+	 */
+	private void do_ride(connected_player@ p, json_object@ j) {
+		if (!p.riding) return;
+		if (field_bool(j, "pedal")) p.controls.drive = true;
+		p.controls.brake = field_bool(j, "brake");
+		p.controls.turn_left = field_bool(j, "left");
+		p.controls.turn_right = field_bool(j, "right");
+	}
+
+	/* Thrown off: the ride is over, you are on the ground for a while, and the
+	 * bike is a thing lying beside you to be picked up like anything else.
+	 *
+	 * You land a few steps behind and diagonally (left or right, randomly), so
+	 * you are clearly behind the bike and can hear your own hard landing sound
+	 * rather than it being drowned out by the crash. The bike stays where it
+	 * crashed; you are close enough to pick it up.
+	 */
+	private void throw_rider(connected_player@ p, const string&in what_hit) {
+		string what = p.vehicle;
+		p.facing = normalise_angle(nearest_multiple(p.ride.rotation, 45.0));
+		p.down_until = clock.tick_count + p.ride.down_ticks;
+		p.down_told = false;
+		p.vehicle = "";
+		int bike_x=p.x,bike_y=p.y,bike_z=p.z;
+		@p.ride = null;
+		/* The rider moves first, and only then does the bike land.
+		 *
+		 * A bicycle is solid now, so dropping it on the spot the rider still
+		 * occupied and then failing to move them clear -- a wall behind, which
+		 * is exactly what a crash tends to mean -- left them standing inside
+		 * it with a metre of bicycle in every direction and nowhere to walk.
+		 * Putting the body somewhere first and the bike where the body was
+		 * cannot produce that, whichever way the move goes.
+		 */
+		/* Three tiles back and one to a side, so you are clearly behind the
+		 * bike and can hear your own landing rather than having it drowned out
+		 * by the crash. Which side is a coin toss, so two crashes in the same
+		 * place do not sound identical.
+		 *
+		 * Walked tile by tile rather than jumped, so a wall behind you stops
+		 * you short of it instead of putting you through it.
+		 */
+		int behind = int(normalise_angle(p.facing + 180.0));
+		int sideways = int(normalise_angle(p.facing + (random(0, 1) == 0 ? 90.0 : 270.0)));
+		for (int back = 0; back < 3; back++) {
+			move_result step_back = w.try_move(p.x, p.y, p.z,
+				heading_dx(behind), heading_dy(behind));
+			if (step_back.blocked) break;
+			p.x = step_back.x; p.y = step_back.y;
+		}
+		move_result aside = w.try_move(p.x, p.y, p.z,
+			heading_dx(sideways), heading_dy(sideways));
+		if (!aside.blocked) { p.x = aside.x; p.y = aside.y; }
+		cancel_pending_step(p);
+		bool parked=park_crashed_bike(p,what,bike_x,bike_y,bike_z);
+		if(!p.airborne and w.floor_at_or_below(p.x,p.y,p.z)<p.z){
+			p.fell.reset();p.vz=0.0;p.airborne=true;send_flag(p,"falling");
+		}
+		send_riding(p, false, VEHICLE_EVENT_CRASH | VEHICLE_EVENT_THROWN);
+		notify(p.peer_id, "You hit " + (what_hit.empty() ? "something" : what_hit)
+			+ " and come off. " + items.display_of(what) + (parked?" is on the ground nearby.":" is in your hand."));
+		heard_at(p,"vehicles/bike/crash",bike_x,bike_y,bike_z);
+		send_state(p, "");
+		log("CRASH " + p.name + " thrown into " + what_hit);
+	}
+
+	// Keep a crashed bike clear of the thrown rider, walls, and nearby peers.
+	private bool park_crashed_bike(connected_player@ rider,const string&in what,int cx,int cy,int height) {
+		item_kind@ bike=items.kind_of(what);
+		for(int ring=0;ring<=4;ring++)for(int dx=-ring;dx<=ring;dx++)for(int dy=-ring;dy<=ring;dy++) {
+			if(abs(dx)!=ring and abs(dy)!=ring)continue;
+			int x=cx+dx,y=cy+dy,z=w.floor_at_or_below(x,y,height);
+			if(height-z>PLATFORM_CATCH or !room_for(bike,x,y,z))continue;
+			bool clear=true;
+			for(uint i=0;i<players.length();i++) {
+				connected_player@ q=players[i];
+				if(q.playing and abs(q.z-z)<=1 and q.x>=x-bike.span_back and q.x<=x+bike.span_forward
+					and q.y>=y-bike.span_back and q.y<=y+bike.span_forward){clear=false;break;}
+			}
+			if(clear){items.drop(what,x,y,z,clock.tick_count);return true;}
+		}
+		int hand=rider.left_hand.empty()?0:(rider.right_hand.empty()?1:-1);
+		if(hand>=0){set_held(rider,hand,what);send_hands(rider,"");return false;}
+		// A completely boxed rider carrying two things still owns the bike.
+		items.drop(what,cx,cy,w.floor_at_or_below(cx,cy,height),clock.tick_count);
+		return true;
+	}
+
+	private void put_down_vehicle(connected_player@ p) {
+		if (!p.riding) return;
+		items.drop(p.vehicle,p.x,p.y,w.floor_at_or_below(p.x,p.y,p.z),clock.tick_count);
+		p.vehicle = "";
+		@p.ride = null;
+	}
+
+	/* Every rider, every tick, against the world.
+	 *
+	 * The physics is told whether the move it wants would hit something, and
+	 * decides what that means -- a jolt, a bounce, or coming off. What it hit
+	 * is heard as a bump from where it is, the same as walking into it.
+	 */
+    private move_result ride_probe(connected_player@ rider,int dx,int dy,npc@&out creature) {
+        @creature=null;move_result m=w.try_move(rider.x,rider.y,rider.z,dx,dy);
+        if(m.blocked)return m;
+        int x=m.x,y=m.y;
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];
+            if(p is rider or !p.playing or p.x!=x or p.y!=y or abs(p.z-rider.z)>1)continue;
+            m.blocked=true;m.blocker_name="a player";break;
+        }
+        if(!m.blocked)for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(n.policy_hidden or n.x!=x or n.y!=y or abs(n.z-rider.z)>1)continue;
+            @creature=n;m.blocked=true;m.blocker_name=n.display_name;break;
+        }
+        if(m.blocked) {m.moved=false;m.x=rider.x;m.y=rider.y;m.blocker_material="person";m.blocker_x=x;m.blocker_y=y;}
+        return m;
+    }
+    private void bike_creature_impact(connected_player@ rider,npc@ n,double closing) {
+        if(@n==null or closing<2.5 or !feature_on("injuries"))return;
+        if(@n.animal==null)register_npc_injury(rider,n);
+        else impact_animal(rider,n,closing*3.8);
+    }
+
+    private bool step_bike_height(connected_player@ p,vehicle@ bike) {
+        int floor=w.floor_at_or_below(p.x,p.y,p.z);
+        if(!p.airborne) {
+            int lip=w.floor_under(p.x,p.y,p.z);
+            if(lip>p.z and w.passable(p.x,p.y,lip)){p.z=lip;floor=lip;}
+            if(p.z>GROUND_Z and @w.solid_at(p.x,p.y,p.z-1)!=null)floor=p.z;
+            if(floor<p.z){p.fell.reset();p.vz=0.0;p.airborne=true;send_flag(p,"falling");}
+            return false;
+        }
+        p.vz-=GRAVITY*TICK_SECONDS;
+        int next=p.z+p.fell.advance(p.vz*TICK_SECONDS);
+        // Traverse downward, so even a fast fall can't skip through a roof.
+        for(int z=p.z-1;z>=next and z>=floor;z--) {
+            if(@w.solid_at(p.x,p.y,z)!=null){floor=z+1;next=floor;break;}
+        }
+        if(next>floor){p.z=next;return false;}
+        double landing=-p.vz;p.z=floor;p.vz=0.0;p.fell.reset();p.airborne=false;
+        send_flag(p,"landed");heard_by_others(p,"tiles/"+weather_surface(p.x,p.y,p.z)+"/land");
+        if(landing>=bike.throw_speed) {
+            double progress=(landing-bike.throw_speed)/(bike.top_speed-bike.throw_speed);
+            if(progress>1.0)progress=1.0;
+            bike.down_ticks=bike.down_min_ticks+uint64(progress*double(bike.down_max_ticks-bike.down_min_ticks));
+            int harm=CRASH_BASE_DAMAGE+int((landing-bike.throw_speed)*CRASH_DAMAGE_PER_MS);
+            throw_rider(p,"the ground");
+            bool injuries=feature_on("injuries");
+            if(injuries and landing>=10.5)fracture(p,"arm");
+            // The reference hard landing leaves at least one health point.
+            hurt(p,harm<p.health?harm:p.health-1,"The bike landing",injuries and landing>=CRASH_BREAK_SPEED);
+            mark_dirty(p);return true;
+        }
+        if(landing>SAFE_LANDING_SPEED)hurt(p,int((landing-SAFE_LANDING_SPEED)*DAMAGE_PER_MS),"The bike landing",false);
+        return !p.riding;
+    }
+
+	// A paused bike stops without turning activation into an impact.
+	// A bicycle already in the air lands before the rider can step off.
+	private void pause_rider(connected_player@ p) {
+		if(!p.riding)return;
+		p.controls=vehicle_controls();p.ride.speed=0.0;p.ride.bounce=0.0;
+		if(!p.airborne)do_dismount(p);
+	}
+
+	private void step_riders(uint ticks) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing) continue;
+			if (p.down_until != 0 and clock.tick_count >= p.down_until) {
+				p.down_until = 0;
+				notify(p.peer_id, "You get up.", "player/stand");
+				heard_by_others(p, "player/stand");
+			}
+			if (!p.riding) continue;
+			if(!feature_on("riding")) {
+				for(uint t=0;t<ticks and p.riding and p.airborne;t++) {
+					step_bike_height(p,p.ride);
+					if(p.riding and !p.airborne)pause_rider(p);
+				}
+				if(p.riding and p.ride.should_send(clock.tick_count))send_ride_state(p);
+				continue;
+			}
+			for (uint t = 0; t < ticks and p.riding; t++) {
+				vehicle@ v=p.ride;
+                vehicle_controls steer=p.controls;
+                if(p.airborne){steer.drive=false;steer.brake=false;}
+                int course=int(nearest_multiple(v.next_rotation(steer),45.0));
+                int hx=heading_dx(course),hy=heading_dy(course);bool diagonal=hx!=0 and hy!=0;
+                npc@ patient_hit;move_result hit=ride_probe(p,hx,hy,patient_hit);
+                move_result graze;bool glancing=false;
+                int tangent=course;
+                if(diagonal) {
+                    npc@ xx; npc@ yy;
+                    move_result x=ride_probe(p,hx,0,xx),y=ride_probe(p,0,hy,yy);
+                    if(x.blocked and !y.blocked){tangent=heading_towards(0,hy);graze=x;glancing=true;@patient_hit=xx;}
+                    else if(y.blocked and !x.blocked){tangent=heading_towards(hx,0);graze=y;glancing=true;@patient_hit=yy;}
+                    else if(x.blocked and y.blocked){hit=x;@patient_hit=xx;}
+                }
+                double dx=0.0,dy=0.0;
+                double coast=v.coast_decay;if(p.airborne)v.coast_decay=0.15;
+                int events=v.tick(steer,clock.tick_count,hit.blocked and !glancing,dx,dy,!p.airborne and weather_bike_on_snow(p));
+                v.coast_decay=coast;
+                p.controls.drive=false;
+                npc_bike_warning(p,v);
+                double rolled=sqrt(dx*dx+dy*dy);
+                bool reversing=dx*hx+dy*hy<0.0;
+                int actual=reversing?(course+180)%360:tangent;
+                if(reversing)glancing=false;
+                if(glancing)rolled/=sqrt(2.0);
+                int mx=heading_dx(actual),my=heading_dy(actual);
+                double scale=mx!=0 and my!=0?sqrt(2.0):1.0;
+                if(p.rode_course!=actual){
+                    p.rode.reset();p.rode_course=actual;
+                    // Rebound starts from the contact edge of the grid cell.
+                    if(reversing)p.rode.advance(UNIT_M*0.5);
+                }
+                int hops=p.rode.advance(rolled/scale);
+                for(int h=0;h<hops;h++) {
+                    npc@ no_hit;move_result m=ride_probe(p,mx,my,no_hit);
+                    if(m.blocked) {if(reversing)v.bounce=0.0;break;}
+                    if(mx!=0 and my!=0 and (ride_probe(p,mx,0,no_hit).blocked or ride_probe(p,0,my,no_hit).blocked))break;
+                    p.x=m.x;p.y=m.y;
+                    if(glancing) {
+                        double closing=v.speed/sqrt(2.0);v.speed*=0.82;
+                        if(closing>=1.0 and clock.tick_count>=p.last_ride_graze) {
+                            p.last_ride_graze=clock.tick_count+20;
+                            heard_at(p,"walls/"+graze.blocker_material,graze.blocker_x,graze.blocker_y,p.z,true);
+                            bike_creature_impact(p,patient_hit,closing);
+                        }
+                    }
+                }
+                p.facing=v.rotation;
+                if((events&VEHICLE_EVENT_THROWN)==0 and step_bike_height(p,v))break;
+                v.x=p.x;v.y=p.y;v.z=p.z;
+                if((events&VEHICLE_EVENT_CRASH)!=0) {
+                    bike_creature_impact(p,patient_hit,v.last_impact_speed);
+                    heard_at(p,"walls/"+hit.blocker_material,hit.blocker_x,hit.blocker_y,p.z);
+                }
+                if((events&VEHICLE_EVENT_THROWN)!=0) {
+                    double speed_before=v.last_impact_speed,throw_speed=v.throw_speed;
+                    throw_rider(p,hit.blocker_name);
+                    int harm=CRASH_BASE_DAMAGE+int((speed_before-throw_speed)*CRASH_DAMAGE_PER_MS);
+                    if(p.health>harm)fracture(p,"ribs");
+                    hurt(p,harm,"The crash",speed_before>=CRASH_BREAK_SPEED);break;
+                }
+
+				if (events != VEHICLE_EVENT_NONE) send_riding(p, true, events);
+				if ((events & VEHICLE_EVENT_CRASH) != 0)
+					send_state(p,"",true,hit.blocker_name,hit.blocker_material,hit.blocker_x,hit.blocker_y,0.0);
+			}
+			// The periodic one: superseded three ticks later, so it may be lost.
+			if (p.riding and p.ride.should_send(clock.tick_count)) send_ride_state(p);
+		}
+	}
+}

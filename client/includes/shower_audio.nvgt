@@ -1,0 +1,16 @@
+#include "world_audio.nvgt"
+/* Owns just the local shower loop. Repeated state packets do not restart it. */
+class shower_audio_state {
+    private int voice=-1;
+    bool get_active() const property {return voice>=0;}
+    int get_id() const property {return voice;}
+    void update(world_audio@ output_audio,bool showering) {
+        if(@output_audio==null)return;
+        if(!showering){clear(output_audio);return;}
+        if(voice<0 or !output_audio.playing(voice))voice=output_audio.loop_here("shower/shower",-12.0);
+    }
+    void clear(world_audio@ output_audio) {
+        if(voice>=0 and @output_audio!=null)output_audio.stop(voice);
+        voice=-1;
+    }
+}

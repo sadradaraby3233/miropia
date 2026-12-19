@@ -1,0 +1,30 @@
+/* fixtures.nvgt - worlds built in code, for tests that want a known room
+ * without depending on whatever server/map/starting.map says this week.
+ */
+#include "../server/includes/world.nvgt"
+
+/* The M1 room, as it was before the map file existed: a bedroom with a bed you cannot walk through.
+ *
+ * Deliberately small. aidocks/04's done-condition for M1 is walking around one
+ * room, hearing where you are, and being refused by the furniture -- not a
+ * house.
+ */
+void build_starting_room(world@ w) {
+	// Every map names itself, so there is nowhere the player can stand and hear
+	// nothing back. Specific zones below override it where they apply.
+	w.general_zone = "outside your house";
+	w.general_surface = "concrete";
+	/* The room itself: ten tiles by eight, floor at 0, carpet.
+	 *
+	 * Whole units throughout, inclusive of both ends -- x 0 to 9 is ten tiles.
+	 * Five metres by four, as it always was, said the way the world says it.
+	 */
+	w.add("your bedroom", 0, 9, 0, 7, 0, 5,
+	      0, AREA_ZONE, "standard", "carpet");
+	// The bed, higher priority so it wins the name when you are next to it.
+	w.add("your bed", 6, 9, 5, 7, 0, 1,
+	      10, AREA_SOLID, "couch", "carpet");
+	// A wardrobe, so there is more than one thing to find.
+	w.add("a wardrobe", 0, 1, 6, 7, 0, 3,
+	      10, AREA_SOLID, "wood", "carpet");
+}

@@ -1,0 +1,99 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37567;
+const string KEY="helper-fixture-key",PASS="Fixture7!x",A="helperalpha",B="helperbeta";
+game_server srv,cold;
+game_server@ host;
+session a,b,back;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=25) {
+    for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();back.poll();wait(4);}
+}
+bool said(session@ s,const string&in needle) {
+    for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;
+    return false;
+}
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+json_object@ profile(const string&in name) {
+    stored_account r;return host.accounts.load(name,r) and !r.work_data.empty()?parse_json(string_base64_decode(r.work_data)):null;
+}
+int purse(const string&in name) { stored_account r;return host.accounts.load(name,r)?r.money:-1; }
+int count_of(const string&in name,const string&in item) {
+    stored_account r;if(!host.accounts.load(name,r))return -1;inventory bag;bag.deserialise(r.inventory);return bag.count_of(item);
+}
+string action(session@ s,const string&in prefix) {
+    string[]@ lines=s.menu_items.split("\n");
+    for(uint i=0;i<lines.length();i++){int split=lines[i].find("|");if(split>=0 and lines[i].substr(split+1).starts_with(prefix))return lines[i].substr(split+1);}
+    return "";
+}
+void pick(session@ s,const string&in op) { s.pick_menu(s.menu_name,op);pump(); }
+void browse(session@ s) { s.work_journal();pump();pick(s,"care"); }
+void start(session@ s,const string&in id) { browse(s);pick(s,"offer:"+id);pick(s,action(s,"accept:")); }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(); }
+void objective(session@ s,const string&in kind) { s.work_journal();pump();pick(s,action(s,kind)); }
+void main() {
+    clean(); @host=srv;
+    check("starts with real Eastgate and both boards",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two accounts joined",a.in_world and b.in_world);
+    there(A,126,36);there(B,126,36);browse(@a);
+    check("training and all four named shifts show on J",a.menu_name=="work:care" and !action(@a,"offer:helper_training").empty() and !action(@a,"offer:clinic_helper").empty() and !action(@a,"offer:ward_helper").empty() and !action(@a,"offer:treatment_helper").empty() and !action(@a,"offer:floor_helper").empty());
+    pick(@a,"offer:clinic_helper");pick(@a,"accept:clinic_helper:0");
+    check("untrained helpers cannot take a shift at the desk",action(@a,"accept:").empty() and said(@a,"Complete the mannequin practice first") and profile(A) is null);
+    start(@a,"helper_training");start(@b,"helper_training");objective(@a,"step:");objective(@b,"step:");
+    check("both can begin and reception directs them to the practice bay",field_int(profile(A),"step")==1 and field_int(profile(B),"step")==1 and said(@b,"Nurse Roya is waiting"));
+    there(A,101,5);a.pick_menu("work:offer","accept:library_returns:2");pump();
+    check("a helper cannot double-book as a courier",field_string(profile(A),"active")=="helper_training");
+    there(A,168,46);npc@ roya=host.npcs.by_id("nurse_roya");roya.x=125;roya.y=36;
+    objective(@a,"step:");
+    check("named staff must be physically present at the station",said(@a,"away from this station") and field_int(profile(A),"step")==1);
+    roya.x=168;roya.y=46;objective(@a,"step:");
+    check("Nurse Roya gives exact practice instructions",field_int(profile(A),"step")==2 and said(@a,"training mannequin, not a patient"));
+    there(A,170,46);a.pick_menu("work:journal","step:helper_training:3");pump();
+    check("mannequin handoff needs the real work reservation",said(@a,"Pick up the requested supply first") and field_int(profile(A),"step")==2);
+    there(A,171,43);host.give(A,"book");a.use_hand(1,"book");pump();
+    objective(@a,"pickup:");
+    check("existing right-hand item is never replaced",said(@a,"Clear your right hand") and a.right_hand=="book" and field_string(profile(A),"supply").empty());
+    a.use_hand(1);pump();
+    string temporary=path(A)+".tmp";bool stopped=directory_create(temporary);objective(@a,"pickup:");
+    check("failed pickup save does not issue a supply",stopped and said(@a,"Nothing changed") and field_string(profile(A),"supply").empty() and a.right_hand.empty());
+    if(stopped)directory_delete(temporary);
+    objective(@a,"pickup:");
+    check("clean blanket reserves right hand and adds 0.8 kilograms only for this helper",a.right_hand=="ward_blanket" and a.right_hand_name=="clean blanket" and abs(a.hands_kg-0.8)<0.001 and b.right_hand.empty() and field_string(profile(A),"supply")=="ward_blanket");
+    a.use_hand(1);a.use_hand(1,"book");a.throw_it(1);a.take_out(1,"book");a.drop("ward_blanket");a.ask_inventory();pump();
+    check("reserved blanket cannot enter the bag, be replaced or get thrown",a.right_hand=="ward_blanket" and said(@a,"reserved for a work item") and count_of(A,"ward_blanket")==0 and a.carrying.find("ward_blanket")==-1 and count_of(A,"book")==1);
+    there(A,170,46);stopped=directory_create(temporary);a.use_here();pump();
+    check("failed bedside save keeps supply and step",stopped and field_int(profile(A),"step")==2 and a.right_hand=="ward_blanket");
+    if(stopped)directory_delete(temporary);
+    host.shutdown();@host=cold;
+    check("cold helper server starts",host.start(PORT+1,KEY,true));host.set_quiet();
+    back.sign_in("127.0.0.1",PORT+1,A,PASS);
+    for(uint i=0;i<450 and !back.in_world;i++)pump(1);
+    pump();
+    check("cold login restores a virtual blanket without a normal held-item save",back.in_world and back.right_hand=="ward_blanket" and abs(back.hands_kg-0.8)<0.001 and field_int(profile(A),"step")==2 and count_of(A,"ward_blanket")==0);
+    back.use_here();pump();
+    check("Enter delivers the blanket at the mannequin and clears its weight",back.right_hand.empty() and back.hands_kg<0.001 and field_int(profile(A),"step")==3 and said(@back,"blanket is in place"));
+    there(A,168,46);objective(@back,"step:");there(A,126,36);objective(@back,"finish:");
+    check("training pays four coins and qualifies, but isn't counted as a shift",purse(A)==24 and back.money==24 and field_bool(profile(A),"trained") and field_int(profile(A),"shifts")==0);
+    browse(@back);pick(@back,"offer:helper_training");
+    check("training is one-time",action(@back,"accept:").empty());
+    pick(@back,"courier");browse(@back);pick(@back,"offer:treatment_helper");
+    check("advanced treatment shift still needs one completed hospital shift",action(@back,"accept:").empty());
+    start(@back,"clinic_helper");
+    there(A,153,36);objective(@back,"step:");there(A,136,37);objective(@back,"pickup:");
+    there(A,153,36);back.use_here();pump();there(A,131,37);objective(@back,"pickup:");
+    there(A,158,36);back.use_here();pump();there(A,141,65);objective(@back,"pickup:");
+    there(A,158,36);back.use_here();pump();there(A,153,36);objective(@back,"step:");
+    check("full outpatient checklist records five distinct objectives with all work supplies returned",field_int(profile(A),"step")==5 and back.right_hand.empty() and count_of(A,"ward_blanket")==0 and count_of(A,"clinic_chart")==0 and count_of(A,"water_bottle")==0);
+    there(A,126,36);objective(@back,"finish:");
+    check("outpatient sign-off pays exactly 20 and advances the hospital ledger only",purse(A)==44 and back.money==44 and field_int(profile(A),"shifts")==1 and field_int(profile(A),"deliveries")==0 and field_int(profile(A),"earned")==24);
+    start(@back,"treatment_helper");
+    check("one signed-off shift now unlocks treatment room runner",field_string(profile(A),"active")=="treatment_helper");
+    objective(@back,"cancel:");
+    check("abandonment leaves wages and completed shifts alone",field_string(profile(A),"active").empty() and field_int(profile(A),"shifts")==1 and purse(A)==44);
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

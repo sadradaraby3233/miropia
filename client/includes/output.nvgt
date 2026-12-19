@@ -1,0 +1,144 @@
+/* output.nvgt - all speech leaves the game through here.
+ *
+ * Wraps speech.nvgt rather than replacing it. That include already solves the
+ * hard parts: the screen-reader / TTS fallback chain, braille alongside speech,
+ * chunking very long text at word boundaries, and serialising voice settings.
+ * What it has no concept of is priority, and priority is what makes an audio
+ * game feel responsive.
+ *
+ * Gameplay code calls say(), never speak().
+ *
+ * See aidocks/01-audio-output.md, sections 2 and 3.
+ */
+
+#include "speech.nvgt"
+
+enum speech_priority {
+	SPEECH_AMBIENT = 0,    // zone changes, passive notices, incoming chat
+	SPEECH_RESPONSE = 1,   // the direct answer to a key the player just pressed
+	SPEECH_CRITICAL = 2    // death, damage, hard failure
+}
+
+enum verbosity_level {
+	VERBOSITY_TERSE = 0,
+	VERBOSITY_NORMAL = 1,
+	VERBOSITY_VERBOSE = 2
+}
+
+const uint HISTORY_MAX = 300;
+
+/* Where spoken lines are filed for review.
+ *
+ * A handle rather than a direct call, for the same reason pump_init takes
+ * one: output.nvgt is included by tests and by screens that know nothing
+ * about buffers, and a hard reference would drag the whole review system into
+ * every one of them. buffers.nvgt installs itself at start-up; until it does,
+ * speech is simply spoken.
+ */
+funcdef void speech_filer(const string&in text);
+speech_filer@ speech_file = null;
+void output_file_speech_into(speech_filer@ f) { @speech_file = @f; }
+
+class output_manager {
+	verbosity_level verbosity = VERBOSITY_NORMAL;
+
+	// Set true in tests: records what would be spoken instead of speaking it,
+	// so the interruption policy can be asserted without a screen reader.
+	bool test_mode = false;
+	bool test_busy = false;
+	string[] spoken;
+
+	private string[] history;
+	private uint64 tracked_npc_voice;
+
+	private bool is_speaking() {
+		if (test_mode) return test_busy;
+		return tts.speaking or screen_reader_is_speaking();
+	}
+
+	/* Speak, subject to priority and verbosity. Returns true if it was spoken.
+	 *
+	 * min_verbosity lets a call site mark itself as detail: a description that
+	 * only matters at VERBOSITY_VERBOSE passes VERBOSITY_VERBOSE and is
+	 * silently skipped below that.
+	 */
+	bool say(const string&in text, speech_priority priority = SPEECH_RESPONSE,
+	         verbosity_level min_verbosity = VERBOSITY_TERSE) {
+		if (text.empty()) return false;
+		if (verbosity < min_verbosity) return false;
+
+		// Ambient speech never talks over an answer the player asked for.
+		// Dropped, not queued: by the time the response finishes, a zone name
+		// from four seconds ago is worse than silence.
+		if (priority == SPEECH_AMBIENT and is_speaking()) return false;
+
+		// Anything at response level or above interrupts. Responsiveness beats
+		// completeness of utterance -- aidocks/01, non-negotiable 6.
+		bool interrupt = priority > SPEECH_AMBIENT;
+
+		tracked_npc_voice=0;
+		record(text);
+		/* Anything the player asked for is filed where they can find it again.
+		 *
+		 * Response level and above only. Ambient lines -- chat, notices -- are
+		 * filed by whoever routed them to their own buffer before they got
+		 * here, so filing them again would enter every one of them twice.
+		 */
+		if (@speech_file != null and priority >= SPEECH_RESPONSE) speech_file(text);
+		if (test_mode) {
+			spoken.insert_last(text);
+			return true;
+		}
+		speak(text, interrupt);
+		return true;
+	}
+
+	/* Called the moment any key is pressed, before the key is handled.
+	 * A key press always interrupts speech -- the player has moved on.
+	 */
+	bool say_npc_ambient(uint64 voice,const string&in words) {
+		if(voice==0 or !say(words,SPEECH_AMBIENT))return false;
+		tracked_npc_voice=voice;return true;
+	}
+	void stop_npc_ambient(uint64 voice) {
+		if(voice==0 or tracked_npc_voice!=voice)return;
+		interrupt_for_input();
+	}
+	void interrupt_for_input() {
+		tracked_npc_voice=0;
+		if (test_mode) { test_busy = false; return; }
+		stop_speech();
+	}
+
+	private void record(const string&in text) {
+		history.insert_last(text);
+		if (history.length() > HISTORY_MAX) history.remove_at(0);
+	}
+
+	// Newest first, for the Ctrl+H review buffer. Speech is transient; a player
+	// who missed a chat line or a price has no other way back to it.
+	// See aidocks/06, "Text must be reviewable".
+	string[]@ get_history() {
+		string[] newest;
+		for (int i = int(history.length()) - 1; i >= 0; i--) newest.insert_last(history[i]);
+		return newest;
+	}
+
+	uint get_history_count() const property { return history.length(); }
+	void clear_history() { history.resize(0); }
+
+	/* Voice, rate, volume and the screen-reader preference, as one string.
+	 * speech.nvgt already serialises these, so settings persistence gets it
+	 * for free rather than reimplementing a voice picker.
+	 */
+	string dump_voice_config() { return tts_dump_config(tts, true); }
+	bool load_voice_config(const string&in config) { return tts_load_config(config, tts); }
+}
+
+output_manager output;
+
+// Shorthand. Gameplay code calls this and nothing else.
+bool say(const string&in text, speech_priority priority = SPEECH_RESPONSE,
+         verbosity_level min_verbosity = VERBOSITY_TERSE) {
+	return output.say(text, priority, min_verbosity);
+}

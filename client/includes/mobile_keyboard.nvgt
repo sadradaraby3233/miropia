@@ -1,0 +1,60 @@
+/* Speech-first keyboard on the lower part of an editable form. A finger can
+ * explore the keys, but writes nothing until it lifts inside the keyboard. */
+const double MOBILE_KEYBOARD_TOP=0.36;
+
+string mobile_key_at(double x,double y,bool symbols=false,bool upper=false) {
+    if(x<0 or x>=1 or y<MOBILE_KEYBOARD_TOP or y>=1)return "";
+    int col=int(x*10),row=int((y-MOBILE_KEYBOARD_TOP)*5/(1.0-MOBILE_KEYBOARD_TOP));
+    if(row>=4) {
+        if(col==0)return symbols?"letters":"symbols";
+        if(col==1)return "shift";
+        if(col<=6)return "space";
+        if(col<=8)return "backspace";
+        return "enter";
+    }
+    const string[] letters={"1234567890","qwertyuiop","asdfghjkl@","zxcvbnm._-"};
+    const string[] other={"1234567890","!@#$%^&*()","-_=+[]{};:","'\"?,./\\|`~"};
+    string key=(symbols?other[row]:letters[row]).substr(col,1);
+    return upper?key.upper():key;
+}
+
+class mobile_keyboard_model {
+    bool enabled,symbols,upper;
+    private bool tracing,cancelled;
+    private uint64 finger;
+    private uint64[] captured;
+    private string pointed,announcement,committed;
+
+    void reset(){tracing=false;cancelled=false;captured.resize(0);pointed="";announcement="";committed="";symbols=false;upper=false;}
+    void enable(bool next){if(enabled!=next){reset();enabled=next;}}
+    bool down(uint64 id,double x,double y){
+        if(!enabled or (captured.empty() and mobile_key_at(x,y).empty()))return false;
+        captured.insert_last(id);
+        if(tracing or cancelled){tracing=false;cancelled=true;pointed="";announcement="";committed="";return true;}
+        tracing=true;finger=id;move(id,x,y);return true;
+    }
+    bool move(uint64 id,double x,double y){
+        if(captured.find(id)<0)return false;
+        if(!tracing or id!=finger)return true;
+        string key=mobile_key_at(x,y,symbols,upper);
+        if(key!=pointed){pointed=key;announcement=key;}
+        return true;
+    }
+    bool up(uint64 id,double x,double y){
+        int slot=captured.find(id);if(slot<0)return false;
+        if(tracing and id==finger){
+            string key=mobile_key_at(x,y,symbols,upper);tracing=false;
+            if(key=="shift"){upper=!upper;announcement=upper?"Shift on":"Shift off";}
+            else if(key=="symbols" or key=="letters"){symbols=key=="symbols";upper=false;announcement=key;}
+            else if(!key.empty()){if(committed.empty())committed=key;if(key.length()==1)upper=false;}
+            else announcement="";
+            pointed="";
+        }
+        captured.remove_at(uint(slot));if(captured.empty())cancelled=false;
+        return true;
+    }
+    string take_announcement(){string value=announcement;announcement="";return value;}
+    string take_commit(){string value=committed;committed="";return value;}
+}
+
+mobile_keyboard_model mobile_keyboard;

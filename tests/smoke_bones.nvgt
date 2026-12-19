@@ -1,0 +1,135 @@
+// Fall damage and broken bones. Landing speed is what hurts; fast enough and
+// the leg goes, which halves walking and rules out jumping until it mends.
+// Health at zero is blacking out and waking at home.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37513;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+// Pump until the server has advanced n ticks: falling, healing and the
+// walking cadence are all ticks, and iterations are not (see smoke_ride).
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle) >= 0) return true;
+	return false;
+}
+// Drop from a height on open ground and wait for the landing.
+void drop_from(session@ a, int height) {
+	a.notices.resize(0);
+	srv.teleport(a.display_name, 40, 16, 0.0, height);
+	pump_ticks(@a, 200);   // a 25 metre drop lands inside 140
+}
+// Ten steps asked for at walking cadence; how far did they get? A broken
+// leg accepts every other one.
+double walk_ten(session@ a) {
+	double y0 = a.y;
+	for (uint i = 0; i < 10; i++) { a.move(1.0, 0.0, false); pump_ticks(@a, WALK_STEP_TICKS); }
+	return a.y - y0;
+}
+
+void main() {
+	string acct = "../server/players/faller.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "faller", "Hunter2!x", "f@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	check("whole and well", a.health == HEALTH_MAX and !a.leg_broken, "" + a.health);
+	tlog("");
+
+	tlog("== A JUMP IS SAFE ==");
+	a.notices.resize(0);
+	a.jump(0.0, 0.0, false);
+	pump_ticks(@a, 80);
+	check("landed", a.z == 0.0, "" + a.z);
+	check("unhurt", !any_notice(@a, "hurts") and a.health == HEALTH_MAX, last_notice(@a));
+	tlog("");
+
+	tlog("== A SHORT DROP ==");
+	drop_from(@a, 6);    // three metres
+	check("it hurt", any_notice(@a, "hurts"), last_notice(@a));
+	check("health went down", a.health < HEALTH_MAX, "" + a.health);
+	check("but the leg held", !a.leg_broken and !any_notice(@a, "breaks"), last_notice(@a));
+	int after_short = a.health;
+	a.notices.resize(0);
+	a.ask_health(); pump(@a);
+	// Against the health the answer itself carried: a heal tick can land
+	// between the drop and the question, and did.
+	check("H says how you are", any_notice(@a, "health " + a.health + " of 100"), last_notice(@a));
+	tlog("");
+
+	tlog("== A LONG DROP ==");
+	double whole = walk_ten(@a);
+	drop_from(@a, 12);   // six metres
+	check("the leg breaks", any_notice(@a, "leg breaks") and a.leg_broken, last_notice(@a));
+	check("and it cost more", a.health < after_short, after_short + " -> " + a.health);
+	tlog("");
+
+	tlog("-- what a broken leg does --");
+	double broken = walk_ten(@a);
+	check("walking is half the pace", broken < whole * 0.7 and broken > whole * 0.3,
+		whole + " -> " + broken);
+	a.notices.resize(0);
+	a.jump(0.0, 0.0, false); pump(@a, 60);
+	check("jumping is refused", any_notice(@a, "not on that leg") and a.z == 0.0, last_notice(@a));
+	a.notices.resize(0);
+	a.ask_health(); pump(@a);
+	check("H says the leg is broken", any_notice(@a, "leg is broken"), last_notice(@a));
+	tlog("");
+
+	tlog("-- healing, quietly --");
+	int before = a.health;
+	a.notices.resize(0);
+	pump_ticks(@a, 300);                    // enough for one point, not two
+	check("nothing was said meanwhile", !any_notice(@a, "health"), last_notice(@a));
+	a.ask_health(); pump(@a);
+	check("but health came back a little", a.health > before, before + " -> " + a.health);
+	tlog("");
+
+	tlog("-- it follows you across a sign out --");
+	int kept = a.health;
+	a.leave();
+	for (uint i = 0; i < 60; i++) { srv.poll(); wait(5); }
+	session back;
+	back.sign_in("127.0.0.1", PORT, "faller", "Hunter2!x");
+	for (uint i = 0; i < 300 and !back.in_world; i++) { srv.poll(); back.poll(); wait(5); }
+	/* Within a heal tick either way. Healing is ten health every three
+	 * seconds now that the scale is a thousand, and signing back in takes
+	 * long enough for one of those to land.
+	 */
+	check("health kept", back.health >= kept and back.health <= kept + 20,
+		kept + " -> " + back.health);
+	check("leg still broken", back.leg_broken);
+	tlog("");
+
+	tlog("== A FALL TOO FAR ==");
+	drop_from(@back, 50);  // twenty-five metres
+	check("you black out", any_notice(@back, "black out"), last_notice(@back));
+	check("and wake at home", back.x == srv.spawn_x and back.y == srv.spawn_y,
+		back.x + "," + back.y);
+	check("with a little health", back.health == RESPAWN_HEALTH, "" + back.health);
+	tlog("");
+
+	back.leave(); srv.shutdown();
+	if (file_exists(acct)) file_delete(acct);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

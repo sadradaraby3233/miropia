@@ -1,0 +1,23 @@
+#include "../../shared/measure.nvgt"
+string network_size(uint64 bytes) {
+    if(bytes<1024)return bytes+(bytes==1?" byte":" bytes");
+    if(bytes==1024)return "1 kilobyte";
+    if(bytes==1048576)return "1 megabyte";
+    if(bytes==1073741824)return "1 gigabyte";
+    if(bytes<1048576)return trim_number(double(bytes)/1024.0)+" kilobytes";
+    if(bytes<1073741824)return trim_number(double(bytes)/1048576.0)+" megabytes";
+    return trim_number(double(bytes)/1073741824.0)+" gigabytes";
+}
+string uptime_size(uint64 seconds) {
+    uint64 d=seconds/86400,h=seconds%86400/3600,m=seconds%3600/60,s=seconds%60;
+    string line;
+    if(d>0)line+=d+(d==1?" day":" days")+", ";
+    if(h>0)line+=h+(h==1?" hour":" hours")+", ";
+    if(m>0)line+=m+(m==1?" minute":" minutes")+", ";
+    return line+s+(s==1?" second":" seconds");
+}
+string describe_server_info(json_object@ j) {
+    if(@j==null)return "The server info could not be read.";
+    return "Server uptime: "+uptime_size(uint64(field_double(j,"uptime_seconds")))+". Players online: "+field_int(j,"online")
+        +". Data sent: "+network_size(uint64(field_double(j,"sent_bytes")))+". Data received: "+network_size(uint64(field_double(j,"received_bytes")))+".";
+}

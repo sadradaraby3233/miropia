@@ -1,12 +1,32 @@
-Miropia
+openworld
 
 An audio life simulation. Everything you need to know to play is here.
-For the current C# controls, press question mark while in the world and
-choose a topic. Some of the history and original controls remain in this
-long guide. In the current build, Up and Down move, Left and Right turn,
-Q and D step sideways, L tells you where you are, Enter talks to a nearby
-person, X trades, and Space uses things like doors, signs and fires.
+This file is read aloud in the game from the documentation menu, so it is
+plain text with no symbols. Press the question mark key in the world for
+Controls. The main menu also has Controls and Learn the sounds. Choose a
+sound category and press Enter to play a cue; Escape goes back.
 
+
+ANIMALS IN EASTGATE
+
+Press A to hear nearby animals as you walk. Shift and A opens a tracking
+picker. F7 lists nearby animals, with options to inspect, follow, feed or
+offer water. Step close and clear the way before offering anything. A dog
+or boar can defend itself, and other animals may flee. Hold a metal
+whistle and press Space to call a reachable dog. The fountain in the civic
+plaza gives animals a source of water.
+
+Stand beside an adoptable dog and choose Adopt in F7. Alt plus P gives
+adoption directions or opens care for your own dog. You can check needs,
+get directions, ask the dog to follow, stay, go home or roam, or offer food
+and praise. A reusable brush is sold at the market. Lead the dog to water
+when needed. Ownership and care are kept with your account.
+At the home bed, use Alt plus P to stock the food dish or water bowl.
+In the bag, Delete sets down a bottle and Shift plus Enter sets down
+a mug with one serving of water. Your thirsty dog can drink from it.
+For fetch, keep a football in your bag, stand beside your dog and face
+clear ground. In Alt plus P choose Play fetch with a ball. Your dog
+brings it back to your bag. The ball is saved if play is interrupted.
 
 CONTENTS
 
@@ -187,47 +207,6 @@ Shift and N stops following, and the sound stops with it. If you press N
 without having chosen anything, the game says you are not following anything.
 
 
-0h2. ADOPTING A DOG
-
-Press A to hear the condition, direction and distance of nearby animals.
-As you walk, the callout repeats until you are beside an animal; press A
-again to stop. Shift+A opens a list, and Enter tracks the selected animal.
-F7 still opens nearby animal interactions.
-
-Press Alt+P to find Milo, Poppy or Finn. Get beside one on foot, press
-F7 and choose Adopt. Each dog can have one owner in the shared world.
-
-Alt+P checks needs and gives follow, stay, home and roam commands. Drop a
-bottle from your bag, or press Shift+Enter on a mug while carrying water.
-The dog walks to the container and drinks when thirsty. You can also lead
-your dog to the fountain or fill the bowl at the home pet nook. Roaming
-pets look for water and can get food from Nilo if he is nearby. Hunger
-and thirst continue to change when the owner is offline. Your dog's
-ownership, bond, needs and supplies are saved.
-
-You can pet, feed or brush your dog, or play fetch with a ball from your
-bag. A whistle calls your dog when there is a route to you.
-
-0h4. THE HELP DESK
-
-Press F11 to file a private ticket or check your replies. Only you and
-help-desk staff can read your ticket. Staff can claim it, reply, close it
-and revisit it. You're free to sign out; replies are kept until you return.
-Do not put passwords, access tokens or other secrets in a ticket.
-
-Wayfinders handle tickets. Worldwrights can also use Alt+D to edit the world.
-Keystones can appoint staff from the help desk.
-
-0h3. WEATHER AND SEASONS
-
-Press F10 to hear the season, the current weather, whether you are under
-cover, and the next forecast. Rain sounds different inside buildings or
-under the transit shelter. The ground stays wet for a while after a storm.
-Walk around or through standing puddles; running into one can make you
-slip and fall. Snow sounds different underfoot and slows walking, running
-and biking. Indoor floors stay clear. Weather changes as the world runs,
-and the seasonal calendar survives server restart.
-
 0i. WATER
 
 There is water at the edge of a pond, out past the bare earth behind the house.
@@ -303,9 +282,8 @@ specific applies, and any number of stretches with tracks of their own.
 Walking out of one of those stretches and back into it picks the track up where
 it left off rather than starting it again from the beginning.
 
-Set the base music level with the Music volume slider in Options. A map can
-make one zone quieter or louder relative to that setting. The starting map
-leaves music off and uses room tone and wind instead.
+Page up and page down change the music volume from any menu, and there is a
+music slider in the sound settings. Both move the same setting.
 
 Music is deliberately separate from everything else you hear. It is not in the
 world: it does not come from a direction, and it does not move when you turn.
@@ -406,22 +384,16 @@ Left and right arrows step you sideways without turning. Holding shift with an
 arrow does not walk you at all, because shift is the spire's key.
 Q and E turn you left and right in steps of forty five degrees, and say which
 way you now face. F says it again.
-Space uses the hand you have selected, and what happens depends on what is in
-it. Choose the hand with 1 or 2 first. An opened bottle or a pot is drunk
-from. Something edible is eaten. A bicycle is got on. A knife is swung. A thing
-with nothing to do says so, rather than doing nothing quietly.
-
-With that hand empty, space is about where you are standing. On ground that
-gives you something, you dig: stand on bare earth or wet ground or sand or
-gravel and press space. You hear the ground you took it from, and you are told
-how much you have, and you hear the thing you took rather than a footstep.
-There is a short pause between one gather and the next.
-Standing in water with your hands empty, you drink from it.
+Space uses what makes sense nearby or in either hand. It checks for a whistle,
+medicine, a football, then fire, food or drink. It can also read a sign or
+open a reachable door. In water, a held vessel can fill up. With no vessel,
+you can drink directly. To use one hand without touching the other, open
+that hand's menu with Z or Shift+Z and choose Use the item in this hand.
+Shift+G gathers on ground that gives something, such as bare earth or sand.
 
 R sits you down, and R again stands you up. Sitting is heard as you settling
 onto whatever you are on. You cannot walk or jump while sitting, and trying
 to walk just shifts you where you are. Some things can only be done sitting.
-Shift and R describes what is directly in front of you.
 
 Alt and shift and space together takes hold of the thing in front of you, so
 you can drag it. Stand one step from it and face it, the same as picking
@@ -456,10 +428,10 @@ carries you forward. You also cannot jump again until you have landed.
 
 Listen for the landing: dropping onto a surface hard sounds different from
 stepping down onto it.
-B says where you are.
+L says where you are and names the floor. B mounts or dismounts a bicycle.
 H says how you are. See your body, below.
 S says how thirsty you are. U says how hungry you are.
-W says how dirty and wet you are.
+Shift+W says how dirty and wet you are.
 I opens your inventory.
 Escape signs you out. You are asked first unless you hold shift, then the
 server is told, and you are back at the main menu. There is no pause, because
@@ -490,16 +462,16 @@ You have two hands and each can hold one thing.
 Press 1 for your left hand and 2 for your right hand.
 
 Press 1 or 2 once to hear what that hand is holding and make it your active
-hand, the one space acts on. Press the same key twice quickly to put it back in
+hand, the one Space checks first for comparable items. Press the same key twice quickly to put it back in
 your bag. Putting something in a hand from the bag makes that hand active too.
 
 Press I to open your bag. Up and down move through what you carry, home and
 end jump to the ends, left and right put the item in your left or right hand,
-delete drops it on the ground, enter tells you about it, and escape closes the
+delete or enter drops it on the ground, space describes it, and escape closes the
 bag. That is where you choose what to hold, while you can hear what you have.
 
-Press 3 to hear what is in both hands and which one you have drawn, the one
-space acts on. It also tells you if what you are holding is slowing you down.
+Press 3 to hear what is in both hands and which item is selected. It also
+tells you if what you are holding is slowing you down.
 
 Things weigh something, and your hands feel it. Anything you would normally
 carry in a hand to use it costs you nothing: a pot, a pan, a bottle, a knife, a
@@ -533,9 +505,19 @@ Everything goes into the bag, whatever it is, including a bicycle. There is no
 size that will not fit and nothing that gets put somewhere else, so the answer
 to where did that go is always the same.
 
-In the C# client, Enter talks to a nearby person, X opens the trade and
-gift menu, and J asks about work. G picks up objects; Space uses nearby
-doors and signs.
+Enter is the main interaction key. It handles whatever is in front of you: a
+thing on the ground first, then somebody standing with you, then a sign you are
+standing on, then a door.
+
+Press enter on a person and you get a menu of what you can do with them. It is
+built from who they are, so somebody with no work to offer has no work in it
+and somebody who does not trade has no trade in it. You will usually see:
+
+Talk to them.
+Ask about work, if they have any going.
+Trade, which opens what they buy and sell.
+Give them something, which opens your bag so you can pick what to hand over.
+Offer something in exchange, which opens your bag the same way.
 
 Offering something in exchange is not the same as trading for coins. You pick a
 thing, and they tell you what they would give you for it. If they have no use
@@ -543,7 +525,7 @@ for it they say so. If they want it but have nothing worth as much, they say
 that too. What they will swap comes from what that person buys and sells, so
 different people answer differently.
 
-V is a thirst shortcut in the C# client; use Enter to talk.
+Talking used to be V, which no longer does anything.
 
 2a. HOW BIG THINGS ARE
 
@@ -566,14 +548,14 @@ Signs are words pinned to a place. Stand on one and press enter and it is read
 to you. If you are standing on a sign and something is also lying at your feet,
 enter picks the thing up first, so press it again to read the sign.
 
-The camera. Hold G and press the arrows, and a point moves away from where
+The camera. Hold Alt+G and press the arrows, and a point moves away from where
 you stand, one metre at a time, north, south, east or west. Each time it
 moves you hear what is there, from where it is: the ground, a wall, a door,
 something lying about, somebody, heat, or empty air. Nothing is said; the
 sound is the answer.
 Hold an arrow and the point keeps moving. The sounds are pitched up so they
 are never mistaken for your own steps. Page up and page down move the point
-up and down. Let go of G and the next
+up and down. Let go of Alt+G and the next
 time you hold it the camera starts from you again.
 
 The spire. Hold shift and press an arrow, and you look that way. One press
@@ -611,10 +593,10 @@ until you step, turn, or let go of the key and try again.
 
 Press C for the time of day.
 
-Press Enter to talk to someone nearby, X to trade or give a gift, and P to
-hear who is nearby and how far away they are. The trader tells you how much
-you have left when you buy, sell, or are paid. Tomas trades between 8:00 and
-20:00 game time. Press C for the game time.
+Press V to talk to whoever is standing nearest. Press X to trade with them, if
+they trade. Press P to hear everybody nearby, each with which way they are and
+how far away, and a quiet tick where each of them is standing. How much money you have is not on a key at the moment. You are told what you
+have left whenever you buy, sell, or are paid.
 
 People here have routines. They are somewhere different in the morning than in
 the evening, and they walk between the two whether or not you are watching, so
@@ -716,55 +698,53 @@ Everything about the ride is decided by the server, the same as walking, so
 what you hear is what actually happened.
 
 
+Online players. Press F1 to choose someone, send a private message, and
+save a mute or block. A mute holds incoming private messages quietly until
+you unmute during that connection. A block rejects new private messages
+from that player and clears anything held from them. Your mute and block
+settings survive signing out; held messages do not. The same rules apply
+to /pm and /r.
+
+Landmarks. Press F6 to name your current spot, hear the direction and
+straight-line distance to a saved spot, or remove one. These spots are private
+to your account and stick around after signing out. They never teleport you
+or replace your current tracking beacon.
+
+Weather. F10 reports the season, where you are sheltered, and the next
+forecast. Rain sounds different under an indoor roof or a metal canopy and wets you
+outdoors. Slow down through puddles. Snow slows walking and riding on open
+ground. The world calendar resumes where it was saved.
+
+
 3a. WORK AND COOKING
 
-Press J for the current work journal. Browse the courier or hospital board
-and choose an offer to hear what it pays and how to find its start. For
-packages, accept at dispatch, carry the sealed cargo to the indicated stops
-in order, then sign off. Sealed packages add weight; they are not for sale.
+Press J for the work journal. Choose a courier route or a hospital helper
+assignment, hear directions, and check in on location. Parcel weight drops as
+you make deliveries. Sign off to collect your wages. For older gathering jobs,
+choose Ask a nearby person about gathering work. Mara needs dirt and Rell
+needs stone. Bring the goods back and pick the same journal option to hand in.
 
-For hospital helper work, start at Eastgate General reception. Do the
-mannequin tutorial before working with real patients. Orderly Darya can
-walk you to the practice bay, or you can use the directions in J. Nurse
-Roya helps you practice there. The tutorial has no timer. Then follow your checklist to
-a doctor or patient. When asked for a supply, walk to its shelf,
-cart or rack, clear your right hand, and pick it up from the J menu. Walk back
-to the person and press Space or choose the action in J. Doctors do the actual
-medical work. The helper brings what they request and helps patients get
-comfortable. Return to reception to sign off and collect pay.
+Hospital helper training starts at reception. Orderly Darya can walk you to
+Nurse Roya and the practice mannequin. For a shift, collect requested supplies
+from their shelf, cart or rack. A work supply reserves your right hand. Deliver
+it with Space or the action in J, then sign off when the checklist is complete.
 
-To qualify as a doctor, first finish training and any paid helper shift.
-Use the university entry in J. Borrow the anatomy book at the public
-library, read or replay all four pages, then pass the exam. Walk to the
-university south of the transit shelter. Take your paper diploma in your
-right hand and bring it to Eastgate General reception. You can then
-choose doctor cases in J. These are fictional cases, not medical training.
+After induction and one paid hospital shift, open University in J. Borrow the
+anatomy book at the public library, read all four pages, and pass the exam. Pick
+up the paper diploma at the registrar and file it at hospital reception to
+unlock doctor cases. The diploma and cases are fictional, not medical training
+or real-world certification. Progress, wages and held work items survive sign-out.
 
-The in-game anatomy primer and quiz are adapted and condensed from
-Anatomy & Physiology (2019), Lindsay M. Biga, Staci Bronson, Sierra Dawson,
+The primer and quiz are adapted and condensed from chapters 1.2 and 6.1 of
+Anatomy & Physiology (2019), by Lindsay M. Biga, Staci Bronson, Sierra Dawson,
 Amy Harwell, Robin Hopkins, Joel Kaufmann, Mike LeMaster, Philip Matern,
-Katie Morrison-Graham, Kristen Oja, Devon Quick, Jon Runyeon, OSU OERU
-and OpenStax, Oregon State University, chapters 1.2 and 6.1.
+Katie Morrison-Graham, Kristen Oja, Devon Quick and Jon Runyeon, OSU OERU
+and OpenStax, Oregon State University:
 https://open.oregonstate.education/anatomy/chapter/1-2-structural-organization-of-the-human-body/
 https://open.oregonstate.education/anatomy/chapter/6-1-the-functions-of-the-skeletal-system/
-The in-game course text and quiz are CC BY-SA 4.0, the source's license:
+The primer and quiz are licensed CC BY-SA 4.0:
 https://creativecommons.org/licenses/by-sa/4.0/
-No images were used. Coursework does not imply endorsement.
-
-J gives directions and room approaches for each step. Jobs, held supplies
-and earnings survive sign-out. Your journal also keeps a work record, and
-completing work unlocks longer routes and shifts. To do the gathering jobs
-described below, use the nearby-person choice in the work journal.
-
-Some people have work for you. Stand beside them and press J. If they have a
-job they tell you what they need, how many, and what they will pay, and the
-job is yours. Press J beside them again with the goods in your bag and they
-take them and pay you. Press J before you have enough and you are told how far
-along you are. You can only hold one job at a time, and it stays with you if
-you sign out and back in.
-
-For now the work is gathering. Mara wants dirt from the patch of bare earth,
-and Rell wants stone.
+No images from the book are included. The adaptation does not imply endorsement.
 
 Cooking. Hold a pan in one hand and something raw in the other, press T to put
 it in the pan, then stand at a stove. There is one outside the back door of

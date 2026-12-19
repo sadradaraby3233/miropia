@@ -1,0 +1,232 @@
+/* Scheduled Eastgate walks and listener-local NPC speech. */
+const int NPC_SPEECH_RADIUS=22,NPC_GREETING_RADIUS=3,NPC_ROUTE_SEARCH_LIMIT=512;
+class npc_path_point { int x,y,z,cost,score; npc_path_point@ parent; }
+class npc_stroll_line { int speaker;string[] clauses; }
+class npc_stroll_talk { npc_stroll_line@[] lines; }
+class npc_stroll {
+    npc@ leader,partner;
+    npc_path_point@[] stops;
+    npc_stroll_talk@[] conversations;
+    int follow_x,follow_y;
+    uint stop,script,line,clause;
+    uint64 next_voice;
+}
+
+mixin class gs_npc_life {
+    private bool npc_can_speak(npc@ n) { return @n!=null and @n.animal==null and !n.policy_hidden and n.care_owner.empty(); }
+    private bool npc_audible(connected_player@ p,npc@ n,int radius) {
+        return npc_can_speak(n) and abs(p.z-n.z)<=1 and n.within(p.x,p.y,radius)
+            and w.blockage_between(p.x,p.y,p.z,n.x,n.y,n.z)<0.14;
+    }
+    private string[]@ npc_clauses(const string&in message) {
+        string[] parts;string rest=message;
+        while(rest.length()>70) {
+            int cut=0;
+            for(uint i=34;i<70;i++) {
+                string c=rest.substr(i,1);
+                if(rest.substr(i+1,1)==" " and (c=="," or c==";" or c=="." or c=="!" or c=="?"))cut=int(i)+1;
+            }
+            if(cut==0)for(int i=69;i>=20;i--)if(rest.substr(i,1)==" "){cut=i;break;}
+            if(cut<20)break;
+            parts.insert_last(rest.substr(0,cut));rest=rest.substr(cut+1);
+        }
+        if(!rest.empty())parts.insert_last(rest);return parts;
+    }
+    private bool load_stroll_row(json_object@ j) {
+        if(@j==null or !j.is_array("stops") or !j.is_array("conversations"))return false;
+        npc_stroll walk;@walk.leader=npcs.by_id(field_string(j,"leader"));@walk.partner=npcs.by_id(field_string(j,"partner"));
+        if(@walk.leader==null or @walk.partner==null or @walk.leader.animal!=null or @walk.partner.animal!=null or @walk.leader==@walk.partner
+            or walk.leader.care_home_z!=walk.partner.care_home_z or walk.leader.paired_walk or walk.partner.paired_walk)return false;
+        json_array@ stops=j.get_array("stops"),talks=j.get_array("conversations");
+        if(stops.length()<2 or stops.length()>36 or talks.length()==0 or talks.length()>16)return false;
+        for(uint i=0;i<stops.length();i++) {
+            json_object@ row=cast<json_object@>(stops[i]);npc_path_point at;at.z=walk.leader.care_home_z;
+            if(!bounded_build_integer(field_string(row,"x"),at.x) or !bounded_build_integer(field_string(row,"y"),at.y) or !care_floor(at.x,at.y,at.z))return false;
+            walk.stops.insert_last(@at);
+        }
+        for(uint i=0;i<talks.length();i++) {
+            json_array@ rows=cast<json_array@>(talks[i]);if(@rows==null or rows.length()<2 or rows.length()>16)return false;
+            npc_stroll_talk conversation;
+            for(uint k=0;k<rows.length();k++) {
+                json_object@ row=cast<json_object@>(rows[k]);npc_stroll_line line;string text=field_string(row,"text");
+                if(!bounded_build_integer(field_string(row,"speaker"),line.speaker) or line.speaker<0 or line.speaker>1 or !content_text(text,220))return false;
+                line.clauses=npc_clauses(text);conversation.lines.insert_last(@line);
+            }
+            walk.conversations.insert_last(@conversation);
+        }
+        walk.leader.paired_walk=true;walk.partner.paired_walk=true;walk.follow_x=walk.leader.care_home_x;walk.follow_y=walk.leader.care_home_y;
+        walk.next_voice=clock.tick_count+175+strolls.length()*97;
+        strolls.insert_last(@walk);return true;
+    }
+    private void load_npc_life() {
+        strolls.resize(0);npc_voice_counter=1;next_people_step=0;next_people_voice=0;
+        for(uint i=0;i<npcs.all.length();i++)npcs.all[i].paired_walk=false;
+        string data=read_whole(server_file("data/strolls.json"));if(data.empty() or data.length()>384000)return;
+        try {
+            json_object@ j=parse_json("{\"strolls\":"+data+"}");if(@j==null or !j.is_array("strolls") or j.get_keys().length()!=1)return;
+            json_array@ rows=j.get_array("strolls");
+            for(uint i=0;i<rows.length() and i<24;i++)if(!load_stroll_row(cast<json_object@>(rows[i])))log("NPC LIFE skipped an invalid pair.");
+            log("NPC LIFE loaded "+strolls.length()+" pairs of walking people.");
+        } catch { log("NPC LIFE could not read strolls.json."); }
+    }
+    private string npc_path_key(int x,int y,int z) { return x+","+y+","+z; }
+    private int npc_path_distance(int x,int y,int gx,int gy) { return maxint(abs(gx-x),abs(gy-y)); }
+    private bool npc_move_valid(const move_result&in moved) { return !moved.blocked and moved.moved and care_floor(moved.x,moved.y,moved.z); }
+    private move_result npc_step_probe(int x,int y,int z,int dx,int dy) {
+        move_result next=w.try_move(x,y,z,dx,dy);
+        if(dx!=0 and dy!=0 and (w.try_move(x,y,z,dx,0).blocked or w.try_move(x,y,z,0,dy).blocked))next.blocked=true;
+        return next;
+    }
+    private bool npc_finish_step(npc@ n,const move_result&in moved) {
+        if(!npc_move_valid(moved) or !care_space(n,moved.x,moved.y,moved.z))return false;
+        n.x=moved.x;n.y=moved.y;n.z=moved.z;return true;
+    }
+    private npc_path_point@[]@ npc_find_route(npc@ who,int gx,int gy) {
+        npc_path_point@[] open,path;
+        npc_path_point origin;origin.x=who.x;origin.y=who.y;origin.z=who.z;origin.score=npc_path_distance(who.x,who.y,gx,gy);
+        open.insert_last(@origin);dictionary best;best.set(npc_path_key(origin.x,origin.y,origin.z),0);
+        int[] dx={0,1,0,-1,1,1,-1,-1},dy={1,0,-1,0,1,-1,-1,1};
+        for(int count=0;count<NPC_ROUTE_SEARCH_LIMIT and open.length()>0;count++) {
+            npc_path_point@ last=open[open.length()-1];open.remove_last();int known;
+            best.get(npc_path_key(last.x,last.y,last.z),known);if(known!=last.cost)continue;
+            if(last.x==gx and last.y==gy) {
+                while(@last.parent!=null) { path.insert_last(last);@last=last.parent; }
+                return path;
+            }
+            for(uint i=0;i<8;i++) {
+                move_result m=npc_step_probe(last.x,last.y,last.z,dx[i],dy[i]);
+                if(!npc_move_valid(m))continue;
+                string key=npc_path_key(m.x,m.y,m.z);int cost=last.cost+1,prior;
+                if(best.get(key,prior) and prior<=cost)continue;
+                best.set(key,cost);npc_path_point step;step.x=m.x;step.y=m.y;step.z=m.z;step.cost=cost;@step.parent=last;
+                step.score=cost+npc_path_distance(m.x,m.y,gx,gy);
+                uint at=0;while(at<open.length() and (open[at].score>step.score or (open[at].score==step.score and open[at].cost>=step.cost)))at++;
+                open.insert_at(at,@step);
+            }
+        }
+        return path;
+    }
+    private bool npc_route_step(npc@ n,int gx,int gy) {
+        if(n.x==gx and n.y==gy){n.walk_path.resize(0);return false;}
+        if(n.route_x!=gx or n.route_y!=gy) { n.route_x=gx;n.route_y=gy;n.walk_path.resize(0); }
+        if(n.walk_path.length()>0) {
+            npc_path_point@ next=n.walk_path[n.walk_path.length()-1];
+            if(abs(next.x-n.x)<=1 and abs(next.y-n.y)<=1 and npc_finish_step(n,npc_step_probe(n.x,n.y,n.z,next.x-n.x,next.y-n.y))) {
+                n.walk_path.remove_last();return true;
+            }
+            n.walk_path.resize(0);
+        }
+        int angle=heading_towards(gx-n.x,gy-n.y);
+        if(npc_finish_step(n,npc_step_probe(n.x,n.y,n.z,heading_dx(angle),heading_dy(angle))))return true;
+        if(clock.tick_count<n.next_route_check)return false;
+        n.next_route_check=clock.tick_count+120;n.walk_path=npc_find_route(n,gx,gy);
+        if(n.walk_path.length()==0)return false;
+        npc_path_point@ next=n.walk_path[n.walk_path.length()-1];
+        if(!npc_finish_step(n,npc_step_probe(n.x,n.y,n.z,next.x-n.x,next.y-n.y))){n.walk_path.resize(0);return false;}
+        n.walk_path.remove_last();return true;
+    }
+    private void stop_npc_speech(connected_player@ p) {
+        if(p.npc_voice==0)return;
+        json_object j;j.set("action",ACT_NPC_AMBIENT);j.set("mode","stop");j.set("voice",double(p.npc_voice));
+        send_to(p.peer_id,j.stringify(),CH_EVENT);p.npc_voice=0;@p.npc_voice_source=null;
+    }
+    private string npc_speech_distance(connected_player@ p,npc@ n) {
+        return n.within(p.x,p.y,6)?"nearby":(n.within(p.x,p.y,14)?"a little way away":"from a long way away");
+    }
+    private void emit_npc_speech(connected_player@ p,npc@ source,const string&in words,const string&in mode,int radius) {
+        if(words.empty() or !npc_audible(p,source,radius))return;
+        uint64 voice=mode!="warning" and p.npc_voice!=0?p.npc_voice:npc_voice_counter++;
+        json_object j;j.set("action",ACT_NPC_AMBIENT);j.set("mode",mode);j.set("voice",double(voice));
+        j.set("who",source.display_name);j.set("distance",npc_speech_distance(p,source));j.set("text",words);
+        j.set("x",source.x);j.set("y",source.y);j.set("z",source.z);
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+        if(mode!="warning") {
+            p.npc_voice=voice;@p.npc_voice_source=source;p.npc_voice_radius=radius;
+            p.npc_voice_until=clock.tick_count+uint64(maxint(230,int(words.length())*5));
+        }
+    }
+    private void step_npc_greetings(connected_player@ p) {
+        for(int i=int(p.greeting_contacts.length())-1;i>=0;i--) {
+            npc@ n=npcs.by_id(p.greeting_contacts[uint(i)]);
+            if(@n==null or n.z!=p.z or !n.within(p.x,p.y,NPC_GREETING_RADIUS+2))p.greeting_contacts.remove_at(uint(i));
+        }
+        if(clock.tick_count<p.next_npc_greeting or p.airborne or p.riding or !p.patient.empty() or p.npc_voice!=0)return;
+        npc@ best=null;int best_dist=NPC_GREETING_RADIUS+1;
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(n.z!=p.z or p.greeting_contacts.find(n.id)>=0 or !npc_audible(p,n,NPC_GREETING_RADIUS))continue;
+            int dx=n.x-p.x,dy=n.y-p.y;
+            if((dx!=0 or dy!=0) and abs(angle_difference(p.facing,heading_towards(dx,dy)))>46)continue;
+            int distance=n.distance_to(p.x,p.y);if(distance<best_dist){@best=n;best_dist=distance;}
+        }
+        if(@best==null)return;
+        p.greeting_contacts.insert_last(best.id);p.next_npc_greeting=clock.tick_count+540;p.next_npc_voice=clock.tick_count+145;
+        string words;if(!best.lines.get("greet",words) or words.empty())words="Hey, did you need something?";
+        emit_npc_speech(p,best,words,"greeting",NPC_GREETING_RADIUS+1);
+    }
+    private void walk_stroll(npc_stroll@ pair) {
+        if(!npc_can_speak(pair.leader) or !npc_can_speak(pair.partner))return;
+        if(pair.partner.x!=pair.follow_x or pair.partner.y!=pair.follow_y)npc_route_step(pair.partner,pair.follow_x,pair.follow_y);
+        if(!pair.partner.within(pair.leader.x,pair.leader.y,3))return;
+        npc_path_point@ target=pair.stops[pair.stop];
+        if(pair.leader.x==target.x and pair.leader.y==target.y){pair.stop=(pair.stop+1)%pair.stops.length();@target=pair.stops[pair.stop];}
+        int before_x=pair.leader.x,before_y=pair.leader.y;
+        if(npc_route_step(pair.leader,target.x,target.y)){pair.follow_x=before_x;pair.follow_y=before_y;}
+        else if(pair.leader.x==pair.follow_x and pair.leader.y==pair.follow_y){pair.follow_x=pair.partner.x;pair.follow_y=pair.partner.y;}
+    }
+    private void speak_stroll(npc_stroll@ pair) {
+        if(clock.tick_count<pair.next_voice or !npc_can_speak(pair.leader) or !npc_can_speak(pair.partner)
+            or !pair.leader.within(pair.partner.x,pair.partner.y,4))return;
+        npc_stroll_talk@ script=pair.conversations[pair.script];npc_stroll_line@ line=script.lines[pair.line];
+        npc@ speaker=line.speaker==0?pair.leader:pair.partner;string words=line.clauses[pair.clause];
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];
+            if(!p.playing or clock.tick_count<p.next_npc_voice or (@p.npc_voice_source!=null and @p.npc_voice_source!=@pair.leader and @p.npc_voice_source!=@pair.partner))continue;
+            emit_npc_speech(p,speaker,words,"chatter",NPC_SPEECH_RADIUS);
+        }
+        pair.next_voice=clock.tick_count+uint64(minint(430,maxint(110,70+int(words.length())*4)));
+        if(++pair.clause<line.clauses.length())return;
+        pair.clause=0;if(++pair.line<script.lines.length())return;
+        pair.line=0;pair.script=(pair.script+1)%pair.conversations.length();pair.next_voice+=400;
+    }
+    private void step_npc_life() {
+        bool chatter=feature_on("npc_life") and feature_on("npcs");
+        if(clock.tick_count>=next_people_step) {
+            next_people_step=clock.tick_count+WALK_STEP_TICKS;
+            for(uint i=0;i<npcs.all.length();i++) {
+                npc@ n=npcs.all[i];if(!npc_can_speak(n) or n.paired_walk)continue;
+                npc_stop@ stop=n.stop_for_hour(game_hour(clock.tick_count));if(@stop!=null)npc_route_step(n,stop.x,stop.y);
+            }
+            if(chatter)for(uint i=0;i<strolls.length();i++)walk_stroll(strolls[i]);
+        }
+        if(clock.tick_count<next_people_voice)return;
+        next_people_voice=clock.tick_count+6;
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];if(!p.playing)continue;
+            if(p.npc_voice!=0 and (!chatter or clock.tick_count>=p.npc_voice_until or !npc_audible(p,p.npc_voice_source,p.npc_voice_radius)))stop_npc_speech(p);
+            if(chatter)step_npc_greetings(p);
+        }
+        if(chatter)for(uint i=0;i<strolls.length();i++)speak_stroll(strolls[i]);
+    }
+    private void npc_bike_warning(connected_player@ p,vehicle@ v) {
+        if(!feature_on("npcs") or !feature_on("npc_life") or v.speed<1.8 or clock.tick_count<p.next_npc_bike_warning)return;
+        double heading=to_radians(v.rotation),dx=sin(heading),dy=cos(heading),best_range=0.6+v.speed*0.8;
+        npc@ closest=null;
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(n.z!=p.z or !npc_audible(p,n,NPC_SPEECH_RADIUS))continue;
+            double sx=to_metres(n.x-p.x),sy=to_metres(n.y-p.y),ahead=sx*dx+sy*dy;
+            if(ahead<0.39 or ahead>best_range or abs(sx*dy-sy*dx)>0.52)continue;
+            @closest=n;best_range=ahead;
+        }
+        if(@closest==null)return;
+        p.next_npc_bike_warning=clock.tick_count+240;p.next_npc_voice=clock.tick_count+110;stop_npc_speech(p);
+        string words;if(!closest.lines.get("bike_warning",words) or words.empty())words="Watch out!";
+        emit_npc_speech(p,closest,words,"warning",NPC_SPEECH_RADIUS);
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ ear=players[i];if(!ear.playing or !npc_audible(ear,closest,NPC_SPEECH_RADIUS))continue;
+            json_object j;j.set("action",ACT_HEARD);j.set("sound","player/bikewarning");
+            j.set("x",closest.x);j.set("y",closest.y);j.set("z",closest.z);
+            j.set("blocked",w.blockage_between(ear.x,ear.y,ear.z,closest.x,closest.y,closest.z));
+            send_to(ear.peer_id,j.stringify(),CH_EVENT);
+        }
+    }
+}

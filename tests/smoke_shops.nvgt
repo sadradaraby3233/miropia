@@ -1,0 +1,43 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37591;
+const string KEY="shops-fixture-key",PASS="Fixture7!x",A="shopalpha",B="shopbeta";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) { for(uint i=0;i<n;i++){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);} }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+void station(npc@ n,int x,int y) { n.schedule.resize(0);n.x=x;n.y=y;n.z=0; }
+int purse(const string&in account) { stored_account saved;return srv.accounts.load(account,saved)?saved.money:-1; }
+void main() {
+    npc overnight;overnight.opens=20;overnight.closes=5;
+    check("night shift crosses midnight and excludes exact closing time",overnight.shop_is_open(20) and overnight.shop_is_open(0) and !overnight.shop_is_open(5) and !overnight.shop_is_open(19));
+    clean();check("server starts on the public clock and catalog",srv.start(PORT,KEY,true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two independent shoppers joined",a.in_world and b.in_world);
+    npc@ tomas=srv.npcs.by_id("tomas"),market=srv.npcs.by_id("eastgate_market");
+    check("original shops open at 8 and close at 20",game_hour(srv.tick)==8 and tomas.opens==8 and tomas.closes==20 and market.opens==8 and market.closes==20 and !tomas.shop_is_open(20));
+    srv.teleport(A,120,20,90,0);srv.teleport(B,119,20,90,0);station(tomas,122,20);station(market,126,20);pump();
+    a.use_here();pump();a.pick_menu(a.menu_name,"trade");pump();
+    check("choosing Trade from Tomas's person menu returns his stable ID and bread at 6",a.trader_fresh and a.trader_npc=="tomas" and a.trader_sells.find("bread,6")>=0);
+    tomas.opens=9;a.buy("bread","tomas");a.ask_trade();pump();
+    check("closing after the menu opened stops that purchase and sends the next opening hour",a.money==20 and purse(A)==20 and a.trader_sells.empty() and a.trader_text.find("Opens at 9:00")>=0 and said(@a,"is closed"));
+    srv.give(B,"book");b.give_item("book","tomas");pump();
+    check("closing a shop does not prevent a properly addressed gift",said(@b,"You give book to Tomas") and purse(B)==20);
+    tomas.opens=8;a.ask_trade();pump();station(tomas,134,20);station(market,122,20);a.buy("bread",a.trader_npc);pump();
+    check("buying from an old screen never switches merchants",purse(A)==20 and said(@a,"That person is no longer close enough"));
+    station(tomas,122,20);station(market,127,20);a.ask_trade();pump();a.buy("bread",a.trader_npc);pump();
+    check("an open named purchase commits purse and exact bag item together",purse(A)==14 and a.money==14 and a.carrying.find("bread,1,")>=0);
+    string temp=path(A)+".tmp";bool blocked=directory_create(temp);a.buy("bread","tomas");pump();a.ask_inventory();pump();
+    check("a failed purchase does not spend coins or give a second loaf",blocked and a.money==14 and a.carrying.find("bread,1,")>=0 and said(@a,"You were not charged"));
+    if(blocked)directory_delete(temp);
+    srv.give(A,"stone");a.sell("stone","tomas");pump();
+    check("named sale credits the authored price and saves the bag immediately",purse(A)==18 and a.money==18 and a.carrying.find("stone,1,")==-1);
+    srv.give(A,"stone");a.barter_item("stone","tomas");pump();
+    check("barter uses the selected shop and does not alter either player's money",purse(A)==18 and purse(B)==20 and a.carrying.find("juice_box,1,")>=0);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,140 @@
+#include "fixtures.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	world w;
+	build_starting_room(@w);
+
+	tlog("-- zones name the place you are standing --");
+	check("middle of the room is the bedroom", w.zone_at(4, 2, 0) == "your bedroom",
+		"[" + w.zone_at(4, 2, 0) + "]");
+	/* Nowhere is silent.
+	 *
+	 * Stepping outside a defined room used to return an empty string, so B said
+	 * nothing at all -- the silent cousin of "unknown area", and worse, because
+	 * silence is indistinguishable from the key not working.
+	 */
+	check("outside the room falls back to the map name",
+		w.zone_at(50, 50, 0) == "outside your house",
+		"[" + w.zone_at(50, 50, 0) + "]");
+	check("describe is never empty anywhere", !w.describe(50, 50, 0).empty());
+	check("nor just past the doorway", !w.describe(11, 2, 0).empty(),
+		"[" + w.describe(11, 2, 0) + "]");
+	check("a specific zone still wins over the map name",
+		w.zone_at(4, 2, 0) == "your bedroom", w.zone_at(4, 2, 0));
+	check("surface falls back too, not to silence",
+		!w.surface_at(50, 50, 0).empty(), w.surface_at(50, 50, 0));
+	tlog("");
+
+	tlog("-- proximity names the object, distance names the room --");
+	// The bed occupies tiles x 6..9, y 5..7. The tile beside it names it.
+	check("close to the bed names the bed", w.describe(5, 5, 0) == "your bed",
+		"[" + w.describe(5, 5, 0) + "]");
+	check("across the room names the bedroom", w.describe(3, 1, 0) == "your bedroom",
+		"[" + w.describe(3, 1, 0) + "]");
+	check("near the wardrobe names it", w.describe(2, 6, 0) == "a wardrobe",
+		"[" + w.describe(2, 6, 0) + "]");
+	tlog("");
+
+	tlog("-- you cannot walk through the furniture --");
+	move_result into_bed = w.try_move(5, 6, 0, 1, 0);
+	check("walking into the bed is refused", into_bed.blocked);
+	check("and you did not move", !into_bed.moved and into_bed.x == 5, "" + into_bed.x);
+	check("the blocker is named", into_bed.blocker_name == "your bed", into_bed.blocker_name);
+	check("with a material for the bump sound", into_bed.blocker_material == "couch",
+		into_bed.blocker_material);
+	// Heard from the tile that stopped you, not from the middle of the thing:
+	// a long wall bumped at one end should not sound from its centre.
+	check("heard from the tile that stopped you", into_bed.blocker_x == 6,
+		"" + into_bed.blocker_x);
+	tlog("");
+
+	tlog("-- open floor is walkable --");
+	move_result across = w.try_move(2, 2, 0, 1, 0);
+	check("stepping across open floor works", across.moved and !across.blocked);
+	check("position updated", across.x == 3, "" + across.x);
+	tlog("");
+
+	tlog("-- footsteps know the surface --");
+	check("bedroom floor is carpet", w.surface_at(4, 2, 0) == "carpet",
+		w.surface_at(4, 2, 0));
+	tlog("");
+
+	tlog("-- a tile is passable or it is not --");
+	/* THIS REPLACED A TEST OF THE OPPOSITE CLAIM.
+	 *
+	 * It used to check that a body has a radius, so that easing up to the edge
+	 * of the bed was refused even though the point had not reached it. That
+	 * clearance was the cause of nearly every door bug in the game -- it
+	 * silently took a body's width out of every opening -- and it is gone.
+	 *
+	 * What is true now is sharper and is what a player can actually predict:
+	 * the tile the bed is on cannot be stood on, and the tile beside it can.
+	 * There is no band in between where the answer depends on arithmetic.
+	 */
+	check("the tile beside the bed is walkable", w.passable(5, 6, 0));
+	check("the tile the bed is on is not", !w.passable(6, 6, 0));
+	move_result graze = w.try_move(4, 6, 0, 1, 0);
+	check("so stepping up beside it is allowed", graze.moved and graze.x == 5,
+		"stopped at " + graze.x);
+	tlog("");
+
+	tlog("-- how far ahead the way is clear: the bike's radar --");
+	/* The bed occupies x 3 to 5, y 2.5 to 4. Standing at (1, 3) and facing
+	 * east, it is two metres off; facing west there is nothing until the edge
+	 * of the room, which this fixture does not bound, so the answer is "clear".
+	 */
+	// From x 3, facing east along y 6, the bed's near face is at x 6.
+	int east = w.clear_ahead(3, 6, 0, 90);
+	check("a wall ahead is reported at its distance in tiles",
+		east == 3, "" + east);
+	check("and nothing ahead is minus one", w.clear_ahead(4, 2, 0, 180) == -1,
+		"" + w.clear_ahead(4, 2, 0, 180));
+	// Turning away from a wall clears it, which is what makes steering audible.
+	check("turning away clears it", w.clear_ahead(3, 2, 0, 0) == -1,
+		"" + w.clear_ahead(3, 2, 0, 0));
+	// Standing right against it: one tile, never zero and never negative.
+	int touching = w.clear_ahead(5, 6, 0, 90);
+	check("right up against it is one tile, not nothing",
+		touching == 1, "" + touching);
+	// The probe steps a tile at a time, and nothing in the world is thinner
+	// than a tile, so there is nothing it can pass through.
+	check("a thin solid is not tunnelled through",
+		w.clear_ahead(0.4, 1.0, 0.0, 0.0) > 0.0, "" + w.clear_ahead(0.4, 1.0, 0.0, 0.0));
+	tlog("");
+
+	tlog("-- a wall between you and a sound muffles it --");
+	/* The mass law: a wall takes the top off a sound before it takes the level
+	 * off, and how much depends on its surface mass. The server measures that
+	 * as one number from 0 to 1 and the client turns it into a filter.
+	 *
+	 * The wardrobe in this fixture is tiles x 0..1, y 6..7, and it is wood.
+	 */
+	double clear = w.blockage_between(4, 2, 0, 8, 2, 0);
+	check("nothing in the way is nothing at all", clear == 0.0, "" + clear);
+	// From the far side of the wardrobe, through it, to outside the room.
+	double through_wardrobe = w.blockage_between(4, 6, 0, -3, 6, 0);
+	check("a wall in the way is something", through_wardrobe > 0.0, "" + through_wardrobe);
+	check("but not everything, for one wardrobe", through_wardrobe < 1.0,
+		"" + through_wardrobe);
+
+	// Heavier material, more of it stopped. The bed is a couch and soft; a
+	// stone wall of the same depth must block more.
+	w.add("a stone wall", 10.0, 10.4, 0.0, 4.0, 0.0, 3.0, 10, AREA_SOLID, "stone", "carpet");
+	w.add("a curtain", 20.0, 20.4, 0.0, 4.0, 0.0, 3.0, 10, AREA_SOLID, "cloth", "carpet");
+	double stone = w.blockage_between(9.0, 1.0, 0.0, 12.0, 1.0, 0.0);
+	double curtain = w.blockage_between(19.0, 1.0, 0.0, 22.0, 1.0, 0.0);
+	check("stone blocks more than cloth", stone > curtain,
+		"stone " + stone + " vs cloth " + curtain);
+	check("and cloth still blocks something", curtain > 0.0, "" + curtain);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

@@ -1,0 +1,56 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37595;
+const string KEY="weather-play-fixture-key",PASS="Fixture7!x",A="wetfixture",B="dryfixture";
+const string CLOCK="../server/players/weather-clock.dat";
+game_server rain,snow;
+game_server@ host;
+session a,b,s;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();s.poll();wait(4);} }
+void ticks(uint64 count) { uint64 end=host.tick+count;while(host.tick<end)pump(1);pump(6); }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(50); }
+bool said(session@ stream,const string&in needle) { for(uint i=0;i<stream.notices.length();i++)if(stream.notices[i].find(needle)>=0)return true;return false; }
+bool heard(session@ stream,const string&in sound) { for(uint i=0;i<stream.heard.length();i++)if(stream.heard[i].starts_with(sound+","))return true;return false; }
+void clean() { string[] names={A,B};for(uint i=0;i<names.length();i++){string p="../server/players/"+names[i]+".plinfo";if(file_exists(p))file_delete(p);} }
+bool write_text(const string&in path,const string&in text) { file f;if(!f.open(path,"wb"))return false;uint n=f.write(text);f.close();return n==text.length(); }
+void main() {
+    string old=read_whole(CLOCK);bool had_clock=file_exists(CLOCK);
+    if(file_exists(CLOCK+".tmp") or file_exists(CLOCK+".bak") or directory_exists(CLOCK+".tmp")) {
+        check("run only against a disposable weather fixture",false);tlog("1 FAILURES");tlog_close();return;
+    }
+    clean();check("start partway through stock spring rain",write_text(CLOCK,"53280"));
+    @host=rain;check("rain server starts",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    there(A,118,24);there(B,126,4);ticks(230);a.look();b.look();pump();
+    check("outside rain wets the player while the library stays dry",a.weather_kind=="rain" and a.wetness>3.0 and b.wetness<0.05 and b.weather_roof=="roof");
+    check("wet pavement keeps ordinary walking pace",a.surface=="wetconcrete" and a.weather_walk==1.0);
+    a.move(1,0,false);ticks(25);a.ask_weather();pump();
+    check("walking into a real low spot makes a puddle step without falling",a.x==119 and a.y==24 and a.surface=="puddle" and !said(@a,"You slip") and said(@a,"standing in a puddle"));
+    there(A,118,24);there(B,123,23);double before=a.wetness;
+    a.move(1,0,true);ticks(17);
+    check("running into the same puddle trips and wets the player",a.x==119 and a.wetness>=before+13.5 and said(@a,"You slip in the puddle and fall"));
+    check("nearby second player hears the positional trip",heard(@b,"tiles/puddle/trip"));
+    a.move(1,0,true);ticks(15);check("slipping briefly knocks the player down",a.x==119 and said(@a,"You are on the ground. Wait to get up."));
+    ticks(58);a.move(1,0,false);ticks(28);
+    check("player gets up and can continue through standing water",a.x==120 and said(@a,"You get up"));
+    there(A,54,47);
+    check("authored pond water is never renamed to weather ground",host.w.is_water(a.surface));
+    there(A,126,4);a.look();pump();double wet=a.wetness;ticks(240);a.look();pump();
+    check("wet clothes dry while sheltered without ending rain outside",a.weather_roof=="roof" and a.weather_kind=="rain" and a.wetness<wet-0.07);
+    host.shutdown();check("start partway through stock winter snow",write_text(CLOCK,"810000"));
+    @host=snow;check("snow server starts",host.start(PORT+1,KEY,true));host.set_quiet();
+    s.sign_in("127.0.0.1",PORT+1,A,PASS);for(uint i=0;i<450 and !s.in_world;i++)pump(1);
+    there(A,110,19);check("cold save keeps personal wetness; outside now shows the snow surface and a slower gait",s.wetness>10.0 and s.surface=="snow" and s.weather_walk>=0.58 and s.weather_walk<0.8);
+    int initial=s.x;uint64 until=host.tick+72;while(host.tick<until){s.move(1,0,true);pump(3);}
+    check("snow really limits consecutive running steps on the server",s.x-initial>=3 and s.x-initial<=5);
+    there(A,126,4);
+    check("snow does not replace indoor flooring or impose indoor pace penalty",s.surface!="snow" and s.weather_walk==1.0 and s.weather_roof=="roof");
+    vehicle@ bike=make_vehicle("bike");vehicle_controls coast;bike.speed=8.0;double dx,dy;bike.tick(coast,1,false,dx,dy,true);
+    check("the same bike model applies a 6-metre-per-second snow cap",bike.speed==6.0 and abs(dy)+abs(dx)<=6.0*TICK_SECONDS+0.001);
+    bike.speed=8.0;bike.tick(coast,2,false,dx,dy,false);check("ordinary cycling retains its faster dry-road pace",bike.speed>7.8);
+    host.shutdown();clean();if(had_clock)check("previous clock restored",write_text(CLOCK,old));else if(file_exists(CLOCK))check("fixture clock removed",file_delete(CLOCK));
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

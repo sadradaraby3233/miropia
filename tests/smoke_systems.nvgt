@@ -1,0 +1,148 @@
+#include "../client/includes/input_modes.nvgt"
+#include "../shared/vehicle.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	output.test_mode = true;
+	input.test_mode = true;
+
+	tlog("== INPUT MODE STACK ==");
+	check("starts in gameplay", input.current == MODE_GAMEPLAY);
+	input.test_pressed = {KEY_I};
+	check("gameplay key fires in gameplay", input.pressed(MODE_GAMEPLAY, KEY_I));
+	input.push(MODE_TEXT_ENTRY);
+	check("same key blocked once chat opens", !input.pressed(MODE_GAMEPLAY, KEY_I));
+	check("text entry owns it instead", input.pressed(MODE_TEXT_ENTRY, KEY_I));
+	input.pop();
+	check("released back to gameplay", input.pressed(MODE_GAMEPLAY, KEY_I));
+	input.reset();
+	for (uint i = 0; i < 5; i++) input.pop();
+	check("gameplay is a floor, never popped away", input.current == MODE_GAMEPLAY and input.depth == 1);
+	tlog("");
+
+	tlog("-- modifiers do not leak into unmodified bindings --");
+	input.test_pressed = {KEY_1};
+	input.test_held = {KEY_LCTRL};
+	check("ctrl+1 does not fire the hand binding", !input.pressed(MODE_GAMEPLAY, KEY_1));
+	input.test_held = {};
+	check("plain 1 does", input.pressed(MODE_GAMEPLAY, KEY_1));
+	tlog("");
+
+	tlog("== A VEHICLE IS AN ENTITY WITH NUMBERS ==");
+	bicycle bk;
+	check("a bicycle is a bike", bk.kind == "bike" and bk.display_name == "a bicycle", bk.kind);
+	check("two wheels, one seat, muscle, land", bk.wheels == 2 and bk.seats == 1 and bk.propulsion == "muscle" and bk.terrain == "land");
+	check("its numbers are the tuned ones", bk.top_speed == BIKE_MAX_SPEED and bk.throw_speed == BIKE_THROW_SPEED);
+	check("the factory knows it", @make_vehicle("bike") != null and @make_vehicle("mug") == null);
+	check("it has a place", bk.within(0.0, 0.0, 0.1));
+	tlog("");
+
+	tlog("== BIKE ==");
+	bicycle b;
+	b.mount(0.0);
+	vehicle_controls bi;
+	double dx, dy;
+
+	tlog("-- pedalling is a tap with a cooldown, not a held key --");
+	bi.drive = true;
+	b.tick(bi, 0, false, dx, dy);
+	double after_one = b.speed;
+	check("one pedal gives a boost", after_one > 1.9, "" + after_one);
+	b.tick(bi, 1, false, dx, dy);
+	check("holding it does not stack boosts", b.speed <= after_one, "" + b.speed);
+	b.tick(bi, 0 + BIKE_PEDAL_COOLDOWN_TICKS, false, dx, dy);
+	check("after the cooldown it boosts again", b.speed > after_one, "" + b.speed);
+	tlog("");
+
+	tlog("-- braking bleeds speed faster than coasting --");
+	bicycle coast; coast.mount(0.0);
+	bicycle brake; brake.mount(0.0);
+	coast.speed = 10.0; brake.speed = 10.0;
+	vehicle_controls none, braking; braking.brake = true;
+	for (uint i = 0; i < 30; i++) {
+		coast.tick(none, 1000 + i, false, dx, dy);
+		brake.tick(braking, 1000 + i, false, dx, dy);
+	}
+	check("brake slower than coast", brake.speed < coast.speed, brake.speed + " vs " + coast.speed);
+	check("still coasting after half a second", coast.speed > 8.0, "" + coast.speed);
+	tlog("");
+
+	tlog("-- turning snaps to 45 when released --");
+	bicycle t; t.mount(0.0);
+	vehicle_controls turn; turn.turn_right = true;
+	for (uint i = 0; i < 10; i++) t.tick(turn, 2000 + i, false, dx, dy);
+	double mid = t.rotation;
+	check("turned off-axis while held", fmod(mid, 45.0) > 0.001, "" + mid);
+	for (uint i = 0; i < 60; i++) t.tick(none, 2100 + i, false, dx, dy);
+	double snapped = fmod(t.rotation, 45.0);
+	check("snapped to a 45 multiple", snapped < 0.001 or snapped > 44.999, "rotation " + t.rotation);
+	tlog("");
+
+	tlog("-- turning works while stopped --");
+	bicycle s; s.mount(0.0);
+	s.tick(turn, 3000, false, dx, dy);
+	check("rotated with zero speed", s.rotation != 0.0, "" + s.rotation);
+	tlog("");
+
+	tlog("-- a low-speed crash bounces back, it does not stop dead --");
+	bicycle c; c.mount(0.0);
+	c.speed = 5.0;   // below BIKE_THROW_SPEED, so you stay on
+	int ev = c.tick(none, 4000, true, dx, dy);
+	check("crash reported", (ev & VEHICLE_EVENT_CRASH) != 0);
+	check("forward speed killed", c.speed == 0.0);
+	check("thrown backwards at about half speed", c.bounce > 2.3 and c.bounce < 2.6, "" + c.bounce);
+	check("movement is backwards", dy < 0.0, "dy " + dy);
+	tlog("");
+
+	tlog("-- a hard crash throws you off; a gentle one does not --");
+	bicycle slow; slow.mount(0.0);
+	slow.speed = BIKE_THROW_SPEED - 1.0;
+	int sev = slow.tick(none, 4100, true, dx, dy);
+	check("below threshold: crash but stay on", (sev & VEHICLE_EVENT_CRASH) != 0 and (sev & VEHICLE_EVENT_THROWN) == 0);
+	check("still mounted", !slow.thrown);
+	check("and bounced back", slow.bounce > 0.0, "" + slow.bounce);
+
+	bicycle fast; fast.mount(0.0);
+	fast.speed = BIKE_MAX_SPEED;
+	int hev = fast.tick(none, 4200, true, dx, dy);
+	check("above threshold: thrown", (hev & VEHICLE_EVENT_THROWN) != 0);
+	check("thrown flag set", fast.thrown);
+	check("no bounce -- you left the bike", fast.bounce == 0.0, "" + fast.bounce);
+	check("speed zeroed", fast.speed == 0.0);
+	check("near the maximum down time at full speed", fast.down_ticks >= BIKE_DOWN_MAX_TICKS - 5 and fast.down_ticks <= BIKE_DOWN_MAX_TICKS, "" + fast.down_ticks);
+
+	bicycle at_threshold; at_threshold.mount(0.0);
+	at_threshold.speed = BIKE_THROW_SPEED + 0.5;   // clears the threshold after one tick of decay
+	at_threshold.tick(none, 4300, true, dx, dy);
+	check("a bare-threshold crash is thrown too", at_threshold.thrown);
+	check("down time scales with impact speed",
+		at_threshold.down_ticks >= BIKE_DOWN_MIN_TICKS and at_threshold.down_ticks < fast.down_ticks,
+		at_threshold.down_ticks + " vs " + fast.down_ticks);
+	tlog("");
+
+	tlog("-- tire pitch glides, never jumps --");
+	bicycle p; p.mount(0.0);
+	double start_pitch = p.pitch;
+	p.speed = BIKE_MAX_SPEED;
+	p.tick(none, 5000, false, dx, dy);
+	double jump = p.pitch - start_pitch;
+	check("one tick moves pitch only a little", jump < 0.2, "jumped " + jump);
+	for (uint i = 0; i < 120; i++) { p.speed = BIKE_MAX_SPEED; p.tick(none, 5001 + i, false, dx, dy); }
+	check("reaches top pitch eventually", p.pitch > 1.4, "" + p.pitch);
+	tlog("");
+
+	tlog("-- position broadcast is 20Hz, not 60 --");
+	int sends = 0;
+	for (uint64 i = 0; i < 60; i++) if (b.should_send(i)) sends++;
+	check("20 sends per 60 ticks", sends == 20, "" + sends);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

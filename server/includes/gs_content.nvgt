@@ -1,0 +1,232 @@
+/* Structured authored-data editing. The wire never supplies a pathname and
+ * unrelated fields and live object identities survive the edit. */
+class content_draft {
+    string kind,id,path,digest,token,next,mode,old_line;
+    int source_line;
+    uint64 expires;
+}
+
+mixin class gs_content {
+    private bool simple_content_id(const string&in id) {
+        if (id.empty() or id.length()>56) return false;
+        for (uint i=0;i<id.length();i++) {
+            string c=id.substr(i,1);
+            if (!((c>="a" and c<="z") or (c>="0" and c<="9") or c=="_" or c=="-")) return false;
+        }
+        return true;
+    }
+    private string content_trim(string text) {
+        while (text.starts_with(" ")) text=text.substr(1);
+        while (text.ends_with(" ")) text=text.substr(0,text.length()-1);
+        return text;
+    }
+    private bool content_text(const string&in text,uint limit,bool allow_blank=false) {
+        if ((!allow_blank and text.empty()) or text.length()>limit) return false;
+        for (uint i=0;i<text.length();i++) if (text.substr(i,1)<" ") return false;
+        return true;
+    }
+    private string content_authored_path(const string&in kind,const string&in id) {
+        if (kind=="rules" and id=="rules") return server_file("data/rules.json");
+        if (!simple_content_id(id)) return "";
+        if (kind=="item" and @details.get(id)!=null and items.has(id)) return server_file("items/"+id+".json");
+        if (kind=="npc") {
+            npc@ n=npcs.by_id(id);
+            if (@n!=null and @n.animal==null) return server_file("npcs/"+id+".json");
+        }
+        if (kind=="recipe" and @recipes.result_named(id)!=null) return server_file("recipes/"+id+".json");
+        return "";
+    }
+    private bool replace_authored(const string&in path,const string&in before,const string&in next) {
+        if (path.empty() or before.empty() or next.empty() or read_whole(path)!=before) return false;
+        string stage=path+".editor-tmp",backup=path+".editor-bak";
+        file f;
+        if (!f.open(stage,"wb")) return false;
+        uint bytes=f.write(next); f.close();
+        if (bytes!=next.length() or read_whole(stage)!=next or read_whole(path)!=before) { file_delete(stage); return false; }
+        if ((file_exists(backup) and !file_delete(backup)) or !file_move(path,backup)) { file_delete(stage); return false; }
+        if (read_whole(backup)!=before or !file_move(stage,path)) {
+            file_delete(stage);
+            if (!file_exists(path) and !file_move(backup,path)) log("CONTENT: could not restore previous authored file name");
+            return false;
+        }
+        if (file_exists(backup)) file_delete(backup);
+        return true;
+    }
+    private void recover_content_files() {
+        string[] kinds={"items","npcs","recipes","data"};
+        for (uint i=0;i<kinds.length();i++) {
+            string dir=content_dir(kinds[i]); if (dir.empty()) continue;
+            string[]@ files=find_files(dir+"*.json.editor-bak");
+            for (uint j=0;j<files.length();j++) {
+                if (!files[j].ends_with(".json.editor-bak")) continue;
+                string id=files[j].substr(0,files[j].length()-16);
+                if (!simple_content_id(id) or (kinds[i]=="data" and id!="rules")) continue;
+                string dest=dir+id+".json";
+                if (!file_exists(dest) and !directory_exists(dest)) file_move(dir+files[j],dest);
+            }
+        }
+    }
+    private void load_survival_rules() {
+        thirst_per_minute=5; hunger_per_minute=4;
+        string path=server_file("data/rules.json");
+        if (path.empty()) return;
+        json_object@ j=parse_json(read_whole(path));
+        if (@j==null) return;
+        string t=field_string(j,"thirst_per_minute"),h=field_string(j,"hunger_per_minute");
+        if (valid_build_number(t,0,120) and valid_build_number(h,0,120)) {
+            thirst_per_minute=parse_double(t); hunger_per_minute=parse_double(h);
+        }
+    }
+    private void content_reply(connected_player@ p,int req,const string&in phase,const string&in title,
+        const string&in first="",const string&in second="",const string&in number="",const string&in token="") {
+        json_object j;
+        j.set("action",ACT_CONTENT_REPLY); j.set("request",req); j.set("phase",phase); j.set("title",title);
+        j.set("first",first); j.set("second",second); j.set("number",number); j.set("token",token);
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private string recipe_needs_text(json_object@ j) {
+        if (!j.is_object("requires")) return "";
+        json_object@ needs=j.get_object("requires"); string[]@ ids=needs.get_keys();
+        string text;
+        for (uint i=0;i<ids.length();i++) {
+            if (!text.empty()) text+=", ";
+            text+=ids[i]+":"+field_int(needs,ids[i]);
+        }
+        return text;
+    }
+    private bool edited_needs(const string&in text,json_object&out result,string[]&out items_needed) {
+        if (!content_text(text,200)) return false;
+        string[]@ entries=text.split(",");
+        if (entries.length()==0 or entries.length()>2) return false;
+        for (uint i=0;i<entries.length();i++) {
+            string[]@ pair=entries[i].split(":");
+            if (pair.length()!=2) return false;
+            string id=content_trim(pair[0]).lower(); int n;
+            if (!simple_content_id(id) or !items.has(id) or result.exists(id) or !bounded_build_integer(content_trim(pair[1]),n) or n<1 or n>2) return false;
+            result.set(id,n);
+            for (int k=0;k<n;k++) items_needed.insert_last(id);
+        }
+        return items_needed.length()==2;
+    }
+    private bool apply_content_live(content_draft@ d,json_object@ changed) {
+        if (d.kind=="item") {
+            item_detail@ detail=details.get(d.id); if (@detail==null) return false;
+            detail.description=field_string(changed,"description"); detail.weight=field_double(changed,"weight");
+            items.rename_live(d.id,field_string(changed,"display",items.display_of(d.id)));
+            for (uint i=0;i<players.length();i++) if (players[i].playing) {
+                send_inventory(players[i]);
+                if (players[i].left_hand==d.id or players[i].right_hand==d.id) send_hands(players[i]);
+            }
+        } else if (d.kind=="npc") {
+            npc@ person=npcs.by_id(d.id); if (@person==null or @person.animal!=null) return false;
+            json_object@ lines=changed.get_object("says");
+            person.say_line("default",field_string(lines,"default"));
+            if (lines.exists("greet")) person.say_line("greet",field_string(lines,"greet"));
+            else person.lines.delete("greet");
+        } else if (d.kind=="recipe") {
+            crafting_recipe@ recipe=recipes.result_named(d.id); if (@recipe==null) return false;
+            json_object needs; string[] entries;
+            if (!edited_needs(recipe_needs_text(changed),needs,entries)) return false;
+            recipe.needs=entries; recipe.makes=field_int(changed,"makes");
+        } else if (d.kind=="rules") {
+            thirst_per_minute=field_double(changed,"thirst_per_minute"); hunger_per_minute=field_double(changed,"hunger_per_minute");
+        } else return false;
+        return true;
+    }
+    private void do_content(connected_player@ p,json_object@ request) {
+        int req=field_int(request,"request"); string op=field_string(request,"op");
+        if (op.starts_with("file_")) { do_authored_file(p,request,op,req); return; }
+        if (op=="discard") { @p.content_edit=null; return; }
+        if (!can_build_world(p)) {
+            @p.content_edit=null; content_reply(p,req,"error","The live editor requires Builder access."); return;
+        }
+        try {
+            if (op=="apply") {
+                content_draft@ d=p.content_edit;
+                if (@d==null or !d.mode.empty() or d.token.empty() or field_string(request,"token")!=d.token or clock.tick_count>=d.expires) {
+                    content_reply(p,req,"error","Open a fresh preview before applying."); return;
+                }
+                @p.content_edit=null;
+                string before=read_whole(d.path);
+                if (before.empty() or string_hash_sha256(before)!=d.digest) {
+                    content_reply(p,req,"error","The file changed after the preview. Nothing was saved."); return;
+                }
+                json_object@ changed=parse_json(d.next);
+                if (@changed==null or !replace_authored(d.path,before,d.next)) {
+                    content_reply(p,req,"error","The content could not be saved. Nothing changed in the world."); return;
+                }
+                if (!apply_content_live(d,changed)) {
+                    bool rolled=replace_authored(d.path,d.next,before);
+                    content_reply(p,req,"error",rolled?"The live update failed and the file was restored.":"The live update failed. The host must inspect the saved file."); return;
+                }
+                log("CONTENT "+p.name+" revised "+d.kind+":"+d.id);
+                content_reply(p,req,"applied","Applied to the live world and saved.");
+                return;
+            }
+            if (op=="open") {
+                @p.content_edit=null;
+                string kind=field_string(request,"kind"),id=content_trim(field_string(request,"id")).lower();
+                string path=content_authored_path(kind,id),source=read_whole(path);
+                if (path.empty() or source.empty() or source.length()>450000) { content_reply(p,req,"error","No editable authored file with that ID."); return; }
+                json_object@ doc=parse_json(source);
+                if (@doc==null or (kind=="item" and field_string(doc,"name")!=id) or (kind=="npc" and field_string(doc,"id",id)!=id)
+                    or (kind=="recipe" and field_string(doc,"recipe")!=id)) {
+                    content_reply(p,req,"error","The file does not match its authored ID."); return;
+                }
+                content_draft d;
+                d.kind=kind;d.id=id;d.path=path;d.digest=string_hash_sha256(source);d.expires=clock.tick_count+5*60*TICK_RATE;
+                @p.content_edit=@d;
+                if (kind=="item") content_reply(p,req,"open","Edit item "+id,field_string(doc,"display",items.display_of(id)),field_string(doc,"description"),field_string(doc,"weight"));
+                else if (kind=="npc") {
+                    json_object@ says=doc.is_object("says")?doc.get_object("says"):null;
+                    content_reply(p,req,"open","Edit dialogue for "+npcs.by_id(id).display_name,field_string(says,"default"),field_string(says,"greet"));
+                }
+                else if (kind=="recipe") content_reply(p,req,"open","Edit recipe "+id,recipe_needs_text(doc),"",field_string(doc,"makes","1"));
+                else content_reply(p,req,"open","Edit survival rates",field_string(doc,"thirst_per_minute"),field_string(doc,"hunger_per_minute"));
+                return;
+            }
+            content_draft@ d=p.content_edit;
+            if (op!="preview" or @d==null or !d.mode.empty() or clock.tick_count>=d.expires) { content_reply(p,req,"error","Open the editor again before making a preview."); return; }
+            d.token=""; d.next="";
+            string source=read_whole(d.path);
+            if (source.empty() or string_hash_sha256(source)!=d.digest) { content_reply(p,req,"error","The file changed after it was opened. Open it again."); return; }
+            json_object@ doc=parse_json(source);
+            if (@doc==null) { content_reply(p,req,"error","The authored object could not be checked."); return; }
+            string first=content_trim(field_string(request,"first")),second=content_trim(field_string(request,"second")),number=content_trim(field_string(request,"number"));
+            string summary;
+            if (d.kind=="rules") {
+                if (!valid_build_number(first,0,120) or !valid_build_number(second,0,120)) {
+                    content_reply(p,req,"error","Use rates from 0 to 120 per minute."); return;
+                }
+                doc.set("thirst_per_minute",parse_double(first)); doc.set("hunger_per_minute",parse_double(second));
+                summary="Thirst per minute "+first+", hunger per minute "+second+".";
+            } else if (d.kind=="item") {
+                if (!content_text(first,70) or !content_text(second,300) or !valid_build_number(number,0,200)) {
+                    content_reply(p,req,"error","Give the item a name, description and weight from 0 to 200 kilograms."); return;
+                }
+                // The bag serialization uses these as separators, not text.
+                if (first.find(",")>=0 or first.find(";")>=0 or first.find("|")>=0) { content_reply(p,req,"error","Item names cannot contain commas, semicolons or pipes."); return; }
+                doc.set("display",first); doc.set("description",second); doc.set("weight",parse_double(number));
+                summary=d.id+" will be called "+first+", "+number+" kilograms. Description: "+second;
+            } else if (d.kind=="npc") {
+                if (!content_text(first,220) or !content_text(second,120,true)) { content_reply(p,req,"error","Enter dialogue of up to 220 bytes and an optional greeting of up to 120."); return; }
+                if (!doc.is_object("says")) { json_object empty; doc.set("says",empty); }
+                json_object@ lines=doc.get_object("says");
+                lines.set("default",first);
+                if (second.empty()) lines.remove("greet"); else lines.set("greet",second);
+                summary=npcs.by_id(d.id).display_name+" says: "+first+(second.empty()?". No custom greeting.":". Greeting: "+second);
+            } else if (d.kind=="recipe") {
+                int makes; json_object needs; string[] needed;
+                if (!edited_needs(first,needs,needed) or !bounded_build_integer(number,makes) or makes<1 or makes>100) {
+                    content_reply(p,req,"error","Use two ingredient units for the two hands and a whole output count from 1 to 100."); return;
+                }
+                crafting_recipe@ other=recipes.match(needed[0],needed[1]);
+                if (@other!=null and other.result!=d.id) { content_reply(p,req,"error","That ingredient pair already makes another recipe."); return; }
+                doc.set("requires",needs); doc.set("makes",makes);
+                summary=d.id+" makes "+makes+" from "+first+".";
+            } else { content_reply(p,req,"error","That content type cannot be edited here."); return; }
+            d.next=doc.stringify()+"\n"; d.token=string_base64_encode(random_bytes(18)); d.expires=clock.tick_count+90*TICK_RATE;
+            content_reply(p,req,"confirm",summary+" This affects the running world and is saved for next time.","","","",d.token);
+        } catch { content_reply(p,req,"error","The authored content could not be opened or checked."); }
+    }
+}

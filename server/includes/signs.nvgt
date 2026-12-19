@@ -1,0 +1,68 @@
+/* signs.nvgt - words pinned to a place.
+ *
+ * A sign is an area with a message. Stand anywhere inside it, press enter, and
+ * it is read to you. That is the whole of it.
+ *
+ * The concept is lifted from SimpleFighter, whose signs are the workhorse for
+ * putting words into a map -- a notice, a direction, a warning. Ours are
+ * areas rather than tiles, because this world has no tiles, and they carry no
+ * sound theme of their own: a sign that should be findable by ear gets an
+ * `ambience` line over the same box, which the map format already has. That
+ * keeps one mechanism for "this place has a sound" instead of two.
+ *
+ * Server-side like everything else. The client never holds the text: it asks
+ * to use what is here and is told what was read, so a modified client cannot
+ * read a sign it has not walked to.
+ */
+
+class sign {
+	int index = 0;
+	string text;
+	int minx, maxx, miny, maxy, minz, maxz;
+
+	// Anywhere inside the box, not within a radius of its centre: a long sign
+	// over a shop front should be readable along its whole length.
+	bool contains(int x, int y, int z) const {
+		return x >= minx and x <= maxx and y >= miny and y <= maxy
+			and z >= minz and z <= maxz;
+	}
+
+	double get_cx() const property { return (minx + maxx) / 2.0; }
+	double get_cy() const property { return (miny + maxy) / 2.0; }
+	double get_cz() const property { return (minz + maxz) / 2.0; }
+}
+
+class sign_registry {
+	sign@[] all;
+
+	sign@ add(const string&in text, int minx, int maxx, int miny, int maxy,
+	          int minz, int maxz) {
+		sign@ s = sign();
+		s.index = int(all.length());
+		s.text = text;
+		s.minx = minx; s.maxx = maxx; s.miny = miny; s.maxy = maxy;
+		s.minz = minz; s.maxz = maxz;
+		all.insert_last(@s);
+		return s;
+	}
+
+	/* The sign the player is standing in, or null.
+	 *
+	 * Innermost wins when signs overlap -- the smallest box containing the
+	 * point. A specific notice laid inside a general one is the case that
+	 * matters, and the specific one is always the smaller.
+	 */
+	sign@ here(int x, int y, int z) {
+		sign@ best = null;
+		double best_area = 0.0;
+		for (uint i = 0; i < all.length(); i++) {
+			sign@ s = all[i];
+			if (!s.contains(x, y, z)) continue;
+			double area = (s.maxx - s.minx) * (s.maxy - s.miny);
+			if (@best == null or area < best_area) { best_area = area; @best = @s; }
+		}
+		return best;
+	}
+
+	uint get_count() const property { return all.length(); }
+}

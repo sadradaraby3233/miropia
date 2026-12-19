@@ -1,0 +1,204 @@
+/* movement.nvgt - how far a step is, which way it goes, and how often.
+ *
+ * Shared because both halves need the same answer: the server enforces the
+ * cadence, and the client repeats a held key at the same cadence so a held key
+ * and a mashed key produce the same walk.
+ *
+ * STEPPED, NOT CONTINUOUS
+ * -----------------------
+ * aidocks/03 originally specified continuous movement on the strength of the
+ * community thread's complaint about choppy tile stepping. The project author
+ * overruled that directly: a single press takes a whole step, and holding the
+ * key repeats it. That is the model Vengeance of the Mocking Jay uses
+ * (key_down gated by a move_timer that starts elapsed), and it is what the
+ * author wants openworld to feel like.
+ *
+ * ONE STEP IS ONE UNIT, AND A UNIT IS FIFTY CENTIMETRES
+ * -----------------------------------------------------
+ * A step used to be 0.75 m across a world of real-valued metres. Both halves
+ * of that are gone: positions are whole units now (see shared/units.nvgt), and
+ * a step moves exactly one of them. At the walking cadence of 250 ms that is
+ * 2 m/s, which is a brisk walk -- slower than the 3 m/s the old stride
+ * implied, and closer to what a person actually does.
+ *
+ * The important consequence is not the speed. It is that a stride is exactly
+ * one tile, so nothing in the world can be narrower than a step and be
+ * stepped over. Every doorway fudge that existed to stop that happening is
+ * gone.
+ */
+
+#include "units.nvgt"
+
+const int STEP_LENGTH = 1;                // units per step: fifty centimetres
+const uint64 WALK_STEP_TICKS = 15;        // 250ms at 60Hz -- the author's cadence
+const uint64 RUN_STEP_TICKS = 10;         // 167ms
+
+/* How far one press takes you up or down a climbable platform.
+ *
+ * One unit, the same as a step, because a stair *is* a step. A storey of six
+ * units is six presses: enough that a staircase is a journey rather than a
+ * toggle, few enough that it is not a chore.
+ */
+const int CLIMB_STEP = 1;
+
+/* A PRESS IS YOURS TO TIME. A HELD KEY IS THE GAME'S.
+ * ---------------------------------------------------
+ * Holding an arrow walks at WALK_STEP_TICKS and always will: that is the pace
+ * the author chose, and it is what walking sounds like. But a *press* is a
+ * decision, and pressing again is another one -- so the cadence does not gate
+ * presses at the walking rate. Press quickly and you move quickly, at exactly
+ * the rate you press.
+ *
+ * There is no skill gate, no rhythm to learn and no meter. The only floor is
+ * TAP_MIN_TICKS, and it is not there to slow anybody down: no hand produces
+ * twenty presses a second, so nobody will ever feel it. It is there because a
+ * modified client can claim sixty a second, and the server is the half that
+ * decides how far a body moved.
+ *
+ * A tap can only be told from a hold by the half that owns the keyboard, so
+ * the client says which it was and the server takes it as a claim about the
+ * input, never about the outcome -- the floor and the load still apply.
+ */
+const uint64 TAP_MIN_TICKS = 3;           // 50ms; twenty steps a second
+
+/* WHICH TILE IS ONE STEP IN A GIVEN DIRECTION
+ * -------------------------------------------
+ * Turns are 45 degrees, so a heading is always one of eight, and each one
+ * names a neighbouring tile. A table rather than trigonometry, because sin and
+ * cos of 45 degrees are 0.707 and a position is an integer: rounding the
+ * result would be a floating-point coordinate laundered through a cast, which
+ * is exactly what the unit grid exists to abolish.
+ *
+ * North is 0 and increases clockwise, which is what the compass readout and
+ * the facing announcements already assume.
+ */
+int heading_dx(int heading) {
+	int h = ((heading % 360) + 360) % 360;
+	if (h == 45 or h == 90 or h == 135) return 1;
+	if (h == 225 or h == 270 or h == 315) return -1;
+	return 0;
+}
+
+int heading_dy(int heading) {
+	int h = ((heading % 360) + 360) % 360;
+	if (h == 315 or h == 0 or h == 45) return 1;
+	if (h == 135 or h == 180 or h == 225) return -1;
+	return 0;
+}
+
+/* The eighth of a turn that points from here to there.
+ *
+ * Integer throughout, with no trigonometry: the answer is one of eight, and
+ * which one depends only on the signs of the two offsets and which of them
+ * dominates. A diagonal is chosen when neither axis is more than twice the
+ * other, which is the band where a diagonal really is the closest of the eight.
+ *
+ * Done this way rather than through atan2 because a heading derived from a
+ * rounded angle is a floating-point value laundered back into an integer, and
+ * the point of the grid is that no coordinate ever takes that trip.
+ */
+uint64 weather_step_cadence(uint64 ticks,double factor) {
+	return factor>=0.50 and factor<1.0?uint64(ceil(double(ticks)/factor)):ticks;
+}
+
+uint64 patient_carry_cadence(uint64 walking_ticks) {
+	uint64 max_pace=(WALK_STEP_TICKS*100+64)/65;
+	return walking_ticks>max_pace?walking_ticks:max_pace;
+}
+
+int heading_towards(int dx, int dy) {
+	if (dx == 0 and dy == 0) return 0;
+	int ax = dx < 0 ? -dx : dx;
+	int ay = dy < 0 ? -dy : dy;
+	if (ax > 0 and ay > 0 and ax * 2 > ay and ay * 2 > ax) {
+		if (dx > 0) return dy > 0 ? 45 : 135;
+		return dy > 0 ? 315 : 225;
+	}
+	if (ax > ay) return dx > 0 ? 90 : 270;
+	return dy > 0 ? 0 : 180;
+}
+
+/* The way a body is actually going, from the way it faces and the keys held.
+ *
+ * Forward and strafe arrive as -1, 0 or 1, so the eight combinations are the
+ * eight headings. Returned as an offset applied to the facing, so walking
+ * backwards while facing north goes south and strafing left goes west --
+ * which is what the arrows have always meant here.
+ */
+int heading_from(int facing, int forward, int strafe) {
+	int offset = 0;
+	if (forward > 0) offset = strafe > 0 ? 45 : (strafe < 0 ? 315 : 0);
+	else if (forward < 0) offset = strafe > 0 ? 135 : (strafe < 0 ? 225 : 180);
+	else offset = strafe > 0 ? 90 : 270;
+	return ((facing + offset) % 360 + 360) % 360;
+}
+
+// The world grid is integral. Quantize facing to the nearest eighth turn
+// before taking a stride, rather than narrowing sin/cos to zero.
+int stride_heading(double facing, double forward, double strafe) {
+	int rounded = int(floor(facing / 45.0 + 0.5)) * 45;
+	return heading_from(rounded, forward > 0 ? 1 : (forward < 0 ? -1 : 0),
+	                    strafe > 0 ? 1 : (strafe < 0 ? -1 : 0));
+}
+
+uint64 stride_ticks(uint64 base, int course) {
+	if (heading_dx(course) == 0 or heading_dy(course) == 0) return base;
+	return uint64(ceil(double(base) * sqrt(2.0)));
+}
+
+/* The wall bump shares the step cadence.
+ *
+ * A blocked step costs the same time as a taken one, so walking into a wall
+ * sounds like walking -- one bump per step interval -- rather than the buzz of
+ * one bump per iteration, which is what an ungated bump sounded like.
+ */
+uint64 step_cadence_ticks(bool running) {
+	return running ? RUN_STEP_TICKS : WALK_STEP_TICKS;
+}
+
+/* WHAT YOUR HANDS ARE FULL OF SLOWS YOU DOWN
+ * ------------------------------------------
+ * Every item file already carried a weight in kilograms and nothing read it.
+ * Now the two hands do: past a few kilos you take longer over each step, and
+ * the pace you hear is the whole of the effect. There is no separate sound for
+ * being burdened, because a slower footstep already is one.
+ *
+ * The free allowance is set so that the things you carry in a hand to use them
+ * -- a pot, a pan, a bottle, a knife, a loaf -- cost nothing. Fetching a pot to
+ * the stove should not be a chore. What it bites on is the things you are
+ * moving rather than using: a crate at four kilos, a bicycle at twelve.
+ *
+ * WHY THE BAG IS EXEMPT, AND THAT IS DELIBERATE
+ * ---------------------------------------------
+ * Only the hands count. The bag already holds a bicycle without comment
+ * (aidocks/03: everything goes in, and a pickup cannot fail), and that
+ * abstraction is load-bearing -- it is what makes one destination for
+ * everything the rule you can hold in your head. Weighing the bag as well
+ * would quietly undo it and turn every gathering trip into arithmetic. Hands
+ * are the half of carrying that is physical, so hands are the half that
+ * weighs.
+ *
+ * Additive rather than a multiplier, so it composes sensibly with the two
+ * paces and with a broken leg: a bicycle costs the same eighteen ticks a step
+ * whether you are walking, running or limping, which keeps running with a load
+ * faster than walking with one.
+ *
+ * Kilograms, always, whatever the player has asked to be told. What a thing
+ * weighs is a fact about the thing; pounds are a way of saying it, and the
+ * conversion belongs where it is said and nowhere near the physics.
+ */
+const double CARRY_FREE_KG = 3.0;          // carried in the hands for nothing
+const double CARRY_TICKS_PER_KG = 2.0;     // added to the step, per kilo over
+const double CARRY_MAX_EXTRA_TICKS = 30.0; // half a second; a load, never a stop
+
+// How many ticks this much weight in the hands adds to a step.
+uint64 carry_extra_ticks(double kg) {
+	if (kg <= CARRY_FREE_KG) return 0;
+	double extra = (kg - CARRY_FREE_KG) * CARRY_TICKS_PER_KG;
+	if (extra > CARRY_MAX_EXTRA_TICKS) extra = CARRY_MAX_EXTRA_TICKS;
+	// floor(x + 0.5): round() takes a precision argument and is not a drop-in.
+	return uint64(floor(extra + 0.5));
+}
+
+// Whether this much in the hands is enough to be felt.
+bool carrying_heavy(double kg) { return kg > CARRY_FREE_KG; }

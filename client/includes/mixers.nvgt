@@ -1,0 +1,92 @@
+/* mixers.nvgt - one volume control per category.
+ *
+ * Every category mixer is a child of master, so the master slider moves
+ * everything without touching the others' relative balance.
+ *
+ * Call sites never choose a mixer. The category is derived from the logical
+ * sound name -- "ui/menuclick" is interface, "ambiences/wind" is ambience --
+ * so a new sound lands in the right group by being named correctly, and there
+ * is no second place to keep in step.
+ *
+ * See aidocks/01-audio-output.md, section 6.
+ */
+
+#include "settings_store.nvgt"
+
+class mixer_bank {
+	mixer master;
+	/* Everything that happens *in the world*, as opposed to everything you
+	 * hear.
+	 *
+	 *     master -- world -- sfx
+	 *            |        \- ambience
+	 *            |- music
+	 *            \- ui
+	 *
+	 * It exists so that something can be done to the world without being done
+	 * to the interface. Muffling the world as you black out is right; muffling
+	 * the menu that tells you what happened is not, and a menu you cannot hear
+	 * properly is a menu you cannot use. Music sits outside for the same
+	 * reason -- it is not in the room with you.
+	 *
+	 * Its effects chain is where world_filter.nvgt lives, and where a zone's
+	 * reverb will live.
+	 */
+	mixer world;
+	mixer sfx;
+	mixer ambience;
+	mixer music;
+	mixer ui;
+	private bool ready = false;
+
+	void init() {
+		world.set_mixer(master);
+		sfx.set_mixer(world);
+		ambience.set_mixer(world);
+		music.set_mixer(master);
+		ui.set_mixer(master);
+		/* sound_default_mixer is deliberately NOT set.
+		 *
+		 * With it set, a sound created by script adopts that mixer without
+		 * taking a reference, and the first set_mixer() to a different one
+		 * releases it -- so every pooled sound routed to the ui or ambience
+		 * mixer decremented the sfx mixer's count until the engine freed it
+		 * under us. Weeks of "random" heap corruption, reproduced in one line
+		 * (tests: pool + default mixer + a different mixer = system exception).
+		 * Every sound this game plays names its mixer through route() instead.
+		 */
+		ready = true;
+	}
+
+	bool get_active() const property { return ready; }
+
+	void apply(settings_store@ cfg) {
+		if (!ready) return;
+		master.volume = float(cfg.volume_master);
+		sfx.volume = float(cfg.volume_sfx);
+		ambience.volume = float(cfg.volume_ambience);
+		music.volume = float(cfg.volume_music);
+		ui.volume = float(cfg.volume_ui);
+		// Speech does not go through a mixer -- it is spoken by the screen
+		// reader or by tts_voice, neither of which is part of the sound graph.
+		// The speech slider therefore drives the TTS volume directly, and has
+		// no effect at all when a screen reader is in use, which is correct:
+		// that volume belongs to the screen reader's own settings.
+		tts.set_volume(float(cfg.volume_speech + 100.0));   // tts range is 0..100
+	}
+
+	/* Which mixer a logical sound name belongs to.
+	 *
+	 * Prefix matching is deliberate and safe here, unlike variant grouping:
+	 * these are whole path segments ending in a slash, so "ui/" cannot swallow
+	 * "uicorn/anything".
+	 */
+	mixer@ route(const string&in logical) {
+		if (logical.starts_with("ui/")) return ui;
+		if (logical.starts_with("ambiences/")) return ambience;
+		if (logical.starts_with("music/")) return music;
+		return sfx;
+	}
+}
+
+mixer_bank mixers;

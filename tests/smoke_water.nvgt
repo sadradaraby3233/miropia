@@ -1,0 +1,193 @@
+// Space uses the selected hand, and the item decides what that means. Water:
+// drink from the ground, fill what you hold, sip from what you filled, and
+// boil it over heat. What you can carry falls out of the vessels you have.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37529;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+// How many of a kind the bag reports.
+int carried(session@ a, const string&in kind) {
+	if (a.carrying.empty()) return 0;
+	string[]@ entries = a.carrying.split(";");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() >= 2 and f[0] == kind) return parse_int(f[1]);
+	}
+	return 0;
+}
+void into_hand(session@ a, int hand, const string&in kind) {
+	a.use_hand(hand, kind);
+	pump(@a, 12);
+}
+
+void main() {
+	string acct = "../server/players/drinker.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "drinker", "Hunter2!x", "d@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== WATER IS A PROPERTY OF THE GROUND ==");
+	// A table in the code, like the gatherables: water is water wherever it is.
+	check("shallow water counts", srv.w.is_water("shallow"));
+	check("a spring counts", srv.w.is_water("spring"));
+	// Wet is not the same as potable, and the difference will matter.
+	check("a swamp does not", !srv.w.is_water("swamp"));
+	check("concrete does not", !srv.w.is_water("concrete"));
+	tlog("");
+
+	tlog("== EMPTY HANDS AT THE WATER: YOU DRINK ==");
+	// The pond the map lays out, past the mud.
+	srv.teleport("drinker", 54, 46);   // the pond
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("you drink from it", any_notice(@a, "cup your hands"), last_notice(@a));
+	// Nothing is carried off, because there is nothing to carry it in.
+	check("and carry none away", carried(@a, "water") == 0, "" + carried(@a, "water"));
+	tlog("");
+
+	tlog("== A VESSEL FILLS INSTEAD ==");
+	srv.give("drinker", "pot", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "pot");
+	check("holding a pot", a.left_hand == "pot", "[" + a.left_hand + "]");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("it fills", any_notice(@a, "you fill"), last_notice(@a));
+	// A pot holds ten, and that is where the ceiling comes from.
+	check("to ten", carried(@a, "water") == 10, "" + carried(@a, "water"));
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("filling a full one says so", any_notice(@a, "already full"), last_notice(@a));
+	tlog("");
+
+	tlog("== CAPACITY COMES FROM THE VESSELS ==");
+	// A second pot doubles it, with nothing anywhere keeping a total.
+	srv.give("drinker", "pot", 1);
+	a.ask_inventory(); pump(@a, 12);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("two pots hold twenty", carried(@a, "water") == 20, "" + carried(@a, "water"));
+	tlog("");
+
+	tlog("== AWAY FROM THE WATER, THE POT IS DRUNK FROM ==");
+	srv.teleport("drinker", 4, 2);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("you drink from it", any_notice(@a, "you drink"), last_notice(@a));
+	check("one mouthful gone", carried(@a, "water") == 19, "" + carried(@a, "water"));
+	tlog("");
+
+	tlog("== BOILING ==");
+	// The stove outside the back door. Water in a held pot over heat boils.
+	srv.teleport("drinker", 13, 14);   // the stove
+	a.notices.resize(0);
+	pump_ticks(@a, 30);
+	check("it starts to steam", any_notice(@a, "steam"), last_notice(@a));
+	a.notices.resize(0);
+	pump_ticks(@a, 620);
+	check("and becomes boiled water", carried(@a, "boiled_water") > 0,
+		"" + carried(@a, "boiled_water"));
+	check("with none left unboiled", carried(@a, "water") == 0, "" + carried(@a, "water"));
+	tlog("");
+
+	tlog("== A BOTTLE HOLDS ITS OWN KIND ==");
+	/* A pot takes plain water and a bottle takes stored water, so what you
+	 * end up with is a property of the vessel rather than of the pond.
+	 */
+	a.use_hand(0, ""); pump(@a, 12);
+	srv.give("drinker", "water_bottle", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "water_bottle");
+	a.notices.resize(0);
+	// Sealed: it has to be opened before it is any use, and that is T's job.
+	a.interact(); pump(@a);
+	check("opening it gives three things", any_notice(@a, "you open"), last_notice(@a));
+	check("the bottle is now open", a.left_hand == "opened_water_bottle",
+		"[" + a.left_hand + "]");
+	check("fifty mouthfuls", carried(@a, "stored_water") == 50,
+		"" + carried(@a, "stored_water"));
+	check("and a cap", carried(@a, "cap") == 1, "" + carried(@a, "cap"));
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("space drinks from it", any_notice(@a, "you drink"), last_notice(@a));
+	check("one mouthful gone", carried(@a, "stored_water") == 49,
+		"" + carried(@a, "stored_water"));
+	tlog("");
+
+	tlog("== THE ITEM DECIDES WHAT SPACE DOES ==");
+	a.use_hand(0, ""); pump(@a, 12);
+	srv.give("drinker", "tuna_can", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "tuna_can");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("something edible is eaten", any_notice(@a, "you eat"), last_notice(@a));
+	check("and is gone from the hand", a.left_hand.empty(), "[" + a.left_hand + "]");
+
+	srv.give("drinker", "knife", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "knife");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("a knife is swung", any_notice(@a, "you swing"), last_notice(@a));
+	check("and stays in the hand", a.left_hand == "knife", "[" + a.left_hand + "]");
+
+	// A thing with no use of its own says so rather than doing nothing.
+	a.use_hand(0, ""); pump(@a, 12);
+	srv.give("drinker", "stone", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "stone");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("a stone says there is nothing to do with it",
+		any_notice(@a, "nothing to do with"), last_notice(@a));
+	tlog("");
+
+	tlog("== EMPTY HANDS ON DRY GROUND STILL DIG ==");
+	a.use_hand(0, ""); pump(@a, 12);
+	srv.teleport("drinker", 24, 20);   // the dirt patch
+	pump(@a, 6);
+	a.ask_inventory(); pump(@a, 20);
+	int dirt_before = carried(@a, "dirt");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	a.ask_inventory(); pump(@a, 20);
+	// Asserted on the dirt, not on words: taking something says nothing now.
+	check("gathering still works", carried(@a, "dirt") == dirt_before + 1,
+		dirt_before + " -> " + carried(@a, "dirt"));
+	tlog("");
+
+	a.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

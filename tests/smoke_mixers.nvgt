@@ -1,0 +1,70 @@
+#include "../client/includes/mixers.nvgt"
+#include "../client/includes/player.nvgt"
+#include "../client/includes/sounds.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	mixers.init();
+	check("bank initialised", mixers.active);
+	check("the default mixer stays unset (setting it corrupts the heap; see mixers.nvgt)", @sound_default_mixer == null);
+	tlog("");
+
+	tlog("-- routing comes from the logical name --");
+	check("ui/menuclick to the interface mixer", @mixers.route("ui/menuclick") is @mixers.ui);
+	check("ambiences/wind to ambience", @mixers.route("ambiences/wind") is @mixers.ambience);
+	check("music/menu to music", @mixers.route("music/menu") is @mixers.music);
+	check("tiles/carpet to effects", @mixers.route("tiles/carpet") is @mixers.sfx);
+	check("walls/metal to effects", @mixers.route("walls/metal") is @mixers.sfx);
+	check("vehicles/bike/pedal to effects", @mixers.route("vehicles/bike/pedal") is @mixers.sfx);
+	tlog("");
+
+	tlog("-- volumes follow the settings --");
+	settings_store cfg;
+	cfg.volume_master = -5;
+	cfg.volume_music = -40;
+	cfg.volume_ambience = -22;
+	cfg.volume_ui = -3;
+	mixers.apply(@cfg);
+	check("master applied", mixers.master.volume > -5.1 and mixers.master.volume < -4.9,
+		"" + mixers.master.volume);
+	check("music applied", mixers.music.volume > -40.1 and mixers.music.volume < -39.9,
+		"" + mixers.music.volume);
+	check("ambience applied", mixers.ambience.volume > -22.1 and mixers.ambience.volume < -21.9,
+		"" + mixers.ambience.volume);
+	check("categories are independent of each other",
+		mixers.music.volume != mixers.ambience.volume);
+	tlog("");
+
+	tlog("-- player beacons --");
+	client_player p;
+	tlog("");
+	check("silent when the setting is off", !p.beacon_due(100, 90, false));
+	check("still silent later when off", !p.beacon_due(1000, 90, false));
+	check("fires once turned on", p.beacon_due(1000, 90, true));
+	check("does not fire again immediately", !p.beacon_due(1010, 90, true));
+	check("nor part way through the interval", !p.beacon_due(1089, 90, true));
+	check("fires again after the interval", p.beacon_due(1090, 90, true));
+	int sweeps = 0;
+	for (uint64 t = 2000; t < 2600; t++) if (p.beacon_due(t, 90, true)) sweeps++;
+	check("about one sweep per 90 ticks over 600", sweeps >= 6 and sweeps <= 8, "" + sweeps);
+	p.reset_beacon();
+	check("reset makes the next one due", p.beacon_due(3000, 90, true));
+	tlog("");
+
+	tlog("-- the beacon sound exists and is routed --");
+	sound_library lib;
+	lib.scan("../client/sounds/");
+	check("ui/tracking resolves", !lib.resolve("ui/tracking").empty(),
+		lib.resolve("ui/tracking"));
+	check("and routes to the interface mixer", @mixers.route("ui/tracking") is @mixers.ui);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

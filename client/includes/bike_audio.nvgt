@@ -1,0 +1,159 @@
+/* bike_audio.nvgt - what riding sounds like.
+ *
+ * Any vehicle: the sounds come from the vehicle's folder and the pitch curve
+ * from its top speed, both told to us by the server.
+ *
+ * Fed each iteration from the session: whether we are on the bike, how fast,
+ * whether a stroke is driving the wheel, and a mask of what just happened.
+ * Decides nothing about the ride -- the server did that -- and turns it into
+ * a movement loop pitched by speed, a coast loop over the top when
+ * freewheeling, and one-shots for pedal, brake and crash.
+ *
+ * ONE MOVEMENT LOOP, NOT ONE PER SURFACE
+ * --------------------------------------
+ * There used to be a tire loop per surface -- tires_gravel, tires_mud and so
+ * on -- swapped as the ground changed. They are gone. `bikemove` is the sound
+ * of the bike being in motion, the way an engine is: one loop, running
+ * whenever the wheels are turning, and nothing to do with what is underneath.
+ * What the ground is is announced by `changetile` at the moment you cross onto
+ * it, which is the thing you actually need to know, and once rather than
+ * continuously.
+ *
+ * The pitch glides toward its target rather than jumping, per the original:
+ * a pitch that steps on every speed change is the tell that a vehicle is
+ * faked. Pitch is a percentage here, as the engine's sound_play takes it.
+ *
+ * THE RADAR
+ * ---------
+ * A rider going flat out covers fifteen metres a second, and a wall you only
+ * learn about by hitting it is a wall you were never given the chance to
+ * avoid. So while you are moving, a tone repeats -- slowly when the way ahead
+ * is long, faster and louder and higher as it closes -- and stops the moment
+ * nothing is in front of you. It is the one instrument on the bike, so it is
+ * heard as a device rather than as a thing in the world: not positioned,
+ * because what it is telling you about is always straight ahead.
+ *
+ * The distance comes from the server with the rest of the ride state. The
+ * client holds no copy of the map's walls, and this is not a number to let a
+ * client invent.
+ */
+
+#include "world_audio.nvgt"
+#include "../../shared/vehicle.nvgt"
+
+/* How loud the movement loop sits, from just rolling to flat out.
+ *
+ * The quiet end is nowhere near silence on purpose. It used to be -30 dB,
+ * which is inaudible, so freewheeling to a halt left only the coast loop and
+ * the bike seemed to stop being a bike. If the wheels are turning you hear
+ * them.
+ */
+const double BIKE_MOVE_QUIET = -16.0;
+const double BIKE_MOVE_LOUD = -4.0;
+const double BIKE_AUDIO_PITCH_GLIDE = 0.12;   // per iteration, toward target
+
+/* The radar, in ticks between tones and decibels.
+ *
+ * Slowest is a little over half a second, which reads as "something is there";
+ * fastest is six a second, which reads as "brake". Both ends were chosen to be
+ * tellable apart without counting.
+ */
+const uint64 RADAR_SLOWEST_TICKS = 40;
+const uint64 RADAR_FASTEST_TICKS = 10;
+const double RADAR_QUIET = -22.0;
+const double RADAR_LOUD = -6.0;
+const double RADAR_LOW_PITCH = 85.0;
+const double RADAR_HIGH_PITCH = 130.0;
+
+class bike_audio {
+	private int move_loop = -1;
+	private int coast = -1;
+	private bool on = false;
+	private double pitch = 0.0;
+	private string surface = "";
+	// The radar: how fast we were going when last told, and the tick the next
+	// tone is due on. Zero means "due now", which is what makes the first one
+	// sound the instant a wall comes into range.
+	private double speed_now = 0.0;
+	private uint64 next_ping = 0;
+
+	bool get_playing() const property { return on; }
+	double get_current_pitch() const property { return pitch; }
+
+	private string folder = "vehicles/bike";
+
+	void update(bool riding, double speed, bool pedalling, int events,
+	            const string&in surf = "concrete", const string&in kind = "bike",
+	            double top_speed = BIKE_MAX_SPEED,bool airborne=false) {
+		folder = "vehicles/" + (kind.empty() ? "bike" : kind);
+		if (riding and !on) {
+			on = true;
+			pitch = 0.7;
+			surface = surf;
+			audio.play_own(folder + "/draw");
+		} else if (on and !airborne and surf != surface) {
+			// Crossing onto other ground. Said once, at the moment it happens,
+			// rather than by a loop that sounds different from then on.
+			surface = surf;
+			audio.play_own(folder + "/changetile", -6.0);
+		}
+		if ((events & VEHICLE_EVENT_DRIVE) != 0) audio.play_own(folder + "/pedal");
+		if ((events & VEHICLE_EVENT_BRAKE) != 0) audio.play_own(folder + "/brake");
+		if ((events & VEHICLE_EVENT_CRASH) != 0) audio.play_own(folder + "/crash");
+		if (!riding and on) { stop(); return; }
+		if (!on) return;
+
+		speed_now=airborne?0.0:speed;
+		double target = 0.7 + (speed / top_speed) * 0.8;
+		pitch += (target - pitch) * BIKE_AUDIO_PITCH_GLIDE;
+
+		/* The bike is in motion, or it is not. The loop exists only while the
+		 * wheels are turning, so a bike stopped at the kerb is silent rather
+		 * than idling.
+		 */
+		bool moving=!airborne and speed>VEHICLE_MIN_SPEED;
+		double loudness = BIKE_MOVE_QUIET
+			+ (speed / top_speed) * (BIKE_MOVE_LOUD - BIKE_MOVE_QUIET);
+		if (moving and move_loop < 0)
+			move_loop = audio.loop_here(folder + "/bikemove", loudness, pitch * 100.0);
+		else if (!moving and move_loop >= 0) { audio.stop(move_loop); move_loop = -1; }
+		if (move_loop >= 0) audio.set_loop(move_loop, loudness, pitch * 100.0);
+
+		// Freewheeling is heard *over* the movement, not instead of it: the
+		// wheels are still turning, there is just nothing driving them.
+		bool want_coast = moving and !pedalling;
+		if (want_coast and coast < 0) coast = audio.loop_here(folder + "/coast", -12.0);
+		else if (!want_coast and coast >= 0) { audio.stop(coast); coast = -1; }
+	}
+
+	/* The wall ahead, as a tone that quickens.
+	 *
+	 * `clear` is metres to whatever is in front, or -1 for nothing in range.
+	 * Silent when standing still: a radar that pings while you are stopped
+	 * beside a wall is telling you something you already know, over and over.
+	 */
+	void radar(bool riding, double clear, uint64 tick) {
+		if (!riding or clear < 0.0 or speed_now <= VEHICLE_MIN_SPEED) {
+			next_ping = 0;
+			return;
+		}
+		double share = clear / RADAR_RANGE;      // 1 at the far edge, 0 at the wall
+		if (share > 1.0) share = 1.0;
+		if (share < 0.0) share = 0.0;
+		if (next_ping != 0 and tick < next_ping) return;
+		next_ping = tick + uint64(double(RADAR_FASTEST_TICKS)
+			+ share * double(RADAR_SLOWEST_TICKS - RADAR_FASTEST_TICKS));
+		double closeness = 1.0 - share;
+		audio.play_ui("ui/radar_wall",
+			RADAR_QUIET + closeness * (RADAR_LOUD - RADAR_QUIET), 0.0,
+			RADAR_LOW_PITCH + closeness * (RADAR_HIGH_PITCH - RADAR_LOW_PITCH));
+	}
+
+	void stop() {
+		on = false;
+		speed_now = 0.0;
+		next_ping = 0;
+		audio.stop(move_loop); move_loop = -1;
+		audio.stop(coast); coast = -1;
+	}
+}

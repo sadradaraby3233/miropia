@@ -1,0 +1,33 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37620;
+const string A="rideralpha",B="riderbravo",PASS="Fixture7!x";
+game_server srv;session a,b;int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);}
+void ticks(uint count){uint64 end=srv.tick+count;while(srv.tick<end)pump();}
+void clean(){string[] n={A,B};for(uint i=0;i<n.length();i++){string path="../server/players/"+n[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+bool heard(session@ s,const string&in cue){for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(cue+","))return true;return false;}
+void start_in_saddle(int x,int y,double heading){srv.teleport(A,x,y,heading,0);ticks(8);a.sit();ticks(8);a.mount();ticks(8);}
+void pedal(uint strokes){for(uint i=0;i<strokes;i++){a.ride(true,false,false,false);ticks(22);}}
+void settle_brake(){for(uint i=0;i<8;i++){a.ride(false,true,false,false);ticks(8);}a.ride(false,false,false,false);ticks(8);}
+void main(){
+    clean();check("server starts",srv.start(PORT,"rider-contact-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two players enter",a.in_world and b.in_world);
+    srv.give(A,"bike");a.use_hand(0,"bike");ticks(10);start_in_saddle(62,42,90);check("mounted with the bike out of the hand",a.riding and a.left_hand.empty());
+    srv.w.add_solid_ref("bike stop wall",68,68,51,53,0,5,"brick");
+    srv.teleport(B,66,54,0,0);ticks(9);pedal(3);
+    check("fixture approaches below throw speed but fast enough to rebound",a.bike_speed>4.5 and a.bike_speed<8.0);
+    srv.teleport(A,67,52,90,0);a.bike_events=0;ticks(33);
+    check("a square low-speed crash stays mounted and really rebounds backward",a.riding and a.x<67 and (a.bike_events&VEHICLE_EVENT_CRASH)!=0 and (a.bike_events&VEHICLE_EVENT_THROWN)==0);
+    check("a witness hears contact from the wall, not a private rider notification",heard(@b,"walls/brick"));
+    a.dismount();ticks(16);
+    srv.w.add_solid_ref("bike guide wall",70,70,47,59,0,5,"wood");
+    start_in_saddle(69,48,45);a.bike_events=0;pedal(3);
+    check("a diagonal graze continues along a clear wall tangent without a crash",a.riding and a.x==69 and a.y>50 and (a.bike_events&VEHICLE_EVENT_CRASH)==0 and a.health==HEALTH_MAX);
+    settle_brake();a.dismount();ticks(16);
+    srv.teleport(B,65,45,0,0);start_in_saddle(62,45,90);a.bike_events=0;pedal(2);ticks(65);
+    check("a bicycle does not pass through a live player or injure them on an ordinary collision",a.riding and a.x<65 and b.x==65 and (a.bike_events&VEHICLE_EVENT_CRASH)!=0 and b.health==HEALTH_MAX);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

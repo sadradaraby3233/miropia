@@ -1,0 +1,749 @@
+/* mapfile.nvgt - reading a map from text.
+ *
+ * One statement per line, space separated, verb first, and never split across
+ * two lines. Everything with a shape in the world is written the same way:
+ *
+ *     verb  x1 y1 x2 y2  z1 z2  [what it is made of]  [name...]
+ *
+ * The footprint first -- two opposite corners of it -- and then how far up it
+ * goes. Every number is a whole count of 50 cm units; there are no fractional
+ * coordinates anywhere in a map. Either corner may come first and either end
+ * of the height may, because they are sorted here: an author marking two
+ * corners walks them in whatever order the room suggests, and so does the
+ * builder.
+ *
+ * The two x and y values are together because that is the shape a person holds
+ * in their head -- a room is a floor you can walk, and how tall it is comes
+ * after. Reading a line aloud, which is how a map gets checked in a game with
+ * nothing to look at, "three four to nine eight, one to six" is a sentence you
+ * can follow.
+ *
+ * EVERY MAP BEGINS WITH ITS GENERAL ZONE
+ * --------------------------------------
+ *     general <surface> <name...>
+ *
+ * What this place is called and what the ground is made of, everywhere that
+ * nothing more specific says otherwise. It goes at the top, it is not
+ * optional, and it is the bottom of the hierarchy rather than a fallback for
+ * when something went wrong: standing anywhere at all has an answer.
+ *
+ * It is also what stops ordinary floor being reported as a doorway. A doorway
+ * is announced only where a door was actually declared and only over that
+ * door's own tiles; everywhere else in a room without a local zone, the answer
+ * is the general zone -- "your bedroom" -- and not a threshold.
+ *
+ *     tile       x1 y1 x2 y2 z1 z2 surface [name]
+ *     zone       x1 y1 x2 y2 z1 z2 surface name...
+ *     wall       x1 y1 x2 y2 z1 z2 material [name]
+ *     door       x1 y1 x2 y2 z1 z2 material name...
+ *     doorway    x1 y1 x2 y2 z1 z2 name...
+ *     ambience   x1 y1 x2 y2 z1 z2 sound [volume]
+ *     music_zone x1 y1 x2 y2 z1 z2 track [volume] [pitch]
+ *     heat       x1 y1 x2 y2 z1 z2 name...
+ *     shower     x1 y1 x2 y2 z1 z2 name...
+ *     platform   x1 y1 x2 y2 z1 z2 surface name...  -- a floor, or a stair
+ *     sign       x1 y1 x2 y2 z1 z2 text...
+ *
+ * And the few that are not boxes:
+ *
+ *     general <surface> <name...>   -- required, and first
+ *     bounds  maxx maxy maxz
+ *     spawn   x y z [facing]
+ *     item    kind x y z
+ *     music   track [volume] [pitch]
+ *
+ * A hash starts a comment to the end of the line, and blank lines are ignored.
+ *
+ * WHY CORNERS RATHER THAN RANGES
+ * ------------------------------
+ * This used to read minx maxx miny maxy minz maxz -- all the x values, then all
+ * the y values. It is the order the engine wants and the wrong order for a
+ * person: nobody thinks of a room as two x values, they think of it as this
+ * corner over to that corner. Reading a line aloud, which is how a map is
+ * checked in a game with nothing to look at, the corner form is the one you can
+ * follow.
+ *
+ * Content is data rather than script, per aidocks/03 section 9: a shopkeeper
+ * should not be a code change.
+ *
+ * Nothing here trusts the file. A malformed line is reported and skipped rather
+ * than throwing, so one bad line in a large map costs that line and not the
+ * world.
+ *
+ * A map that parses is not the same as a map that can be walked, so the load
+ * also probes every zone and every door and reports the ones a body does not
+ * fit in. See check_the_map_can_be_walked.
+ */
+
+#include "world.nvgt"
+#include "doors.nvgt"
+#include "signs.nvgt"
+// STEP_LENGTH: the walkability check probes a stride apart, because that is
+// the resolution a body actually moves at.
+#include "../../shared/movement.nvgt"
+#include "../../shared/units.nvgt"
+
+/* Two opposite corners of a box, in whichever order they were written.
+ *
+ * Sorted on the way in, so a statement can name the corner nearest the author
+ * first. That is how somebody walking a room marks it and how the builder
+ * records it, and requiring min before max made every hand-written line a
+ * chance to silently invert a wall.
+ */
+class map_box {
+	int minx, maxx, miny, maxy, minz, maxz;
+
+	void set(int x1, int y1, int z1, int x2, int y2, int z2) {
+		minx = x1 < x2 ? x1 : x2;  maxx = x1 < x2 ? x2 : x1;
+		miny = y1 < y2 ? y1 : y2;  maxy = y1 < y2 ? y2 : y1;
+		minz = z1 < z2 ? z1 : z2;  maxz = z1 < z2 ? z2 : z1;
+	}
+
+	/* Every box statement reads the same six words, so it is read once.
+	 *
+	 * parse_int, not parse_double: a coordinate is a whole number of units and
+	 * a map that writes 2.5 has said something the world cannot represent. It
+	 * truncates rather than throwing, which is the same forgiveness every
+	 * other malformed field gets.
+	 */
+	void read(const string[]@ words) {
+		// x1 y1 x2 y2 z1 z2: the footprint first, then how tall it is.
+		set(parse_int(words[1]), parse_int(words[2]), parse_int(words[5]),
+		    parse_int(words[3]), parse_int(words[4]), parse_int(words[6]));
+	}
+
+	// How many tiles across, along each axis. Inclusive, because an area from
+	// 3 to 5 is three tiles.
+	int get_span_x() const property { return maxx - minx + 1; }
+	int get_span_y() const property { return maxy - miny + 1; }
+}
+
+// The words a box statement needs before whatever follows the corners.
+const uint BOX_WORDS = 7;
+
+class map_load_result {
+	bool ok = true;
+	uint lines_read = 0;
+	uint statements = 0;
+	string[] problems;      // "line 12: ..." -- every one, not just the first
+	int spawn_x = 4, spawn_y = 2, spawn_z = 0, spawn_facing = 0;
+}
+
+/* Split a line on runs of whitespace, dropping a trailing comment.
+ *
+ * Control characters are treated as separators too, so a file written on
+ * Windows needs no special handling.
+ */
+string[]@ split_statement(const string&in line) {
+	string[] words;
+	string word;
+	for (uint i = 0; i < line.length(); i++) {
+		string c = line.substr(i, 1);
+		if (c == "#") break;                 // comment to end of line
+		if (c <= " ") {
+			if (!word.empty()) { words.insert_last(word); word = ""; }
+			continue;
+		}
+		word += c;
+	}
+	if (!word.empty()) words.insert_last(word);
+	return words;
+}
+
+class ambience_decl {
+	int minx, maxx, miny, maxy, minz, maxz;
+	string logical;
+	double volume = 0.0;
+}
+
+/* A stretch of the map with a track of its own.
+ *
+ * Music is not an ambience and does not want the ambience machinery: an
+ * ambience is a sound in a place, heard from its nearest edge when you are
+ * outside it, and music has no place at all. It is either playing or it is
+ * not, and which one is playing depends on where you are standing.
+ */
+class music_decl {
+	int minx, maxx, miny, maxy, minz, maxz;
+	string logical;
+	double volume = 0.0;
+	double pitch = 100.0;
+}
+
+/* A thing the map says is lying somewhere.
+ *
+ * Kept as a declaration rather than dropped as we parse, because the item
+ * catalogue is loaded after the map and a thing dropped before its kind is
+ * known would have no display name. game_server places these once both files
+ * are in.
+ */
+class item_decl {
+	string kind;
+	int x = 0, y = 0, z = 0;
+}
+
+/* A named room, kept so the loader can check somebody could stand in it.
+ *
+ * Only zones, not tiles: a tile is a patch of ground and may perfectly well be
+ * under a building, but a zone is a place with a name and a name is a promise
+ * that there is somewhere there to be.
+ */
+class room_decl {
+	string name;
+	int minx, maxx, miny, maxy, minz, maxz;
+}
+
+class map_loader {
+	private world@ w;
+	private int tile_order = 0;
+	private int zone_order = 0;
+	door_registry doors;
+	sign_registry signs;
+	ambience_decl@[] ambiences;
+	music_decl@[] music_zones;
+	item_decl@[] item_placements;
+	room_decl@[] rooms;
+
+	/* The map's own track, heard wherever no music zone covers the player.
+	 * Empty means the map has no music of its own, which is silence rather
+	 * than an error -- most of the world has nothing playing over it.
+	 */
+	string default_music;
+	double default_music_volume = 0.0;
+	double default_music_pitch = 100.0;
+
+	// "minx,maxx,miny,maxy,minz,maxz,logical,volume;..." for the client.
+	string serialise_ambiences() const {
+		string packed;
+		for (uint i = 0; i < ambiences.length(); i++) {
+			ambience_decl@ a = ambiences[i];
+			if (!packed.empty()) packed += ";";
+			packed += a.minx + "," + a.maxx + "," + a.miny + "," + a.maxy + ","
+				+ a.minz + "," + a.maxz + "," + a.logical + "," + a.volume;
+		}
+		return packed;
+	}
+
+	// "minx,maxx,miny,maxy,minz,maxz,logical,volume,pitch;..." for the client.
+	string serialise_music_zones() const {
+		string packed;
+		for (uint i = 0; i < music_zones.length(); i++) {
+			music_decl@ m = music_zones[i];
+			if (!packed.empty()) packed += ";";
+			packed += m.minx + "," + m.maxx + "," + m.miny + "," + m.maxy + ","
+				+ m.minz + "," + m.maxz + "," + m.logical + "," + m.volume
+				+ "," + m.pitch;
+		}
+		return packed;
+	}
+
+	// "logical,volume,pitch", or "" when the map named no track of its own.
+	string serialise_default_music() const {
+		if (default_music.empty()) return "";
+		return default_music + "," + default_music_volume + "," + default_music_pitch;
+	}
+
+	void init(world@ target) { @w = @target; }
+
+	/* Forget everything read from a map, so the same file can be read again.
+	 * The counterpart to world::clear().
+	 *
+	 * The orders matter as much as the lists: leave them running and every area
+	 * on the second read outranks its own first copy.
+	 */
+	void reset() {
+		tile_order = 0;
+		zone_order = 0;
+		doors.all.resize(0);
+		signs.all.resize(0);
+		ambiences.resize(0);
+		music_zones.resize(0);
+		item_placements.resize(0);
+		rooms.resize(0);
+		default_music = "";
+		default_music_volume = 0.0;
+		default_music_pitch = 100.0;
+	}
+
+	/* Every door gets the strip of floor it stands in, named after what it
+	 * joins.
+	 *
+	 * WHY THIS IS AUTOMATIC AND NOT A LINE PER DOOR
+	 * ---------------------------------------------
+	 * Walking out of a room used to be announced as the wall beside the door,
+	 * because standing in a doorway the frame is half a metre away on both
+	 * sides and "the nearest solid thing" is the frame. So the one moment you
+	 * most want naming -- the threshold -- was the one moment the game named
+	 * something else, and there was no way to tell from sound alone whether
+	 * you had gone through or bounced off.
+	 *
+	 * A `doorway` statement exists for an author who wants to say it exactly,
+	 * but a rule that has to be remembered for every door in a city is a rule
+	 * that will be missed, and one missed doorway is silent in the same way
+	 * the old behaviour was. So one is generated for every door that does not
+	 * already sit in one, and the name comes from asking the world what is on
+	 * each side of it rather than from parsing the door's own name.
+	 *
+	 * Run after the whole file, never as the door is parsed: the rooms a door
+	 * joins may be declared below it, and asking before they exist would name
+	 * every doorway after the map.
+	 */
+	void make_doorways() {
+		if (@w == null) return;
+		for (uint i = 0; i < doors.all.length(); i++) {
+			door@ d = doors.all[i];
+			if (@d.doorway != null) continue;
+			if (@w.doorway_at(d.cx, d.cy, d.cz) != null) continue;   // authored
+			/* EXACTLY THE DOOR'S OWN TILES
+			 *
+			 * Not one tile more. This used to grow the threshold by half a
+			 * stride on each side, because a 0.75 m stride across real-valued
+			 * metres could straddle a 0.4 m doorway and never report it -- so
+			 * the floor either side of every door announced itself as a
+			 * doorway, and ordinary room space was mislabelled as a threshold.
+			 *
+			 * On the unit grid a stride is one tile and there is nothing
+			 * thinner than a tile to step over, so the growth has nothing left
+			 * to protect against. A door is a doorway over precisely where the
+			 * door is, and the room beside it is the room.
+			 *
+			 * The handle is kept on the door, so moving or resizing the door
+			 * moves this with it (door::set_bounds) and the two cannot end up
+			 * describing different holes.
+			 */
+			@d.doorway = w.add_doorway(doorway_name(d), d.minx, d.maxx,
+			                           d.miny, d.maxy, d.minz, d.maxz);
+		}
+	}
+
+	/* What to call the space a door stands in.
+	 *
+	 * Sampled from the world on either side, along the door's short axis --
+	 * a door is a thin slab, so the thin way through it is the way it joins.
+	 * A side that answers with the map's own name is outside as far as anyone
+	 * standing there is concerned, so it drops out of the sentence and the
+	 * doorway belongs to the room.
+	 */
+	private string doorway_name(door@ d) {
+		/* One tile past each face of the door, along the way through it.
+		 *
+		 * A door is a slab across an opening, so the thin axis is the way it
+		 * joins. One tile is enough because a tile is the whole resolution of
+		 * the world -- the tile beyond the frame is the room, and there is
+		 * nothing in between the two to land in.
+		 */
+		int ax = d.cx, ay = d.cy, bx = d.cx, by = d.cy;
+		if (d.through_y) {
+			ay = d.miny - 1; by = d.maxy + 1;
+		} else {
+			ax = d.minx - 1; bx = d.maxx + 1;
+		}
+		string here = w.zone_at(ax, ay, d.minz);
+		string there = w.zone_at(bx, by, d.minz);
+		bool here_named = here != w.general_zone;
+		bool there_named = there != w.general_zone;
+		if (here_named and there_named and here != there)
+			return "the doorway between " + here + " and " + there;
+		if (here_named) return "the doorway of " + here;
+		if (there_named) return "the doorway of " + there;
+		/* Neither side has a zone of its own, so both sides are the general
+		 * map zone -- which is a real place with a real name, not an absence.
+		 */
+		return "the doorway of " + w.general_zone;
+	}
+
+	/* Apply one statement written at run time, as the builder does.
+	 *
+	 * Deliberately the same parser the file goes through, not a second one.
+	 * A builder that built its own areas directly would be a second definition
+	 * of what "wall" means, and the two would drift -- the first time somebody
+	 * changed how a zone's priority is assigned, built zones and loaded zones
+	 * would stop matching. Here a built line and a line in the file are the
+	 * same line, and the proof is that they take the same path.
+	 *
+	 * Returns "" on success, or what was wrong with it.
+	 */
+	string add_statement(const string&in line) {
+		string[]@ words = split_statement(line);
+		if (words.length() == 0) return "that is not a statement";
+		return apply(words);
+	}
+
+	// The last item the map declared, for the builder to place immediately.
+	item_decl@ get_last_item_placement() property {
+		if (item_placements.length() == 0) return null;
+		return item_placements[item_placements.length() - 1];
+	}
+
+	/* Later statements win.
+	 *
+	 * Two overlapping tiles at equal priority is a coin toss, which meant a
+	 * patch of dirt laid over a wide concrete ground read as concrete. Giving
+	 * each successive statement a higher priority makes the file read the way
+	 * a map is drawn: broad ground first, then what sits on top of it.
+	 */
+	private int next_priority(int base) {
+		if (base == 0) return base + (tile_order++);
+		return base + (zone_order++);
+	}
+
+	map_load_result load(const string&in path) {
+		map_load_result r;
+		file f;
+		if (!f.open(path, "rb")) {
+			r.ok = false;
+			r.problems.insert_last("could not open " + path);
+			return r;
+		}
+		string body = f.read();
+		f.close();
+
+			return load_text(body);
+	}
+
+	map_load_result load_text(const string&in body) {
+		map_load_result r;
+	// Split into lines without needing a newline literal: any control
+		// character ends a line.
+		string[] lines;
+		string current;
+		for (uint i = 0; i <= body.length(); i++) {
+			bool at_end = i == body.length();
+			string c = at_end ? "" : body.substr(i, 1);
+			if (at_end or c < " ") {
+				lines.insert_last(current);
+				current = "";
+				continue;
+			}
+			current += c;
+		}
+
+		for (uint n = 0; n < lines.length(); n++) {
+			r.lines_read++;
+			string[]@ words = split_statement(lines[n]);
+			if (words.length() == 0) continue;
+			string problem = apply(words);
+			if (problem.empty()) r.statements++;
+			else r.problems.insert_last("line " + (n + 1) + ": " + problem);
+			if (words[0].lower() == "spawn" and problem.empty()) {
+				r.spawn_x = parse_int(words[1]);
+				r.spawn_y = parse_int(words[2]);
+				r.spawn_z = parse_int(words[3]);
+				r.spawn_facing = words.length() > 4 ? parse_int(words[4]) : 0;
+			}
+		}
+		check_the_map_can_be_walked(r);
+
+		/* Thresholds last, once every room in the file exists.
+		 *
+		 * A door declared before the room it opens into would otherwise be
+		 * named after the map, because the room it was asking about had not
+		 * been added yet.
+		 */
+		make_doorways();
+		r.ok = r.problems.length() == 0;
+		return r;
+	}
+
+	/* CAN THIS MAP ACTUALLY BE WALKED?
+	 * ---------------------------------
+	 * A room whose walls are closer together than a body is wide reads
+	 * perfectly well in the file and is impossible to be in. That is not a
+	 * hypothetical: a bathroom four metres wide on paper had 0.3 metres taken
+	 * off each side by the player radius before anyone could stand in it, and
+	 * what the player heard was a wall the moment they came through the door,
+	 * with nothing anywhere saying why.
+	 *
+	 * In this medium there is nothing to look at, so a room that cannot be
+	 * entered is indistinguishable from a door that is broken, which is
+	 * indistinguishable from a bug in walking. The author is the one who can
+	 * fix it and the loader is the only thing that can notice, so it says so
+	 * at load, by name, alongside the parse errors.
+	 *
+	 * Probed rather than reasoned about, because the thing that catches an
+	 * author out is never the arithmetic they did -- it is the wardrobe they
+	 * forgot was in the corner.
+	 */
+	private void check_the_map_can_be_walked(map_load_result@ r) {
+		if (@w == null) return;
+		for (uint i = 0; i < rooms.length(); i++) {
+			room_decl@ room = rooms[i];
+			int wide = 0, deep = 0;
+			uint standing = measure_room(room, wide, deep);
+			if (standing == 0) {
+				r.problems.insert_last("there is nowhere to stand in " + room.name
+					+ ": every tile in it is blocked");
+				continue;
+			}
+			if (wide < 1 or deep < 1)
+				r.problems.insert_last("there is no room to walk in " + room.name
+					+ ": the clear floor is only one tile across");
+		}
+		/* EVERY TILE OF EVERY OPENING, NOT THE MIDDLE OF IT
+		 *
+		 * The old check opened a door and probed its centre. A door three
+		 * units wide whose outer two lanes were blocked passed that check and
+		 * was unwalkable in play, which is exactly the bug this is here to
+		 * catch. So it walks the whole opening and says how much of it is
+		 * really open.
+		 */
+		for (uint i = 0; i < doors.all.length(); i++) {
+			door@ d = doors.all[i];
+			bool was_open = d.is_open;
+			d.is_open = true;
+			d.apply();
+			int open_tiles = 0, total_tiles = 0;
+			for (int x = d.minx; x <= d.maxx; x++) {
+				for (int y = d.miny; y <= d.maxy; y++) {
+					total_tiles++;
+					if (w.passable(x, y, d.minz)) open_tiles++;
+				}
+			}
+			d.is_open = was_open;
+			d.apply();
+			if (open_tiles == 0)
+				r.problems.insert_last("nobody can walk through " + d.name
+					+ " even when it is open: something is standing in it");
+			else if (open_tiles < total_tiles)
+				r.problems.insert_last(d.name + " says it is " + total_tiles
+					+ " tiles wide but only " + open_tiles
+					+ " of them can be walked through: something is in the way");
+		}
+	}
+
+	/* How much clear floor a room has, counted a tile at a time.
+	 *
+	 * What comes back is how many tiles there are to stand on and how far the
+	 * clear floor reaches each way -- and it is the reach that matters,
+	 * because a corridor four hundred tiles long and one tile wide has plenty
+	 * of places to stand and cannot be walked along.
+	 */
+	private uint measure_room(room_decl@ room, int&out wide, int&out deep) {
+		wide = 0; deep = 0;
+		uint free = 0;
+		int lowest_x = 0, highest_x = 0, lowest_y = 0, highest_y = 0;
+		for (int x = room.minx; x <= room.maxx; x++) {
+			for (int y = room.miny; y <= room.maxy; y++) {
+				if (!w.passable(x, y, room.minz)) continue;
+				if (free == 0) {
+					lowest_x = x; highest_x = x; lowest_y = y; highest_y = y;
+				} else {
+					if (x < lowest_x) lowest_x = x;
+					if (x > highest_x) highest_x = x;
+					if (y < lowest_y) lowest_y = y;
+					if (y > highest_y) highest_y = y;
+				}
+				free++;
+			}
+		}
+		wide = highest_x - lowest_x;
+		deep = highest_y - lowest_y;
+		return free;
+	}
+
+	// Returns "" on success, or what was wrong with the line.
+	private string apply(const string[]@ words) {
+		string verb = words[0].lower();
+
+		// --- The statements that have no shape ---
+
+		if (verb == "general") {
+			/* general <surface> <name...>
+			 *
+			 * The map's own zone: what this place is called and what the
+			 * ground is made of, everywhere nothing more specific says
+			 * otherwise. Every map has one and it belongs at the top.
+			 *
+			 * Surface before the name, for the same reason zone takes them in
+			 * that order: a name may be several words and there would be no
+			 * telling where it ended otherwise.
+			 */
+			if (words.length() < 3)
+				return "general needs a surface and a name: general carpet your bedroom";
+			w.general_surface = words[1];
+			w.general_zone = rest(words, 2);
+			return "";
+		}
+
+		if (verb == "bounds") {
+			if (words.length() < 4) return "bounds needs maxx maxy maxz";
+			w.bound_x = parse_int(words[1]);
+			w.bound_y = parse_int(words[2]);
+			w.bound_z = parse_int(words[3]);
+			return "";
+		}
+
+		if (verb == "spawn") {
+			if (words.length() < 4) return "spawn needs x y z";
+			return "";   // read by load(), which owns the result
+		}
+
+		if (verb == "item") {
+			// item kind x y z
+			if (words.length() < 5) return "item needs a kind and x y z";
+			item_decl@ it = item_decl();
+			it.kind = words[1].lower();
+			it.x = parse_int(words[2]);
+			it.y = parse_int(words[3]);
+			it.z = parse_int(words[4]);
+			item_placements.insert_last(@it);
+			return "";
+		}
+
+		if (verb == "music") {
+			// music track [volume] [pitch]
+			if (words.length() < 2) return "music needs a track";
+			default_music = words[1];
+			default_music_volume = words.length() > 2 ? parse_double(words[2]) : 0.0;
+			default_music_pitch = words.length() > 3 ? parse_double(words[3]) : 100.0;
+			return "";
+		}
+
+		// --- Everything with a shape reads the same six words first ---
+
+		if (words.length() < BOX_WORDS)
+			return verb + " needs two corners: x1 y1 x2 y2 z1 z2";
+		map_box box;
+		box.read(words);
+
+		if (verb == "tile") {
+			// tile x1 y1 x2 y2 z1 z2 surface [name]
+			if (words.length() < 8) return "tile needs a surface after the corners";
+			string name = words.length() > 8 ? rest(words, 8) : "";
+			w.add(name.empty() ? w.general_zone : name,
+			      box.minx, box.maxx, box.miny, box.maxy, box.minz, box.maxz,
+			      next_priority(0), AREA_ZONE, "standard", words[7]);
+			return "";
+		}
+
+		if (verb == "zone") {
+			/* zone x1 y1 x2 y2 z1 z2 surface name...
+			 *
+			 * Surface before the name so the name can be several words. With
+			 * the name first there was no telling where it ended: "your bedroom
+			 * carpet" parsed as the zone "your", surfaced with "bedroom".
+			 */
+			if (words.length() < 9) return "zone needs a surface and a name after the corners";
+			string zone_name = rest(words, 8);
+			w.add(zone_name.empty() ? w.general_zone : zone_name,
+			      box.minx, box.maxx, box.miny, box.maxy, box.minz, box.maxz,
+			      next_priority(50), AREA_ZONE, "standard", words[7]);
+			room_decl@ room = room_decl();
+			room.name = zone_name;
+			room.minx = box.minx; room.maxx = box.maxx;
+			room.miny = box.miny; room.maxy = box.maxy;
+			room.minz = box.minz; room.maxz = box.maxz;
+			rooms.insert_last(@room);
+			return "";
+		}
+
+		if (verb == "wall") {
+			// wall x1 y1 x2 y2 z1 z2 material [name]
+			if (words.length() < 8) return "wall needs a material after the corners";
+			string name = words.length() > 8 ? rest(words, 8) : "a wall";
+			w.add(name, box.minx, box.maxx, box.miny, box.maxy, box.minz, box.maxz,
+			      10, AREA_SOLID, words[7], w.general_surface);
+			return "";
+		}
+
+		if (verb == "door") {
+			// door x1 y1 x2 y2 z1 z2 material name...
+			if (words.length() < 9) return "door needs a material and a name after the corners";
+			doors.add(@w, rest(words, 8), words[7],
+			          box.minx, box.maxx, box.miny, box.maxy, box.minz, box.maxz);
+			return "";
+		}
+
+		if (verb == "doorway") {
+			/* doorway x1 y1 x2 y2 z1 z2 name...
+			 *
+			 * The threshold, named by hand. Every door is given one of these
+			 * (make_doorways), so this is only for saying it differently -- a
+			 * porch that is not quite either room, a gateway with its own name.
+			 */
+			if (words.length() < 8) return "doorway needs a name after the corners";
+			w.add_doorway(rest(words, 7), box.minx, box.maxx, box.miny, box.maxy,
+			              box.minz, box.maxz);
+			return "";
+		}
+
+		if (verb == "heat") {
+			// heat x1 y1 x2 y2 z1 z2 name...
+			if (words.length() < 8) return "heat needs a name after the corners";
+			w.add(rest(words, 7),
+			      box.minx, box.maxx, box.miny, box.maxy, box.minz, box.maxz,
+			      next_priority(50), AREA_HEAT, "standard", w.general_surface);
+			return "";
+		}
+
+		if (verb == "platform") {
+			/* Somewhere to stand that is not the ground.
+			 *
+			 * The same z twice is a floor at that height -- an upstairs, a
+			 * landing, a table top. Two different z values is a staircase, and
+			 * page up and page down walk it. One statement, because the
+			 * difference between the two is one number.
+			 */
+			if (words.length() < 9)
+				return "platform needs a surface and a name after the corners";
+			w.add_platform(rest(words, 8), box.minx, box.maxx, box.miny, box.maxy,
+			               box.minz, box.maxz, words[7]);
+			return "";
+		}
+
+		if (verb == "shower") {
+			// shower x1 y1 x2 y2 z1 z2 name...
+			if (words.length() < 8) return "shower needs a name after the corners";
+			w.add_shower(rest(words, 7), box.minx, box.maxx, box.miny, box.maxy,
+			             box.minz, box.maxz);
+			return "";
+		}
+
+		if (verb == "sign") {
+			// sign x1 y1 x2 y2 z1 z2 text...
+			if (words.length() < 8) return "sign needs some text after the corners";
+			signs.add(rest(words, 7), box.minx, box.maxx, box.miny, box.maxy,
+			          box.minz, box.maxz);
+			return "";
+		}
+
+		if (verb == "ambience") {
+			// ambience x1 y1 x2 y2 z1 z2 sound [volume]
+			if (words.length() < 8) return "ambience needs a sound after the corners";
+			ambience_decl@ a = ambience_decl();
+			a.minx = box.minx; a.maxx = box.maxx;
+			a.miny = box.miny; a.maxy = box.maxy;
+			a.minz = box.minz; a.maxz = box.maxz;
+			a.logical = words[7];
+			a.volume = words.length() > 8 ? parse_double(words[8]) : 0.0;
+			ambiences.insert_last(@a);
+			return "";
+		}
+
+		if (verb == "music_zone") {
+			// music_zone x1 y1 x2 y2 z1 z2 track [volume] [pitch]
+			if (words.length() < 8) return "music_zone needs a track after the corners";
+			music_decl@ m = music_decl();
+			m.minx = box.minx; m.maxx = box.maxx;
+			m.miny = box.miny; m.maxy = box.maxy;
+			m.minz = box.minz; m.maxz = box.maxz;
+			m.logical = words[7];
+			m.volume = words.length() > 8 ? parse_double(words[8]) : 0.0;
+			m.pitch = words.length() > 9 ? parse_double(words[9]) : 100.0;
+			music_zones.insert_last(@m);
+			return "";
+		}
+
+		return "unknown statement " + words[0];
+	}
+
+	// Everything from `from` onward, rejoined -- so a name can have spaces.
+	private string rest(const string[]@ words, uint from) {
+		string s;
+		for (uint i = from; i < words.length(); i++) {
+			if (!s.empty()) s += " ";
+			s += words[i];
+		}
+		return s;
+	}
+}

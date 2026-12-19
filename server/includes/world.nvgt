@@ -1,0 +1,776 @@
+/* world.nvgt - the authoritative world, measured in whole units.
+ *
+ * Zones and collision both come from NVGT's coordinate_map. Every coordinate
+ * here is an integer number of 50 cm units -- see shared/units.nvgt for why,
+ * and for what that decision fixed.
+ *
+ * This runs server-side. The client keeps a copy for prediction, but every
+ * move is decided here.
+ *
+ * WHAT THE GRID BOUGHT
+ * --------------------
+ * coordinate_map is tile-based: map.cpp:210 tests `x >= minx - d && x < maxx +
+ * d + 1`, with that 1 hardcoded, so an area from 3 to 5 covers tiles 3, 4 and
+ * 5. In metres that was an off-by-a-metre bug we corrected on the way in and
+ * uncorrected on the way out, and anything that forgot was silently wrong. In
+ * whole units it is exactly the semantics we want, so the correction is gone.
+ *
+ * A body occupies exactly one tile and has no radius. That is what makes a
+ * door three tiles wide three tiles you can walk through -- not because the
+ * arithmetic comes out right, but because there is no arithmetic.
+ *
+ * See aidocks/03-world-model.md sections 3 and 4.
+ */
+
+#include "../../shared/units.nvgt"
+#include "../../shared/mathutil.nvgt"
+// RADAR_RANGE_UNITS: the radar's reach is shared, because the client scales
+// the tone against the same number the probe below stops at.
+#include "../../shared/vehicle.nvgt"
+// heading_dx / heading_dy: which tile is one step in a given direction.
+#include "../../shared/movement.nvgt"
+
+// Area flags, combined into coordinate_map_area::flags.
+const int64 AREA_SOLID       = 1 << 0;   // cannot be walked through
+const int64 AREA_ZONE        = 1 << 1;   // a named place, not an object
+const int64 AREA_INTERACTIVE = 1 << 2;
+const int64 AREA_HEAT        = 1 << 3;   // a stove, a fire: things cook here
+/* A loose thing big enough to walk into, rather than a wall.
+ *
+ * It is solid, so it stops you and the radar warns about it -- but it is not
+ * part of the building, and three things care about the difference: the places
+ * menu lists places and not other people's dropped bicycles, the camera calls
+ * it a thing rather than a wall, and it does not muffle what is behind it,
+ * because a bicycle is not a stone wall however solid it is to walk into.
+ */
+const int64 AREA_ITEM        = 1 << 4;
+/* The tiles a door stands in, named after what it joins.
+ *
+ * Exactly the door's own tiles and not one more. It used to be grown by half a
+ * stride on each side, because a 0.75 m stride could straddle a 0.4 m doorway
+ * and never report it -- so the floor either side of every door announced
+ * itself as a doorway, and ordinary room space was mislabelled. On a grid a
+ * stride is one tile and nothing can be stepped over, so the growth is gone
+ * and a doorway is a doorway only where a door actually is.
+ *
+ * Deliberately not AREA_ZONE. A doorway has to beat the room for the *name*
+ * without becoming the answer to what the floor is made of, and a zone that
+ * won on priority would have taken the surface with it -- so footsteps in a
+ * doorway would have been the door's, which is not a sound.
+ */
+const int64 AREA_DOORWAY     = 1 << 5;
+// A door's own solid, as opposed to the wall it is cut into.
+const int64 AREA_DOOR        = 1 << 6;
+/* Somewhere you can wash.
+ *
+ * A place, the way a stove is a place. It used to be found by matching the word
+ * "shower" in the text of whatever sign you were standing on, which tied the
+ * mechanism to the words -- the sign could not stop telling the player what to
+ * do without the shower ceasing to exist, and it would have stopped working the
+ * day anything was translated.
+ */
+const int64 AREA_SHOWER      = 1 << 7;
+/* Somewhere to stand that is not the ground.
+ *
+ * A PLATFORM IS A FLOOR, AND A STAIRCASE IS A PLATFORM THAT IS NOT FLAT
+ * --------------------------------------------------------------------
+ * One statement covers both, because they are the same thing: a surface you
+ * can be on top of. Give it the same z twice and it is a floor at that height
+ * -- an upstairs, a landing, a table top. Give it two different z values and
+ * it is climbable, and page up and page down walk you through that range.
+ *
+ * Platforms are not solid. You walk onto them and stand on them; walking off
+ * the edge of one is a fall, because that is what walking off a landing is.
+ */
+const int64 AREA_PLATFORM    = 1 << 8;
+
+// The ground, where nothing has been built to stand on.
+const int GROUND_Z = 0;
+/* How far above a platform you still count as being on it.
+ *
+ * One unit, which is also one climb step, so a tread you have stepped down
+ * onto catches you and a low platform is walked onto rather than bumped into.
+ * Anything taller has to be climbed or jumped.
+ */
+const int PLATFORM_CATCH = 1;
+
+/* Proximity distance for "about to walk into", in units.
+ *
+ * Must stay at or below 1: map.cpp:197 takes a different, much looser code
+ * path when d > 1, sized by the longest edge of the area rather than by d.
+ */
+const int REACH = 1;
+
+/* Ground the table below says nothing about still takes a light, and holds it
+ * for about as long as it takes to say so. That is not the same as refusing:
+ * a fire on bare rock is a real fire that wants feeding, and refusing it would
+ * make most of the world unlightable for no reason anyone could hear.
+ */
+const double FIRE_BARE_GROUND_SECONDS = 30.0;
+
+/* HOW A WALL MUFFLES WHAT IS BEHIND IT
+ * ------------------------------------
+ * A wall does not simply make a sound quieter; it makes it *duller*, and that
+ * is the cue a listener actually uses to place something on the other side of
+ * one. The physics is the **mass law**: transmission loss through a panel rises
+ * by about 6 dB for every doubling of frequency, and by another 6 dB for every
+ * doubling of surface mass (density times thickness). Highs are stopped far
+ * more effectively than lows, which is why speech through a wall is all vowels
+ * and no consonants.
+ *
+ * So occlusion here is one number, 0 for clear and 1 for thoroughly buried,
+ * accumulated along the line from the listener to the source: each tile of
+ * wall adds its material's weight. The client turns that number into a cutoff
+ * and an attenuation, because what it should *sound* like is the client's
+ * business -- the server does not know what a filter is.
+ *
+ * An open door stops occluding with no code at all: opening one unframes its
+ * area, so solid_at stops finding it and the march walks straight through the
+ * doorway. That is the hole the sound goes through.
+ *
+ * Sources: the mass law and the STC figures the weights below are ordered by --
+ * a 4 inch brick wall rates about STC 45, half inch drywall on studs about 33,
+ * plywood on studs about 29.
+ */
+const int OCCLUSION_RANGE = 80;   // units; beyond this, nothing is worth marching
+
+/* What one tile of each material is worth, as a share of "completely blocked".
+ *
+ * Ordered by surface mass, which is what the mass law says matters: stone and
+ * concrete are heavy and stop nearly everything, wood and plank are middling,
+ * glass is thin but dense, and a curtain or a hedge is barely there. A
+ * material nobody has weighed is treated as an ordinary wall.
+ *
+ * These are per tile, and a tile is half a metre, so they are half what the
+ * per-metre table used to hold.
+ */
+const double OCCLUSION_DEFAULT = 0.275;
+
+class world_area {
+	string name;
+	string material;    // which walls/<material> sound a bump makes
+	string surface;     // which tiles/<surface> footsteps come from
+	world_area(const string&in n, const string&in mat = "standard",
+	           const string&in surf = "carpet") {
+		name = n;
+		material = mat;
+		surface = surf;
+	}
+}
+
+class move_result {
+	bool moved = false;
+	int x = 0;
+	int y = 0;
+	int z = 0;
+	bool blocked = false;
+	bool rigid = false; // true for a fixed solid, not a loose item or the map edge
+	string blocker_name;
+	string blocker_material;
+	int blocker_x = 0;
+	int blocker_y = 0;
+}
+
+class world {
+	coordinate_map map;
+	private world_area@[] areas;   // keeps the data alive alongside the map
+	private coordinate_map_area@[] navigation_areas;
+	private uint navigation_epoch;
+	uint get_navigation_count() const property { return navigation_areas.length(); }
+	string navigation_token(uint at) { return ""+navigation_epoch+":"+at; }
+	coordinate_map_area@ navigation_area(uint at) { return at<navigation_areas.length()?navigation_areas[at]:null; }
+	coordinate_map_area@ navigation_lookup(const string&in id) {
+		string[]@ part=id.split(":");if(part.length()!=2)return null;
+		int at=parse_int(part[1]);if(at<0 or uint(at)>=navigation_areas.length() or id!=navigation_token(uint(at)))return null;
+		return navigation_areas[at];
+	}
+
+	/* Every platform in the map, so that "what is under me" can be answered.
+	 *
+	 * An index into the map rather than a second copy of it: these are the
+	 * very areas the map holds, and every bound below is read back off them.
+	 * The list exists because coordinate_map cannot answer the question -- a
+	 * point query at your own height cannot see the floor beneath you, and the
+	 * range query wants an area wholly inside the range (map.cpp:225), so a
+	 * column through the world matches nothing at all.
+	 */
+	private coordinate_map_area@[] platforms;
+
+	// The edge of the world, from the map's bounds statement. Zero means
+	// unbounded, which is what a map that never says gets.
+	int bound_x = 0, bound_y = 0, bound_z = 0;
+
+	/* THE GENERAL MAP ZONE
+	 * --------------------
+	 * What this place is called, and what the ground is made of, everywhere
+	 * that nothing more specific says otherwise. Declared at the top of every
+	 * map file by the `general` statement.
+	 *
+	 * Every map has one, and it is the bottom of the hierarchy rather than a
+	 * fallback for when something went wrong. Standing anywhere at all has an
+	 * answer: a doorway if you are in one, then whatever local zone covers
+	 * you, then this. Without it, stepping one unit outside a defined room
+	 * left describe() returning an empty string and B saying nothing -- the
+	 * silent cousin of the "unknown area" every other audiogame shows, and
+	 * worse, because silence is indistinguishable from the key not working.
+	 */
+	string general_zone = "somewhere";
+	string general_surface = "concrete";
+
+	/* Empty the world so the map file can be read into it again.
+	 *
+	 * Loading is additive, so a second read over a live world gives every wall
+	 * a twin. The defaults go back too: undo a `general` line and a world that
+	 * kept the old one would look like it had worked. Loose items are entities
+	 * lying on the world rather than part of it, and are left alone.
+	 */
+	void clear() {
+		map.reset();
+		areas.resize(0);
+		platforms.resize(0);navigation_areas.resize(0);navigation_epoch++;
+		bound_x = 0; bound_y = 0; bound_z = 0;
+		general_zone = "somewhere";
+		general_surface = "concrete";
+	}
+
+	/* Which surfaces you can take something from, and what you get.
+	 *
+	 * A table in the code rather than something a map declares. What a
+	 * material yields is a property of the material, not of the place: dirt is
+	 * dirt everywhere, and asking every map to say so again is a line every
+	 * author has to remember and a line every author can forget -- one missing
+	 * and a whole district is quietly barren.
+	 *
+	 * Note what is *not* here: clay. Clay ground yielding clay would make the
+	 * recipe that turns mud and dirt into clay pointless.
+	 */
+	private dictionary gatherables = {
+		{"dirt", "dirt"},
+		{"mud", "mud"},
+		{"sand", "sand"},
+		{"gravel", "stone"}
+	};
+
+	/* Ground you can drink from, and fill a vessel out of.
+	 *
+	 * Deliberately not marsh or swamp. Those are wet, not potable, and the
+	 * difference is worth keeping once anything cares whether water is clean.
+	 */
+	private dictionary water_sources = {
+		{"water", "1"}, {"shallow", "1"}, {"spring", "1"}, {"puddle", "1"}
+	};
+
+	/* What the ground itself is worth as fuel, in seconds of burning.
+	 *
+	 * A surface not listed still takes a fire, briefly: bare ground burns
+	 * whatever you piled on it and then goes out. Water is the only ground
+	 * that refuses outright, and that comes from water_sources above rather
+	 * than from a second list that could disagree with it.
+	 */
+	private dictionary fire_ground = {
+		{"wood", "500"}, {"plank", "400"}, {"unstableplank", "400"},
+		{"deck", "400"}, {"leaves", "400"}, {"thickforrest", "400"},
+		{"grass", "350"}, {"lawn", "350"}, {"shortgrass", "300"},
+		{"weed", "350"}, {"tree", "300"},
+		{"carpet", "200"}, {"cloth", "200"},
+		{"dirt", "50"}, {"soil", "50"}, {"clay", "40"},
+		{"gravel", "35"}, {"sand", "30"}, {"deepsand", "30"},
+		{"stone", "25"}, {"rocks", "25"}, {"mud", "20"},
+		{"concrete", "40"}, {"cement", "40"}, {"marble", "25"},
+		{"linoleum", "60"}, {"metal", "20"}, {"glass", "20"}
+	};
+
+	// How long a fire lit on this ground lasts unfed, in seconds. Zero means
+	// it will not take at all.
+	double fire_seconds_from(const string&in surface) const {
+		if (is_water(surface)) return 0.0;
+		string seconds;
+		if (fire_ground.get(surface.lower(), seconds)) return parse_double(seconds);
+		return FIRE_BARE_GROUND_SECONDS;
+	}
+
+	private dictionary wall_mass = {
+		{"stone", "0.475"}, {"concrete", "0.475"}, {"cement", "0.475"},
+		{"marble", "0.45"}, {"brick", "0.45"}, {"rocks", "0.45"},
+		{"metal", "0.4"}, {"standard", "0.275"},
+		{"wood", "0.225"}, {"plank", "0.225"}, {"deck", "0.225"},
+		{"door", "0.2"}, {"door1", "0.2"}, {"door2", "0.2"},
+		{"heavy", "0.3"}, {"interior", "0.15"},
+		{"glass", "0.175"}, {"broken_glass", "0.175"},
+		{"couch", "0.125"}, {"cloth", "0.06"}, {"fence", "0.06"},
+		{"tree", "0.15"}, {"thickforrest", "0.125"}, {"weed", "0.04"}
+	};
+
+	// What one tile of this material is worth as occlusion, 0 to 1.
+	double wall_mass_of(const string&in material) const {
+		string weight;
+		if (wall_mass.get(material.lower(), weight)) return parse_double(weight);
+		return OCCLUSION_DEFAULT;
+	}
+
+	/* How buried a sound at B is, heard from A. 0 is clear, 1 is thoroughly.
+	 *
+	 * Marched rather than solved, for the same reason the radar is: the
+	 * coordinate map is the only truth about what is solid, and adding a
+	 * physics engine to answer this would mean mirroring every wall into a
+	 * second collision world -- a second definition of solidity, which is the
+	 * one thing this project refuses to have.
+	 *
+	 * A tile at a time, because a tile is the resolution the world has. There
+	 * is nothing thinner than one to tunnel through.
+	 */
+	double blockage_between(int ax, int ay, int az, int bx, int by, int bz) {
+		int dx = bx - ax, dy = by - ay, dz = bz - az;
+		int steps = abs(dx);
+		if (abs(dy) > steps) steps = abs(dy);
+		if (abs(dz) > steps) steps = abs(dz);
+		if (steps <= 1) return 0.0;
+		if (steps > OCCLUSION_RANGE) steps = OCCLUSION_RANGE;
+		double total = 0.0;
+		for (int s = 1; s < steps; s++) {
+			double t = double(s) / double(steps);
+			int px = ax + int(floor(dx * t + 0.5));
+			int py = ay + int(floor(dy * t + 0.5));
+			int pz = az + int(floor(dz * t + 0.5));
+			/* Walls only. A bicycle lying between you and a fire is solid --
+			 * you would walk into it -- but it is not a panel, and treating it
+			 * as one made a dropped bike muffle a whole room.
+			 */
+			coordinate_map_area@ hit = map.get_area(float(px), float(py), float(pz),
+				-1, 0.0, null, AREA_SOLID, AREA_ITEM);
+			if (@hit == null) continue;
+			total += wall_mass_of(hit.data2);
+			if (total >= 1.0) return 1.0;
+		}
+		return total;
+	}
+
+	bool is_water(const string&in surface) const {
+		string yes;
+		return water_sources.get(surface.lower(), yes);
+	}
+
+	// The resource this surface yields, or "" if it yields nothing.
+	string gatherable_from(const string&in surface) const {
+		string resource;
+		if (gatherables.get(surface.lower(), resource)) return resource;
+		return "";
+	}
+
+	bool is_gatherable(const string&in surface) const {
+		return !gatherable_from(surface).empty();
+	}
+
+	/* Add an axis-aligned area, in whole units.
+	 *
+	 * `priority` decides which name wins when areas overlap: a bed at higher
+	 * priority than its bedroom means standing by the bed names the bed, and
+	 * stepping away names the room again.
+	 *
+	 * The bounds go in exactly as written. coordinate_map covers whole tiles
+	 * inclusively -- an area from 3 to 5 is tiles 3, 4 and 5 -- which is what
+	 * a grid wants and what metres never did.
+	 */
+	void add(const string&in name, int minx, int maxx, int miny, int maxy,
+	         int minz, int maxz, int priority, int64 flags,
+	         const string&in material = "standard", const string&in surface = "carpet") {
+		world_area@ data = world_area(name, material, surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		coordinate_map_area@ a=map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		             float(minz), float(maxz), 0.0, @payload,
+		             name, material, surface, priority, flags);
+		if(@a!=null and !name.empty() and (flags&AREA_ITEM)==0)navigation_areas.insert_last(a);
+	}
+
+	/* Add a solid and hand back its area, so the caller can unframe and
+	 * reframe it later. This is how doors work: the same mechanism the
+	 * reference uses, verified on coordinate_map_area in map.cpp.
+	 */
+	coordinate_map_area@ add_solid_ref(const string&in name, int minx, int maxx,
+	                                   int miny, int maxy, int minz, int maxz,
+	                                   const string&in material) {
+		world_area@ data = world_area(name, material, general_surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		coordinate_map_area@ a=map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		                    float(minz), float(maxz), 0.0, @payload,
+		                    name, material, general_surface, 20,
+		                    AREA_SOLID | AREA_DOOR);
+		if(@a!=null and !name.empty())navigation_areas.insert_last(a);
+		return a;
+	}
+
+	/* A loose thing, solid because of how big it is.
+	 *
+	 * Priority above a wall's so that walking into somebody's bicycle is
+	 * answered with the bicycle rather than with the wall it is leaning
+	 * against. Handed back so the catalogue can unframe it when the thing is
+	 * picked up -- the doors' mechanism, for the same reason.
+	 */
+	coordinate_map_area@ add_item_solid(const string&in name, const string&in material,
+	                                    int minx, int maxx, int miny, int maxy,
+	                                    int minz, int maxz) {
+		world_area@ data = world_area(name, material, general_surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		return map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		                    float(minz), float(maxz), 0.0, @payload,
+		                    name, material, general_surface, 30,
+		                    AREA_SOLID | AREA_ITEM);
+	}
+
+	/* The tiles a door stands in, named after what it joins.
+	 *
+	 * Exactly the door's own tiles. Priority far above every other named area,
+	 * because a doorway is the most specific thing you can be standing in --
+	 * it is a piece of floor that belongs to two rooms and to neither.
+	 */
+	coordinate_map_area@ add_doorway(const string&in name, int minx, int maxx,
+	                                 int miny, int maxy, int minz, int maxz) {
+		world_area@ data = world_area(name, "standard", general_surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		coordinate_map_area@ a=map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		                    float(minz), float(maxz), 0.0, @payload,
+		                    name, "standard", general_surface, 900, AREA_DOORWAY);
+		if(@a!=null and !name.empty())navigation_areas.insert_last(a);
+		return a;
+	}
+
+	// The doorway you are standing in, or null. Exact: you are in one or you
+	// are not, so no proximity distance.
+	coordinate_map_area@ doorway_at(int x, int y, int z) {
+		return map.get_area(float(x), float(y), float(z), -1, 0.0, null, AREA_DOORWAY, 0);
+	}
+
+	/* Somewhere to stand that is not the ground, and possibly a way up.
+	 *
+	 * Not solid: you stand on top of one, you do not walk into it.
+	 */
+	void add_platform(const string&in name, int minx, int maxx, int miny, int maxy,
+	                  int minz, int maxz, const string&in surface) {
+		world_area@ data = world_area(name, "standard", surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		coordinate_map_area@ a = map.add_area(float(minx), float(maxx),
+		                                     float(miny), float(maxy),
+		                                     float(minz), float(maxz), 0.0, @payload,
+		                                     name, "standard", surface,
+		                                     45, AREA_PLATFORM);
+		platforms.insert_last(a);
+		if(@a!=null and !name.empty())navigation_areas.insert_last(a);
+	}
+
+	// Standing over this spot, ignoring height entirely.
+	private bool spans(coordinate_map_area@ a, int x, int y) const {
+		return x >= int(a.minx) and x <= int(a.maxx)
+		   and y >= int(a.miny) and y <= int(a.maxy);
+	}
+
+	/* Where this platform would hold your feet, given the height you are at.
+	 *
+	 * On a flat one that is simply its level. On a staircase you may be
+	 * anywhere between its two ends, so it is wherever you have climbed to --
+	 * which is what makes a stair a stair rather than a lift.
+	 */
+	private int stand_height(coordinate_map_area@ a, int z) const {
+		int bottom = int(a.minz), top = int(a.maxz);
+		return z > top ? top : (z < bottom ? bottom : z);
+	}
+
+	/* The platform holding you up, or null if that is the ground.
+	 *
+	 * The highest one at or just below your feet. Just below, by
+	 * PLATFORM_CATCH, so a tread you have stepped down onto catches you; one
+	 * further above your head than that is a ceiling you walk under.
+	 */
+	coordinate_map_area@ platform_under(int x, int y, int z) {
+		coordinate_map_area@ best = null;
+		int best_top = GROUND_Z;
+		for (uint i = 0; i < platforms.length(); i++) {
+			coordinate_map_area@ a = platforms[i];
+			if (!spans(a, x, y)) continue;
+			int stand = stand_height(a, z);
+			if (stand > z + PLATFORM_CATCH) continue;
+			if (@best != null and stand < best_top) continue;
+			best_top = stand;
+			@best = @a;
+		}
+		return best;
+	}
+
+	// The height your feet rest at here: a platform's, or the ground's.
+	int floor_under(int x, int y, int z) {
+		coordinate_map_area@ p = platform_under(x, y, z);
+		return @p == null ? GROUND_Z : stand_height(p, z);
+	}
+
+    int floor_at_or_below(int x,int y,int z) {
+        int floor=GROUND_Z;
+        for(uint i=0;i<platforms.length();i++) {
+            coordinate_map_area@ a=platforms[i];
+            if(spans(a,x,y) and int(a.minz)<=z){int level=stand_height(a,z);if(level>floor)floor=level;}
+        }
+        return floor;
+    }
+
+	// A platform you can walk up and down, or null. A flat one is just a floor.
+	coordinate_map_area@ climb_under(int x, int y, int z) {
+		coordinate_map_area@ p = platform_under(x, y, z);
+		if (@p == null) return null;
+		return int(p.maxz) > int(p.minz) ? p : null;
+	}
+
+	// How far up and down a climbable platform goes.
+	void climb_range(coordinate_map_area@ a, int&out bottom, int&out top) {
+		bottom = int(a.minz);
+		top = int(a.maxz);
+	}
+
+	/* Add somewhere to wash, and hand back nothing: a shower does not open,
+	 * close or move, so unlike a door or a fire nobody needs to hold on to it.
+	 */
+	void add_shower(const string&in name, int minx, int maxx, int miny, int maxy,
+	                int minz, int maxz) {
+		world_area@ data = world_area(name, "standard", general_surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		             float(minz), float(maxz), 0.0, @payload,
+		             name, "standard", general_surface, 55, AREA_SHOWER);
+	}
+
+	// The name of the shower you are standing in, or "".
+	string shower_at(int x, int y, int z) {
+		coordinate_map_area@ a = map.get_area(float(x), float(y), float(z), -1, 0.0,
+		                                      null, AREA_SHOWER, 0);
+		return @a == null ? "" : a.data1;
+	}
+
+	// The name of the heat source you are standing at, or "".
+	string heat_at(int x, int y, int z) {
+		coordinate_map_area@ a = map.get_area(float(x), float(y), float(z), -1, 0.0,
+		                                      null, AREA_HEAT, 0);
+		return @a == null ? "" : a.data1;
+	}
+
+	/* Add a heat source and hand back its area, so the caller can take it away
+	 * again. This is how a fire cooks: while it is alight its area is in the
+	 * map like the stove's, and when it goes out the area is unframed and
+	 * heat_at stops finding it. The mechanism is the doors'.
+	 */
+	coordinate_map_area@ add_heat_ref(const string&in name, int minx, int maxx,
+	                                  int miny, int maxy, int minz, int maxz) {
+		world_area@ data = world_area(name, "standard", general_surface);
+		areas.insert_last(@data);
+		any@ payload = any(@data);
+		return map.add_area(float(minx), float(maxx), float(miny), float(maxy),
+		                    float(minz), float(maxz), 0.0, @payload,
+		                    name, "standard", general_surface, 60, AREA_HEAT);
+	}
+
+	// The name of the place you are standing in, ignoring doorways.
+	string zone_at(int x, int y, int z) {
+		coordinate_map_area@ area = map.get_area(float(x), float(y), float(z), -1, 0.0,
+		                                         null, AREA_ZONE, 0);
+		if (@area == null) return general_zone;
+		return area.data1;
+	}
+
+	/* WHICH ZONE YOU ARE IN, IN ORDER OF HOW SPECIFIC IT IS
+	 * -----------------------------------------------------
+	 * One hierarchy, asked in one place, so that nothing can disagree about
+	 * where you are:
+	 *
+	 *   1. the doorway of an actual door, if you are standing in one
+	 *   2. a staircase, because being on one is somewhere to be
+	 *   3. the nearest solid thing within reach -- "your bed", "the wardrobe"
+	 *   4. whatever local zone covers you -- "your bathroom"
+	 *   5. the general map zone -- "your bedroom"
+	 *
+	 * A doorway exists only where a door was declared, and covers only that
+	 * door's own tiles, so ordinary room space can no longer be reported as a
+	 * doorway and a real doorway can no longer be reported as room space.
+	 *
+	 * Asked by flag, never by reading the name. A first version matched the
+	 * words "doorway" or "passage" in a zone's name, which puts every
+	 * threshold in the world into the wrong branch the day anything is
+	 * translated, and only works for the ones somebody remembered to name that
+	 * way. The flags are set by the code that makes these areas, so they are
+	 * true of all of them and true in any language.
+	 */
+	string describe(int x, int y, int z) {
+		coordinate_map_area@ way = doorway_at(x, y, z);
+		if (@way != null) return way.data1;
+		coordinate_map_area@ stair = climb_under(x, y, z);
+		if (@stair != null) return stair.data1;
+		/* A door is announced by standing in its doorway, never by standing
+		 * near it. AREA_DOOR is excluded here and nowhere else that solidity
+		 * matters: bump into a shut door and you still hear the door.
+		 *
+		 * Without this, the tile of ordinary bedroom floor in front of the
+		 * door was called "the bedroom door" -- the door is solid and one tile
+		 * away, so it won the nearest-solid question. That is the same
+		 * complaint as a doorway that swallows the room beside it, arriving by
+		 * a different route: room space has to be the room.
+		 */
+		coordinate_map_area@ near = map.get_area(float(x), float(y), float(z), -1,
+		                                         float(REACH), null, AREA_SOLID,
+		                                         AREA_DOOR);
+		if (@near != null) return near.data1;
+		return zone_at(x, y, z);
+	}
+
+	// The solid thing at a tile, if any: a wall, furniture, a closed door.
+	coordinate_map_area@ solid_at(int x, int y, int z) {
+		return map.get_area(float(x), float(y), float(z), -1, 0.0, null, AREA_SOLID, 0);
+	}
+
+	// Whether a body can stand on this tile.
+	bool passable(int x, int y, int z, int64 pass_through = 0) {
+		if (!inside_bounds(x, y, z)) return false;
+		return @map.get_area(float(x), float(y), float(z), -1, 0.0, null,
+		                     AREA_SOLID, pass_through) == null;
+	}
+
+	// Inside the map's bounds. A bound of zero is "unbounded" on that axis.
+	bool inside_bounds(int x, int y, int z) {
+		if (bound_x > 0 and (x < -bound_x or x > bound_x)) return false;
+		if (bound_y > 0 and (y < -bound_y or y > bound_y)) return false;
+		if (bound_z > 0 and (z < 0 or z > bound_z)) return false;
+		return true;
+	}
+
+	/* What is underfoot: the platform holding you up if one is, otherwise the
+	 * zone, otherwise the general map surface.
+	 *
+	 * The platform comes first because it is the thing you are actually on. A
+	 * wooden staircase inside a carpeted house sounds like wood while you are
+	 * on it, and like carpet again at the bottom of it.
+	 */
+	string surface_at(int x, int y, int z) {
+		coordinate_map_area@ stood = platform_under(x, y, z);
+		if (@stood != null) return stood.data3;
+		coordinate_map_area@ area = map.get_area(float(x), float(y), float(z), -1, 0.0,
+		                                         null, AREA_ZONE, 0);
+		if (@area == null) return general_surface;
+		return area.data3;
+	}
+
+	/* How far ahead the way is clear, in units, or -1 if nothing is in range.
+	 *
+	 * Walls and the edge of the world both count, because both stop you and
+	 * both hurt at speed. Probed a tile at a time along the heading: there is
+	 * nothing thinner than a tile, so nothing can be tunnelled through.
+	 *
+	 * This is the bike's radar. It is answered here because the client holds
+	 * no copy of the map's walls -- the server is the only half that knows
+	 * what is in front of you.
+	 */
+	int clear_ahead(int x, int y, int z, int heading, int range = RADAR_RANGE_UNITS) {
+		int dx = heading_dx(heading), dy = heading_dy(heading);
+		if (dx == 0 and dy == 0) return -1;
+		for (int d = 1; d <= range; d++) {
+			int px = x + dx * d, py = y + dy * d;
+			if (!inside_bounds(px, py, z)) return d;
+			if (@solid_at(px, py, z) != null) return d;
+		}
+		return -1;
+	}
+
+	/* Everything solid within reach.
+	 *
+	 * aidocks/03 section 6 asked for a space to be learnable without walking
+	 * into its walls, which the community thread lists as a failure of the
+	 * medium. This is the query that answers it, and it feeds the places menu.
+	 *
+	 * Returns areas rather than a rendered sentence. What to say about them is
+	 * the client's business.
+	 */
+	coordinate_map_area@[]@ scan(int x, int y, int z, int range) {
+		coordinate_map_area@[] found;
+		string[] seen;
+		int steps = range / 2;
+		if (steps < 1) steps = 1;
+		for (int sx = -steps; sx <= steps; sx++) {
+			for (int sy = -steps; sy <= steps; sy++) {
+				int px = x + sx * 2, py = y + sy * 2;
+				// Places, not other people's dropped bicycles: a loose thing
+				// is what the things list is for, and offering it in both
+				// would be the same thing under two keys.
+				coordinate_map_area@ a = map.get_area(float(px), float(py), float(z),
+					-1, float(REACH), null, AREA_SOLID, AREA_ITEM);
+				/* A way up counts as something around you. A staircase is not
+				 * solid -- you walk onto one rather than into it -- so the
+				 * query above cannot see one, and a staircase you cannot find
+				 * is a floor you cannot reach.
+				 */
+				if (@a == null) @a = climb_under(px, py, z);
+				if (@a == null) continue;
+				if (seen.find(a.data1) >= 0) continue;
+				seen.insert_last(a.data1);
+				found.insert_last(a);
+			}
+		}
+		return found;
+	}
+
+	/* Attempt a move of one tile. The server's answer is final.
+	 *
+	 * A TILE IS PASSABLE OR IT IS NOT
+	 * -------------------------------
+	 * There is no radius and no clearance. A body occupies one tile, so the
+	 * only question a move asks is whether the tile it is moving to is free,
+	 * and the answer cannot vary with where in the tile you happen to be.
+	 *
+	 * That is what makes a door as wide to walk through as it is to describe.
+	 * The old model tested a circle of radius 0.3 m against the walls, which
+	 * silently took a body's width out of every opening -- a 1.5 m door left
+	 * 0.9 m, which at a 0.75 m stride was one lane. There is nothing to
+	 * special-case here now, and the doorway branch that used to relax the
+	 * rule is gone with the rule it was relaxing.
+	 *
+	 * `pass_through` is what this mover is allowed to go past. A body sliding
+	 * along the ground is under the height of the things lying about, and is
+	 * certainly not stopped dead by the bicycle it just came off -- so a slide
+	 * passes AREA_ITEM and is still stopped by walls. Nothing else uses it,
+	 * and a wall is never passable.
+	 */
+	move_result try_move(int from_x, int from_y, int from_z, int dx, int dy,
+	                     int64 pass_through = 0) {
+		move_result result;
+		int nx = from_x + dx;
+		int ny = from_y + dy;
+		result.x = from_x; result.y = from_y; result.z = from_z;
+
+		// The edge of the world is a wall like any other: you hear it and
+		// stay put. The camera reports it the same way.
+		if (!inside_bounds(nx, ny, from_z)) {
+			result.blocked = true;
+			result.blocker_name = "the edge of the world";
+			result.blocker_material = "standard";
+			result.blocker_x = nx; result.blocker_y = ny;
+			return result;
+		}
+
+		coordinate_map_area@ hit = map.get_area(float(nx), float(ny), float(from_z),
+		                                        -1, 0.0, null, AREA_SOLID, pass_through);
+		if (@hit != null) {
+			result.blocked = true;
+			result.rigid = (hit.flags & AREA_ITEM) == 0;
+			result.blocker_name = hit.data1;
+			result.blocker_material = hit.data2;
+			// The tile that stopped you, so the bump is heard from the side it
+			// happened on rather than from inside the player's head.
+			result.blocker_x = nx;
+			result.blocker_y = ny;
+			return result;
+		}
+
+		result.moved = true;
+		result.x = nx;
+		result.y = ny;
+		return result;
+	}
+}

@@ -1,0 +1,25 @@
+/* Keep Ctrl+Down local, as on the reference desktop. Losing focus or
+ * opening a menu releases it without converting held Down into movement. */
+class desktop_duck_state {
+    bool ducking;
+    private bool require_release;
+    int update(bool chord,bool gameplay) {
+        if(!gameplay) {
+            if(chord or ducking)require_release=true;
+            if(ducking){ducking=false;return -1;}
+            return 0;
+        }
+        if(!chord)require_release=false;
+        bool wanted=chord and !require_release;
+        if(wanted==ducking)return 0;
+        ducking=wanted;return ducking?1:-1;
+    }
+}
+string desktop_g_action(bool ctrl,bool shift,bool alt) {
+    if(ctrl or alt)return "";
+    return shift?"gather":"pickup";
+}
+string desktop_w_action(bool ctrl,bool shift,bool alt) {
+    if(ctrl or alt)return "";
+    return shift?"dirty":"run";
+}

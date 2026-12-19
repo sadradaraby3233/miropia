@@ -1,0 +1,190 @@
+/* Private Android preview stock assets arrive inside the APK. They cannot be
+ * listed through find_files there, so unpack only the signed manifest's
+ * allowlisted entries to the private application directory. Never overwrite
+ * a player-authored map, custom item, save or local key. Package upgrades
+ * may replace an asset only if its current bytes match the last stock receipt. */
+class android_stock_file {
+    string name,digest;
+    uint64 size;
+}
+
+string android_path_root;
+
+string stock_read(const string&in path){
+    file f;if(!f.open(path,"rb"))return "";
+    string body=f.read();f.close();return body;
+}
+
+bool android_stock_name(const string&in name) {
+    if(name.empty() or name.length()>256 or name.find("\\")>=0 or name.find(":")>=0)return false;
+    string[]@ parts=name.split("/");
+    if(parts.length()<2 or name.starts_with("/") or name.ends_with("/") or name.find("//")>=0)return false;
+    const string acceptable="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ";
+    for(uint i=0;i<parts.length();i++){
+        string part=parts[i];if(part.empty() or part.starts_with(".") or part.ends_with(".") or part.ends_with(" "))return false;
+        for(uint j=0;j<part.length();j++)if(acceptable.find(part.substr(j,1))<0)return false;
+    }
+    if(parts[0]=="sounds")return name.ends_with(".ogg") or name.ends_with(".wav") or name.ends_with(".mp3");
+    if(parts[0]=="dist")return parts.length()==2 and (parts[1]=="readme.txt" or parts[1]=="changelog.txt");
+    if(parts[0]!="server")return false;
+    if(parts.length()==2)return parts[1]=="motd.txt";
+    if(parts.length()!=3)return false;
+    if(parts[1]=="map")return name.ends_with(".map");
+    return (parts[1]=="items" or parts[1]=="recipes" or parts[1]=="npcs" or parts[1]=="data") and name.ends_with(".json");
+}
+
+const string ANDROID_STOCK_RECEIPT = "qa-stock-installed.txt";
+const string ANDROID_STOCK_STAGE = ".qa-stage";
+const string ANDROID_STOCK_BACKUP = ".qa-stock-bak";
+
+bool android_stock_manifest(const string&in manifest,android_stock_file@[]&out files) {
+    if(manifest.empty() or manifest.length()>512000)return false;
+    dictionary seen;
+    const string hex="0123456789abcdef";
+    bool map_seen=false,motd_seen=false,sound_seen=false;
+    string[]@ lines=manifest.split("\n");
+    for(uint i=0;i<lines.length();i++){
+        string line=lines[i];if(line.ends_with("\r"))line=line.substr(0,line.length()-1);
+        if(line.empty())continue;
+        string[]@ fields=line.split("|");
+        if(fields.length()!=3 or !android_stock_name(fields[0]) or seen.exists(fields[0].lower()) or fields[1].length()!=64)return false;
+        for(uint j=0;j<fields[1].length();j++)if(hex.find(fields[1].substr(j,1))<0)return false;
+        int expected=parse_int(fields[2]);if(expected<1 or expected>24000000 or fields[2]!=""+expected)return false;
+        android_stock_file@ f=android_stock_file();f.name=fields[0];f.digest=fields[1];f.size=uint64(expected);
+        files.insert_last(f);seen.set(f.name.lower(),true);
+        map_seen=map_seen or f.name=="server/map/starting.map";
+        motd_seen=motd_seen or f.name=="server/motd.txt";
+        sound_seen=sound_seen or f.name.starts_with("sounds/");
+    }
+    return map_seen and motd_seen and sound_seen;
+}
+
+bool android_matches_stock(const string&in bytes,android_stock_file@ entry){
+    return @entry!=null and bytes.length()==entry.size and string_hash_sha256(bytes)==entry.digest;
+}
+
+// Rename without overwrite. An interrupted swap keeps an old complete file
+// available; the next launch restores it before considering a new update.
+bool android_write_stock(const string&in path,const string&in bytes){
+    string stage=path+ANDROID_STOCK_STAGE,backup=path+ANDROID_STOCK_BACKUP;
+    if(directory_exists(path) or file_exists(backup))return false;
+    file dst;if(!dst.open(stage,"wb"))return false;
+    uint wrote=dst.write(bytes);dst.close();
+    if(wrote!=bytes.length() or stock_read(stage)!=bytes){file_delete(stage);return false;}
+    if(file_exists(path) and !file_move(path,backup)){file_delete(stage);return false;}
+    if(!file_move(stage,path)){
+        if(!file_exists(path) and file_exists(backup))file_move(backup,path);
+        file_delete(stage);return false;
+    }
+    if(file_exists(backup))file_delete(backup);
+    return true;
+}
+
+bool android_extract_stock(const string&in asset_root,const string&in install_root) {
+    string manifest=stock_read(asset_root+"manifest.txt");
+    android_stock_file@[] files;
+    if(!android_stock_manifest(manifest,files))return false;
+    string receipt=install_root+ANDROID_STOCK_RECEIPT,prior_receipt=receipt+ANDROID_STOCK_BACKUP;
+    if(!file_exists(receipt) and file_exists(prior_receipt)){
+        android_stock_file@[] recovered;
+        if(!android_stock_manifest(stock_read(prior_receipt),recovered) or !file_move(prior_receipt,receipt))return false;
+    }
+    string previous=stock_read(receipt);
+    android_stock_file@[] old;
+    dictionary shipped;
+    if(android_stock_manifest(previous,old)){
+        for(uint i=0;i<old.length();i++)shipped.set(old[i].name,@old[i]);
+        // The active receipt was validated. A prior completed receipt swap
+        // may have stopped before removing its own obsolete rollback file.
+        if(file_exists(prior_receipt))file_delete(prior_receipt);
+    }
+    // The starting map may reference new catalog entries. Process those
+    // first so a resumed update does not put the new map ahead of its assets.
+    for(uint i=0;i<files.length();i++)if(files[i].name=="server/map/starting.map"){
+        android_stock_file@ start=files[i];files.remove_at(i);files.insert_last(start);break;
+    }
+    for(uint i=0;i<files.length();i++) {
+        android_stock_file@ f=files[i];string to=install_root+f.name;
+        // The authoring tools own their recovery files even when another copy
+        // is also present. Do not update such a path during app bootstrap.
+        if(f.name.starts_with("server/") and (file_exists(to+".editor-bak") or file_exists(to+".builder-bak")
+            or file_exists(to+".editor-tmp") or file_exists(to+".builder-tmp")))continue;
+        android_stock_file@ prior;
+        shipped.get(f.name,@prior);
+        string rollback=to+ANDROID_STOCK_BACKUP;
+        if(file_exists(rollback)){
+            bool known=android_matches_stock(stock_read(rollback),prior);
+            if(!file_exists(to)){
+                if(!known or !file_move(rollback,to))return false;
+            }else{
+                // A completed update (or restored old asset) can finish
+                // cleaning up. If someone has since edited the path, keep
+                // the backup as evidence and leave the current file alone.
+                string current=stock_read(to);
+                if(!known or (!android_matches_stock(current,f) and !android_matches_stock(current,prior)))continue;
+                if(!file_delete(rollback))return false;
+            }
+        }
+        if(file_exists(to)){
+            // Apps from before receipts, and files different from the last
+            // shipped bytes, are never replaced by a package update.
+            if(@prior==null or f.digest==prior.digest or !android_matches_stock(stock_read(to),prior))continue;
+        }
+        string bytes=stock_read(asset_root+f.name);
+        if(!android_matches_stock(bytes,f))return false;
+        string parent=to.substr(0,to.find_last("/"));
+        if(!directory_exists(parent) and !directory_create(parent))return false;
+        if(!android_write_stock(to,bytes))return false;
+    }
+    return previous==manifest or android_write_stock(receipt,manifest);
+}
+
+/* Refuse to replace the key if any of the three stores that use it, or
+ * one of their recovery copies, already exists. Read names, not contents.
+ */
+bool android_existing_records(const string&in root,const string&in settings_path){
+    string players=root+"server/players/";
+    string[]@ records=find_files(players+"*.plinfo*");
+    for(uint i=0;i<records.length();i++){
+        if(records[i].ends_with(".plinfo") or records[i].ends_with(".plinfo.bak") or records[i].ends_with(".plinfo.tmp"))return true;
+    }
+    string desk=players+"help-desk.dat";
+    if(file_exists(desk) or file_exists(desk+".editor-bak") or file_exists(desk+".editor-tmp"))return true;
+    return !settings_path.empty() and (file_exists(settings_path) or
+        file_exists(settings_path+".nvgt-bak") or file_exists(settings_path+".nvgt-stage"));
+}
+
+/* This private test profile is not the public Android Keystore format. Read
+ * entropy from the operating system; never use gameplay randomness or a key
+ * in the APK. Refuse to make a new key if there is a world to unlock. */
+bool android_preview_key(const string&in root,const string&in settings_path=""){
+    string target=root+"datakey.txt";
+    if(file_exists(target)) {
+        string have=stock_read(target).lower();if(have.length()!=64)return false;
+        const string hex="0123456789abcdef";
+        for(uint i=0;i<have.length();i++)if(hex.find(have.substr(i,1))<0)return false;
+        return true;
+    }
+    if(android_existing_records(root,settings_path))return false;
+    file entropy;if(!entropy.open("/dev/urandom","rb"))return false;
+    string raw=entropy.read(32);entropy.close();if(raw.length()!=32)return false;
+    string candidate=string_hash_sha256(raw);
+    string stage=target+".qa-stage";
+    file f;if(!f.open(stage,"wb"))return false;
+    uint size=f.write(candidate);f.close();
+    if(size!=64 or stock_read(stage)!=candidate or !file_move(stage,target)){file_delete(stage);return false;}
+    return true;
+}
+
+bool prepare_android_preview(const string&in company,const string&in product){
+    if(PLATFORM.lower().find("android")<0)return true;
+    string root=get_preferences_path("Miropia","NVGT-Android-Private-QA");
+    if(root.empty())return false;if(!root.ends_with("/"))root+="/";
+    if(!android_extract_stock("qa-stock/",root))return false;
+    string players=root+"server/players";
+    if(!directory_exists(players) and !directory_create(players))return false;
+    string prefs=get_preferences_path(company,product);
+    if(prefs.empty() or !android_preview_key(root,prefs+(prefs.ends_with("/")?"":"/")+"settings.ini"))return false;
+    android_path_root=root;
+    return true;
+}

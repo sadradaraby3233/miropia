@@ -1,0 +1,50 @@
+bool workshop_busy=false;
+void open_workshop_form() {
+    json_object@ reply=link.workshop_form_data;
+    @link.workshop_form_data=null;
+    workshop_busy=true;
+    run_workshop_form(reply);
+    workshop_busy=false;
+}
+bool ask_workshop_field(json_object@ data,json_object@ values,const string&in title,const string&in key,const string&in label,uint limit) {
+    bool ok;
+    string answer=ask_text_checked(title,label,field_string(values,key),limit,ok);
+    if (ok) data.set(key,answer);
+    return ok;
+}
+void run_workshop_form(json_object@ reply) {
+    string mode=field_string(reply,"mode"),title=field_string(reply,"title");
+    json_object@ values=reply.is_object("values")?reply.get_object("values"):null;
+    if (@values==null) return;
+    json_object data;
+    if (mode=="confirm") {
+        ui.reset(title);ui.add("Keep drafting","no");ui.add("Publish to the running world","yes");
+        if (ui.run(@clock)=="yes" and link.in_world) {
+            data.set("token",field_string(values,"token"));link.submit_workshop(@data,"publish");
+        }
+        return;
+    }
+    if (mode=="new" and !ask_workshop_field(@data,values,title,"id","New unique activity ID",56)) return;
+    if (mode=="new" or mode=="details") {
+        if (!ask_workshop_field(@data,values,title,"name","Activity name",70) or !ask_workshop_field(@data,values,title,"summary","Instructions",190)
+            or !ask_workshop_field(@data,values,title,"pay","Coins on completion, 0 through 50",3)
+            or !ask_workshop_field(@data,values,title,"cooldown","Cooldown in seconds, at least 45 if paid",5)) return;
+    }
+    if (mode=="new" or mode=="start" or mode=="step") {
+        if (!ask_workshop_field(@data,values,title,"label","Name of this location",70) or !ask_workshop_field(@data,values,title,"approach","Plain directions for getting here",230)) return;
+    }
+    if (mode=="step") {
+        string id=field_string(values,"id");data.set("id",id);
+        if (!id.empty()) {
+            ui.reset("Which location should the objective use?");ui.add("Keep its current location","stay");ui.add("Move it to where I stand","move");
+            string move=ui.run(@clock);if (move.empty()) return;
+            data.set("move",move=="move");
+        }
+        if (!ask_workshop_field(@data,values,title,"action_text","What the player does",125) or !ask_workshop_field(@data,values,title,"result","What happens",190)) return;
+        if (!field_bool(values,"branches") and !ask_workshop_field(@data,values,title,"item","Optional bag item to hand in, blank for none",56)) return;
+        if (!ask_workshop_field(@data,values,title,"choice_a","First choice label, blank for none",125)
+            or !ask_workshop_field(@data,values,title,"choice_b","Second choice label, blank for none",125)) return;
+    }
+    ui.reset("Save these changes to your draft? The live world stays as it is.");ui.add("Cancel","no");ui.add("Save to draft","yes");
+    if (ui.run(@clock)=="yes" and link.in_world) link.submit_workshop(@data,mode);
+}

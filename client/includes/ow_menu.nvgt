@@ -1,0 +1,249 @@
+/* ow_menu.nvgt - our thin layer over NVGT's menu.nvgt.
+ *
+ * menu.nvgt already does almost everything menus.txt asked for: click, select,
+ * edge, wrap, open and close sounds, a wrap toggle, ctrl+F search, ctrl+G
+ * go-to-index, first-letter navigation and pack loading. This does not
+ * reimplement any of it. It adds the four things that are ours:
+ *
+ *   1. Our sound names and settings, applied once rather than at every call.
+ *   2. Driving monitor() from our own loop, and pumping the world from it, so
+ *      neither the tick clock nor the connection stops while a menu is open.
+ *      menu::run() blocks, which is fine offline and wrong the moment there is
+ *      a server expecting to hear from us.
+ *   3. Spacebar repeats the focused item -- the one place position and count
+ *      are spoken, because the player asked.
+ *   4. Page up and page down adjust music volume, per menus.txt. This has to
+ *      live here because audio_form uses those keys for list paging.
+ *
+ * See aidocks/02-input-and-menus.md, section 4.
+ */
+
+#include "menu.nvgt"
+#include "settings_store.nvgt"
+#include "sounds.nvgt"
+#include "mixers.nvgt"
+#include "input_modes.nvgt"
+#include "../../shared/tick.nvgt"
+
+const double MUSIC_VOLUME_STEP = 5.0;
+
+/* Called as the focused item changes, with that item's id.
+ *
+ * This is what lets a flat menu preview: the builder plays the surface you
+ * have just landed on, so you choose gravel because it sounded like gravel.
+ * The reference does the same thing inside an audio_form; doing it on a flat
+ * menu keeps non-negotiable 8 -- a list of choices is what a menu is for, and
+ * a form here would re-implement the screen reader's list for no gain.
+ */
+funcdef void menu_focus_callback(const string&in id);
+
+class ow_menu {
+	menu m;
+	private sound_library@ assets;
+	private sound@ music;
+	// Cleared by reset(), so a preview cannot outlive the menu that wanted it.
+	private menu_focus_callback@ on_focus = null;
+	private int last_focus = -2;
+	/* True while run() is monitoring.
+	 *
+	 * Now that a menu pumps the world, anything the pump does can reach back
+	 * in here -- and a packet that opened a second menu would reset() the
+	 * items out from under the first one while it was still being read. There
+	 * is one ow_menu in the client, so asking whether it is already busy is
+	 * the whole guard; the caller defers rather than nesting.
+	 */
+	private bool in_run = false;
+	bool get_running() const property { return in_run; }
+
+	void preview_with(menu_focus_callback@ f) { @on_focus = @f; last_focus = -2; }
+
+	void init(sound_library@ lib, sound@ music_handle = null) {
+		@assets = @lib;
+		@music = @music_handle;
+		apply_sounds();
+		apply_settings();
+	}
+
+	// menu.nvgt takes plain paths, so hand it what the resolver found. Prefix
+	// and suffix stay empty because resolution already happened.
+	private void apply_sounds() {
+		if (@assets == null) return;
+		m.sounds_prefix = "";
+		m.sounds_suffix = "";
+		m.click_sound = assets.resolve("ui/menuclick");
+		m.select_sound = assets.resolve("ui/menuenter");
+		m.edge_sound = assets.resolve("ui/menuedge");
+		m.wrap_sound = assets.resolve("ui/menuwrap");
+	}
+
+	void apply_settings() {
+		m.wrap = config.menu_wrap;
+		m.first_letter_navigation = config.menu_first_letter_nav;
+		m.repeat_boundary_items = config.menu_repeat_boundary;
+		/* Focus the first item as the menu opens.
+		 *
+		 * menu.nvgt defaults this to false, which leaves the list position at
+		 * -1: nothing is focused, so the intro announces nothing, and the first
+		 * arrow press has no boundary to be at -- which is why pressing up
+		 * immediately did not wrap to the last item. Both symptoms are the same
+		 * cause.
+		 *
+		 * Must be set before any add(), because add_item passes it through as
+		 * add_list_item's focus_if_first.
+		 */
+		m.focus_first_item = true;
+	}
+
+	void reset(const string&in intro = "") {
+		m.delete_all_items();
+		m.intro_text = intro;
+		m.automatic_intro = true;
+		@on_focus = null;
+		last_focus = -2;
+		apply_settings();
+	}
+
+	void add(const string&in text, const string&in id) { m.add_item(text, id); }
+
+	/* Run the menu. Returns the selected item's id, or "" if the player
+	 * escaped.
+	 *
+	 * WHILE A MENU IS OPEN, THE WORLD KEEPS RUNNING
+	 *
+	 * This used to be `clock.advance(); wait(5);` and nothing else, which
+	 * meant every menu reached from inside the world -- trading, the person
+	 * menu, the things and places lists, the channel chooser, the sign-out
+	 * confirmation, the builder -- stopped reading the socket for as long as
+	 * it was open. On somebody else's server that is an ENet timeout waiting
+	 * to happen: the player is dropped for being idle by a menu they were
+	 * reading. On our own it froze the local world, so a fire stopped burning
+	 * down and a pan stopped cooking while the bag was open, which is a pause,
+	 * and aidocks/02 is explicit that there is no pausing a shared world.
+	 *
+	 * aidocks/02 6b already said every form goes through one helper and there
+	 * is no second way. Menus were the second way. pump_the_world() is a
+	 * no-op before the client installs it, so the main menu and the account
+	 * screens are unaffected.
+	 */
+	string run(tick_clock@ clock,menu_alive_callback@ stay=null,menu_focus_callback@ preview_select=null) {
+		input.push(MODE_MENU);
+		in_run = true;
+		string chosen = "";
+		/* Wait for whatever opened this menu to be let go of.
+		 *
+		 * A dialog dismissed with enter, or a sign-out confirmed with it, was
+		 * followed by this menu selecting its first item on the same press --
+		 * key repeat fires again while the key is still down. Two ticks after
+		 * signing out, the server saw the player log straight back in.
+		 */
+		while (key_down(KEY_RETURN) or key_down(KEY_NUMPAD_ENTER) or key_down(KEY_ESCAPE)
+		       or key_down(KEY_SPACE)) {
+			if(@stay!=null and !stay()){in_run=false;input.pop();return "";}
+			pump_the_world();
+			if (@clock != null) clock.advance();
+			wait(5);
+		}
+		while (true) {
+			pump_the_world();
+			if (@clock != null) clock.advance();
+			wait(5);
+			if(@stay!=null and !stay())break;
+			if (!m.monitor()) {
+				int index = m.selected_item;
+				if(index>=0 and @preview_select!=null) {
+					last_focus=m.focused_item;preview_select(m.selected_item_id);
+					while((key_down(KEY_RETURN) or key_down(KEY_NUMPAD_ENTER)) and (@stay==null or stay())) {pump_the_world();wait(5);}
+					continue;
+				}
+				if (index >= 0) chosen = m.selected_item_id;
+				break;
+			}
+			handle_extras();
+			// After monitor(), so the item the player has just arrived on is
+			// the one previewed.
+			if (@on_focus != null) {
+				int now = m.focused_item;
+				if (now != last_focus and now >= 0) {
+					last_focus = now;
+					on_focus(m.get_item_id(now));
+				}
+			}
+		}
+		in_run = false;
+		input.pop();
+		return chosen;
+	}
+
+	private void handle_extras() {
+		if(m.item_count>0 and key_pressed(KEY_HOME))m.set_focused_item(0,true);
+		if(m.item_count>0 and key_pressed(KEY_END))m.set_focused_item(m.item_count-1,true);
+		// Spacebar repeats, with detail. aidocks/01 forbids volunteering "2 of
+		// 3"; it does not forbid answering when the player asks for it.
+		if (key_pressed(KEY_SPACE) and !input.any_modifier()) {
+			int i = m.focused_item;
+			if (i >= 0) {
+				say(m.get_item_text(i) + ", " + (i + 1) + " of " + m.item_count,
+				    SPEECH_RESPONSE);
+			}
+		}
+		if (@music == null) return;
+		if (key_pressed(KEY_PAGEUP)) adjust_music(MUSIC_VOLUME_STEP);
+		if (key_pressed(KEY_PAGEDOWN)) adjust_music(-MUSIC_VOLUME_STEP);
+	}
+
+	private void adjust_music(double delta) {
+		double v = config.volume_music + delta;
+		if (v > 0.0) v = 0.0;
+		if (v < -100.0) v = -100.0;
+		config.volume_music = v;
+		/* Through the mixer, not the track's own volume.
+		 *
+		 * Setting the sound directly moved only whatever happened to be
+		 * playing at that moment, and left a track's own level -- a quiet
+		 * music zone, say -- overwritten by the player's global setting the
+		 * next time they touched these keys. The mixer is where a category
+		 * volume belongs; the track's own volume is the map's business.
+		 */
+		mixers.apply(@config);
+		config.save();
+	}
+}
+
+/* A text file as a menu, one line per item.
+ *
+ * This is how the changelog and the readme are read in game. A flat menu, not
+ * a form: the player arrows through lines at their own pace, and every line is
+ * a normal menu item, so search and first-letter navigation work on the
+ * documentation too.
+ */
+string[]@ read_document(const string&in path) {
+	string[] lines;
+	file f;
+	if (!f.open(path, "rb")) return lines;
+	string content = f.read();
+	f.close();
+	string[]@ raw = content.split("\n");
+	for (uint i = 0; i < raw.length(); i++) {
+		string line = raw[i];
+		// Trailing control characters -- a carriage return on Windows-written
+		// files -- would otherwise be announced as a stray character.
+		while (line.length() > 0 and line[line.length() - 1] <= " ")
+			line = line.substr(0, line.length() - 1);
+		// Blank lines are structure for a sighted reader and dead menu items
+		// for everyone else. Drop them.
+		if (line.length() > 0) lines.insert_last(line);
+	}
+	return lines;
+}
+
+void show_document(ow_menu@ ui, tick_clock@ clock, const string&in path,
+                   const string&in title, const string&in missing) {
+	string[]@ lines = read_document(path);
+	if (lines.length() == 0) {
+		say(missing, SPEECH_RESPONSE);
+		return;
+	}
+	ui.reset(title);
+	for (uint i = 0; i < lines.length(); i++) ui.add(lines[i], "line" + i);
+	ui.run(clock);
+}

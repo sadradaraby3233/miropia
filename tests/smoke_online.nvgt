@@ -1,0 +1,283 @@
+// Two clients, one server, over a real socket: register, sign in, walk, chat.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+game_server srv;
+const uint16 TEST_PORT = 37411;
+
+void pump(session@ a, session@ b, uint iterations = 60) {
+	for (uint i = 0; i < iterations; i++) {
+		srv.poll();
+		srv.broadcast_snapshots();
+		if (@a != null) a.poll();
+		if (@b != null) b.poll();
+		wait(5);
+	}
+}
+
+bool settle(session@ a, session@ b, uint max_iterations = 400) {
+	for (uint i = 0; i < max_iterations; i++) {
+		srv.poll();
+		srv.broadcast_snapshots();
+		if (@a != null) a.poll();
+		if (@b != null) b.poll();
+		if ((@a == null or a.in_world or a.state == SESSION_FAILED)
+			and (@b == null or b.in_world or b.state == SESSION_FAILED)) return true;
+		wait(5);
+	}
+	return false;
+}
+
+void main() {
+	// Fresh accounts each run.
+	string[] names = {"alpha", "bravo"};
+	for (uint i = 0; i < names.length(); i++) {
+		string p = "../server/players/" + names[i] + ".plinfo";
+		if (file_exists(p)) file_delete(p);
+	}
+
+	check("server starts", srv.start(TEST_PORT, "testkey0123456789testkey0123456789", true));
+	srv.set_quiet();
+
+	tlog("");
+	tlog("-- registering over the wire --");
+	session a;
+	check("register sent", a.create_account("127.0.0.1", TEST_PORT, "alpha", "Hunter2!x",
+		"a@example.com", 1995, 3, 3));
+	check("handshake settled", settle(@a, null));
+	check("alpha is in the world", a.in_world, session_state_name(a.state) + " " + a.failure);
+	check("got a motd", !a.motd.empty());
+	check("got a place", a.place == "your bedroom", a.place);
+	check("server counts one player", srv.player_count == 1, "" + srv.player_count);
+	tlog("");
+
+	tlog("-- the password never crossed the wire --");
+	// The account file holds a salt and hash the server never saw plaintext for.
+	check("account file written", file_exists("../server/players/alpha.plinfo"));
+	file f; f.open("../server/players/alpha.plinfo", "rb");
+	string raw = f.read(); f.close();
+	check("no password in the stored account", raw.find("Hunter2") < 0);
+	tlog("");
+
+	tlog("-- a second player joins --");
+	session b;
+	b.create_account("127.0.0.1", TEST_PORT, "bravo", "Hunter3!x", "b@example.com", 1996, 4, 4);
+	check("bravo settled", settle(@a, @b));
+	check("bravo is in the world", b.in_world, session_state_name(b.state) + " " + b.failure);
+	check("server counts two", srv.player_count == 2, "" + srv.player_count);
+	pump(@a, @b, 40);
+	check("alpha was told bravo arrived", a.notices.length() > 0,
+		a.notices.length() > 0 ? a.notices[0] : "(nothing)");
+	tlog("");
+
+	tlog("-- they can see each other --");
+	pump(@a, @b, 40);
+	/* Bravo is among them, not necessarily alone.
+	 *
+	 * NPCs share the peer list with players -- to the ear there is no
+	 * difference between somebody walking past and somebody walking past, so
+	 * the client should not have to care either. An earlier version of this
+	 * check assumed exactly one other person and started failing the moment
+	 * the world had anyone living in it.
+	 */
+	int found_bravo = -1;
+	for (uint i = 0; i < a.others.length(); i++)
+		if (a.others[i].name == "bravo") found_bravo = int(i);
+	check("alpha sees other people", a.others.length() >= 1, "" + a.others.length());
+	check("and bravo is among them", found_bravo >= 0,
+		a.others.length() > 0 ? a.others[0].name : "(none)");
+	tlog("");
+
+	// The actor gets a private cue with no coordinates; a bystander gets
+	// the audible event at the pickup position, not a private notice.
+	srv.teleport("alpha", 40, 16, 0);
+	srv.teleport("bravo", 41, 16, 0);
+	pump(@a, @b, 15);
+	a.notice_sounds.resize(0); b.notice_sounds.resize(0);
+	a.heard.resize(0); b.heard.resize(0);
+	srv.drop_in_front("alpha", "mug");
+	a.pick_up(0);
+	pump(@a, @b, 35);
+	check("pickup sound is private and centered for the actor",
+		a.notice_sounds.find("items/get/mug") >= 0 and a.heard.is_empty());
+	bool witnessed_pickup = false;
+	for (uint i = 0; i < b.heard.length(); i++)
+		if (b.heard[i].starts_with("items/get/mug,")) witnessed_pickup = true;
+	check("pickup is positional for the witness",
+		witnessed_pickup and b.notice_sounds.find("items/get/mug") < 0);
+
+	tlog("-- walking is server-decided --");
+	double before = a.y;
+	for (uint i = 0; i < 40; i++) { a.move(1.0, 0.0, false); pump(@a, @b, 2); }
+	check("alpha moved", a.y != before, before + " -> " + a.y);
+	check("and the server agrees where", a.place == "your bedroom" or !a.place.empty(), a.place);
+	tlog("");
+
+	tlog("-- chat reaches the other player --");
+	a.chat_lines.resize(0); b.chat_lines.resize(0);
+	a.say_to_world("hello world");
+	pump(@a, @b, 60);
+	check("bravo heard it", b.chat_lines.length() > 0,
+		b.chat_lines.length() > 0 ? b.chat_lines[0] : "(nothing)");
+	if (b.chat_lines.length() > 0)
+		check("with the sender named", b.chat_lines[0].find("alpha") >= 0, b.chat_lines[0]);
+	check("alpha heard their own line", a.chat_lines.length() > 0);
+	tlog("");
+
+	tlog("-- chat is rate limited --");
+	b.chat_lines.resize(0);
+	for (uint i = 0; i < 5; i++) { a.say_to_world("spam " + i); pump(@a, @b, 3); }
+	pump(@a, @b, 40);
+	check("a burst does not all get through", b.chat_lines.length() < 5,
+		"" + b.chat_lines.length());
+	tlog("");
+
+	tlog("-- remote players are interpolated, not snapped --");
+	// Walk bravo while alpha watches, and check alpha renders them smoothly
+	// behind the newest sample rather than jumping to it.
+	a.set_tick(1000);
+	pump(@a, @b, 20);
+	check("alpha has samples of people nearby", a.others.length() >= 1,
+		"" + a.others.length());
+	if (a.others.length() >= 1) {
+		remote_player@ o = a.others[0];
+		check("bravo carries a surface", !o.surface.empty(), o.surface);
+		// Feed two known samples and step the render between them.
+		o.sample(0.0, 0.0, 0.0, "carpet", 100);
+		o.sample(0.0, 10.0, 0.0, "carpet", 160);
+		o.advance_render(160, 6);
+		double partway = o.render_y;
+		check("renders behind the newest sample, not at it",
+			partway > 0.0 and partway < 10.0, "" + partway);
+		o.advance_render(200, 6);
+		check("catches up as time passes", o.render_y >= partway, o.render_y + " from " + partway);
+		check("never overshoots the newest sample", o.render_y <= 10.0, "" + o.render_y);
+	}
+	tlog("");
+
+	tlog("-- and their footsteps fire on distance --");
+	remote_player walker;
+	/* Twelve units -- six metres -- walked over two seconds.
+	 *
+	 * The samples are whole units, because that is what the server sends. What
+	 * is measured between them is the *rendered* motion, which is in metres
+	 * and fractional on purpose: interpolation exists to stop a remote body
+	 * jumping between the discrete places it is reported at.
+	 */
+	walker.sample(0, 0, 0, "concrete", 0);
+	int steps = 0;
+	for (uint64 t = 1; t <= 120; t++) {
+		walker.sample(0, int(t / 10), 0, "concrete", t);
+		if (walker.step_due(walker.advance_render(t, 6), to_metres(STEP_LENGTH))) steps++;
+	}
+	// Six metres at half a metre a step is twelve, give or take the tick grid.
+	check("about one step per half metre over six", steps >= 9 and steps <= 13, "" + steps);
+	tlog("");
+
+	tlog("-- F1: the server reports how many are online --");
+	pump(@a, @b, 40);
+	check("alpha is told two are online", a.online == 2, "" + a.online);
+	check("so is bravo", b.online == 2, "" + b.online);
+	tlog("");
+
+	tlog("-- F2: ping comes from ENet, not from us --");
+	check("a round trip time is available", a.ping < 5000, a.ping + "ms");
+	tlog("");
+
+	tlog("-- F3: the motd is kept, not re-fetched --");
+	check("still held after playing", !a.motd.empty());
+	tlog("");
+
+	tlog("-- F5: chat channels keep languages apart --");
+	a.set_channel("spanish");
+	pump(@a, @b, 40);
+	check("alpha moved channel", a.channel == "spanish", a.channel);
+	check("and was told", a.notices.length() > 0,
+		a.notices.length() > 0 ? a.notices[a.notices.length()-1] : "(nothing)");
+	a.notices.resize(0); b.chat_lines.resize(0);
+	pump(@a, @b, 60);   // clear the chat cooldown
+	a.say_to_world("hola");
+	pump(@a, @b, 60);
+	check("bravo on English does NOT hear the Spanish channel",
+		b.chat_lines.length() == 0,
+		b.chat_lines.length() > 0 ? b.chat_lines[0] : "");
+	b.set_channel("spanish");
+	pump(@a, @b, 90);
+	b.chat_lines.resize(0);
+	a.say_to_world("hola de nuevo");
+	pump(@a, @b, 60);
+	check("but does once on the same channel", b.chat_lines.length() > 0,
+		b.chat_lines.length() > 0 ? b.chat_lines[0] : "(nothing)");
+	tlog("");
+
+	tlog("-- an invented channel is refused, not honoured --");
+	b.set_channel("klingon");
+	pump(@a, @b, 40);
+	check("falls back to English rather than a private room",
+		b.channel == "english", b.channel);
+	tlog("");
+
+	tlog("-- signing in again with the right password --");
+	a.leave();
+	pump(null, @b, 40);
+	session again;
+	again.sign_in("127.0.0.1", TEST_PORT, "alpha", "Hunter2!x");
+	check("settled", settle(@again, @b));
+	check("signed back in", again.in_world, session_state_name(again.state) + " " + again.failure);
+	tlog("");
+
+	tlog("-- signing in from a saved credential, with no password at all --");
+	// What a first sign-in leaves behind is exactly what the next one needs.
+	string keep_hash = again.credential_hash;
+	string keep_salt = again.credential_salt;
+	check("a credential was left behind", !keep_hash.empty() and !keep_salt.empty());
+	again.leave();
+	pump(null, @b, 40);
+	session quick;
+	quick.sign_in_stored("127.0.0.1", TEST_PORT, "alpha", keep_hash, keep_salt);
+	check("settled", settle(@quick, @b));
+	check("in the world without typing a password", quick.in_world,
+		session_state_name(quick.state) + " " + quick.failure);
+	quick.leave();
+	pump(null, @b, 40);
+	tlog("");
+
+	tlog("-- a stale saved credential is reported as such --");
+	session stale;
+	stale.sign_in_stored("127.0.0.1", TEST_PORT, "alpha", "not-the-hash", keep_salt);
+	settle(@stale, null);
+	check("refused", stale.state == SESSION_FAILED, session_state_name(stale.state));
+	check("flagged as a stored credential the client should forget",
+		stale.stored_credential_rejected);
+	tlog("");
+
+	tlog("-- a saved credential for a different salt asks for the password --");
+	session wrongsalt;
+	wrongsalt.sign_in_stored("127.0.0.1", TEST_PORT, "alpha", keep_hash, "some-other-salt");
+	settle(@wrongsalt, null);
+	check("refused before sending anything", wrongsalt.state == SESSION_FAILED);
+	check("and says to enter the password", wrongsalt.failure.find("password") >= 0,
+		wrongsalt.failure);
+	tlog("");
+
+	tlog("-- and refused with the wrong one --");
+	session wrong;
+	wrong.sign_in("127.0.0.1", TEST_PORT, "alpha", "NotThePass1!");
+	settle(@wrong, null);
+	check("refused", wrong.state == SESSION_FAILED, session_state_name(wrong.state));
+	check("with a reason", !wrong.failure.empty(), wrong.failure);
+	check("that does not reveal whether the account exists",
+		wrong.failure.find("do not match") >= 0, wrong.failure);
+	tlog("");
+
+	again.leave(); b.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

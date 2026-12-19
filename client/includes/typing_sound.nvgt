@@ -1,0 +1,22 @@
+/* Do not read or consume the input subsystem's typed character queue. A
+ * text form owns that queue. Observe the accepted edit, then play a cue. */
+#include "settings_store.nvgt"
+#include "world_audio.nvgt"
+#include "output.nvgt"
+string typing_edit_sound(const string&in before,const string&in after) {
+    if(before==after)return "";
+    if(after.length()<before.length())return "ui/keyboard/backspace";
+    uint first=0;
+    while(first<before.length() and first<after.length() and before.substr(first,1)==after.substr(first,1))first++;
+    return first<after.length() and after.substr(first,1)==" "?"ui/keyboard/space":"ui/keyboard/letter";
+}
+void hear_typing_edit(const string&in before,const string&in after) {
+    if(!config.keyboard_sounds)return;
+    string cue=typing_edit_sound(before,after);if(!cue.empty())audio.play_ui(cue,-9);
+}
+void hear_typing_enter() { if(config.keyboard_sounds)audio.play_ui("ui/keyboard/enter",-9); }
+void toggle_typing_sounds() {
+    config.keyboard_sounds=!config.keyboard_sounds;
+    bool saved=config.save();
+    say((config.keyboard_sounds?"Keyboard sounds on.":"Keyboard sounds off.")+(saved?"":" This change could not be saved."),SPEECH_RESPONSE);
+}

@@ -1,0 +1,54 @@
+/* server.nvgt - the standalone server entry point.
+ *
+ * Run it to test the standalone world on this machine:
+ *
+ *     nvgt server/server.nvgt
+ *
+ * The simulation itself lives in includes/game_server.nvgt, so the client can
+ * construct the identical thing in-process for single player.
+ */
+
+#include "includes/game_server.nvgt"
+#include "../shared/server_address.nvgt"
+
+void main() {
+	game_server server;
+	string key = "";
+	file f;
+	string[] candidates = {"../datakey.txt", "datakey.txt"};
+	for (uint i = 0; i < candidates.length(); i++) {
+		if (!f.open(candidates[i], "rb")) continue;
+		key = f.read();
+		f.close();
+		while (key.length() > 0 and key[key.length() - 1] <= " ")
+			key = key.substr(0, key.length() - 1);
+		break;
+	}
+	if (key.empty()) {
+		println("error: datakey.txt not found. Account files cannot be read or written.");
+		return;
+	}
+	// The preview exercises both halves locally. The legacy transport must
+	// not be exposed as a production endpoint.
+	if (!server.start(SERVER_PORT, key, true)) {
+		println("error: could not listen on port " + SERVER_PORT + ". Is one already running?");
+		return;
+	}
+	// The window is what makes Escape readable: key_pressed() only sees presses that reached our own
+	// window. A headless host has none to attach, so the attempt fails there and Ctrl+C still stops it.
+	bool windowed = false;
+	if (PLATFORM.lower().find("windows") >= 0)
+		windowed = @show_window("openworld server") != null;
+
+	println("Miropia NVGT local preview server. " + (windowed ? "Escape" : "Ctrl+C") + " to stop.");
+	while (true) {
+		server.poll();
+		server.broadcast_snapshots();
+		if (windowed and key_pressed(KEY_ESCAPE)) {
+			println("stopping.");
+			server.shutdown();
+			return;
+		}
+		wait(5); // also refreshes the window, so the next pass sees the press
+	}
+}

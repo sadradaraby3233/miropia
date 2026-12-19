@@ -1,0 +1,41 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../client/includes/desktop_controls.nvgt"
+const uint16 PORT=37617;
+const string A="desktopalpha",B="desktopbravo",PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);}
+void ticks(uint n){uint64 until=srv.tick+n;while(srv.tick<until)pump();}
+void clean(){string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+bool said(session@ c,const string&in clue){for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(clue)>=0)return true;return false;}
+void main(){
+    desktop_duck_state duck;
+    check("Ctrl+Down enters local duck only once",duck.update(true,true)==1 and duck.ducking and duck.update(true,true)==0);
+    check("releasing either key immediately exits",duck.update(false,true)==-1 and !duck.ducking);
+    duck.update(true,true);
+    check("a menu or loss of focus exits and does not restart on a stale held key",duck.update(true,false)==-1 and !duck.ducking and duck.update(true,true)==0);
+    duck.update(false,true);
+    check("a fresh Ctrl+Down after focus returns enters normally",duck.update(true,true)==1 and duck.ducking);
+    check("G picks up, Shift+G gathers, and Alt+G does neither",desktop_g_action(false,false,false)=="pickup" and desktop_g_action(false,true,false)=="gather" and desktop_g_action(false,false,true).empty());
+    check("plain W toggles gait and Shift+W asks dirtiness and wetness",desktop_w_action(false,false,false)=="run" and desktop_w_action(false,true,false)=="dirty" and desktop_w_action(true,false,false).empty());
+    clean();check("server starts",srv.start(PORT,"desktop-key-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("both peers enter",a.in_world and b.in_world);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,62,53,90,0);ticks(8);
+    uint64 stone=srv.items.drop("stone",63,52,0,srv.tick);a.pick_up(0);ticks(12);a.ask_inventory();ticks(8);
+    check("the G pickup takes the real item into the bag",a.carrying.find("stone,1,")>=0 and @srv.items.by_id(stone)==null);
+    srv.w.add("QA dirt patch",62,62,52,52,0,0,95,AREA_ZONE,"standard","dirt");a.gather();ticks(12);a.ask_inventory();ticks(8);
+    check("the Shift+G action gathers from the authored terrain",a.carrying.find("dirt,1,")>=0);
+    srv.w.add_solid_ref("closed garage panel",64,64,52,52,0,5,"wood");
+    srv.teleport(A,63,52,90,0);ticks(8);uint64 bike=srv.items.drop("bike",65,52,0,srv.tick);a.mount();ticks(14);
+    check("B cannot mount a bicycle through a closed panel",!a.riding and @srv.items.by_id(bike)!=null);
+    srv.teleport(A,66,52,270,0);ticks(9);a.mount();ticks(15);
+    check("standing beside a ground bicycle mounts it without a forced pickup",a.riding and a.vehicle_kind=="bike" and @srv.items.by_id(bike)==null and a.left_hand.empty() and a.right_hand.empty() and !b.riding);
+    a.dismount();ticks(19);
+    check("the same B toggle can dismount without duplicating the bike",!a.riding and (a.left_hand=="bike" or a.right_hand=="bike"));
+    a.mount();ticks(15);check("the held-bike path still requires sitting",!a.riding and said(@a,"Sit down first"));
+    a.sit();ticks(10);a.mount();ticks(15);check("a seated player mounts a held bike and frees the hand",a.riding and !a.sitting and a.left_hand.empty() and a.right_hand.empty());
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

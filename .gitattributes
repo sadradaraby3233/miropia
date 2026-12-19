@@ -7,7 +7,9 @@
 * text=auto
 
 # Pinned to CRLF: the map, item and recipe files are read by the engine's own
+# parsers, and the scripts by the AngelScript compiler, on whatever platform
 # somebody happens to be on.
+*.nvgt text eol=crlf
 *.map text eol=crlf
 *.json text eol=crlf
 *.txt text eol=crlf
@@ -27,16 +29,4 @@
 *.plinfo binary
 *.dat binary
 
-# Vendored upstream artifacts and notices keep the exact upstream bytes.
-/third_party/sdl2/*.dll binary
-/third_party/sdl2/*.tar.gz binary
-/third_party/sdl2/LICENSE-SDL.txt -text
-/third_party/sdl2/README-SDL.txt -text
-
-/third_party/openal-soft/*.dll binary
-/third_party/openal-soft/*.tar.gz binary
-/third_party/openal-soft/LICENSE-OPENAL.txt -text
-/third_party/openal-soft/README-OPENAL.txt -text
-
-/third_party/sdl2/SHA256SUMS.txt text eol=lf
-/third_party/openal-soft/SHA256SUMS.txt text eol=lf
+*.nvgt linguist-language=AngelScript

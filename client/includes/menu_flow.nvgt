@@ -1,0 +1,350 @@
+/* menu_flow.nvgt - the main menu and the ways into the world.
+ *
+ * Logging in, creating an account, setting one, and the local server that
+ * single player quietly runs. Nothing here is gameplay: it ends when
+ * enter_world() hands over to the game loop.
+ *
+ * Uses the client's globals declared in main.nvgt: link, local_host, config,
+ * ui, clock, account_screens. One module, so the order of files does not
+ * matter to AngelScript; it matters to a reader, and main.nvgt is the index.
+ */
+
+/* The shipped docs sit beside the executable in a build, and in dist/ when
+ * running from the source tree. Try both rather than making the developer
+ * copy files around to read their own changelog.
+ */
+/* How loud the menu's own track sits under the menu, before the player's
+ * music volume is applied on top by the mixer. Under the speech, because
+ * every word in a menu matters and the music is furniture.
+ */
+#include "world_help.nvgt"
+const double MENU_MUSIC_VOLUME = -12.0;
+
+string doc_path(const string&in filename) {
+	if(!android_path_root.empty())return android_path_root+"dist/"+filename;
+	if (file_exists(filename)) return filename;
+	if (file_exists("../dist/" + filename)) return "../dist/" + filename;
+	if (file_exists("dist/" + filename)) return "dist/" + filename;
+	return filename;
+}
+
+/* Plays a sound at each point around the listener and names it, so a player
+ * can confirm their headphones are the right way round and that spatial audio
+ * is doing something. Requested by the author for the main menu.
+ */
+void test_speakers() {
+	audio.listener(0.0, 0.0, 0.0, 0.0);
+	string[] names = {"left", "right", "in front", "behind", "above", "below"};
+	double[] xs = {-3.0, 3.0, 0.0, 0.0, 0.0, 0.0};
+	double[] ys = {0.0, 0.0, 3.0, -3.0, 0.0, 0.0};
+	double[] zs = {0.0, 0.0, 0.0, 0.0, 3.0, -3.0};
+	say("Testing speakers. HRTF is " + (config.hrtf ? "on" : "off") + ".",
+	    SPEECH_RESPONSE);
+	for (uint i = 0; i < names.length(); i++) {
+		wait(700);
+		say(names[i], SPEECH_RESPONSE);
+		wait(350);
+		audio.play_at("ui/menuclick", xs[i], ys[i], zs[i]);
+	}
+	wait(900);
+	say("Speaker test finished.", SPEECH_RESPONSE);
+}
+
+/* Signing in joins the world.
+ *
+ * The brief is that logging in spawns you, so there is no second step where a
+ * signed-in player still has to find "play". Signing in gets you a message of
+ * the day and a place, and the menu's first item becomes playing.
+ */
+/* Start the in-process server, once, if we are not joining someone else's.
+ *
+ * Bound to the loopback so a single-player session is not quietly a public
+ * server on the player's network.
+ */
+bool ensure_local_host() {
+	if (hosting) return true;
+	if(config.data_key.empty()) {
+		say("The local world needs its data key before it can start.",SPEECH_CRITICAL);
+		return false;
+	}
+	if (!local_host.start(DEFAULT_PORT, config.data_key, true)) {
+		say("Could not start the local world. Another copy may already be running.",
+		    SPEECH_CRITICAL);
+		return false;
+	}
+	local_host.set_quiet();
+	hosting = true;
+	return true;
+}
+
+/* Exit through the client, not by letting process teardown destroy sockets.
+ * The embedded world has to persist its accounts and clock while it is still
+ * running. This also catches a disconnect still waiting after leaving a menu.
+ * An online client closes its own connection, never the remote server.
+ */
+void close_client_session() {
+	link.leave();
+	if (hosting) {
+		local_host.poll();
+		local_host.shutdown();
+		hosting = false;
+	}
+	signed_in = false;
+}
+
+/* Pump both halves until the connection resolves.
+ *
+ * When hosting, the local server only advances while this runs, so it is
+ * polled here too -- otherwise the handshake has nobody on the other end. When
+ * joining someone else's, the remote server is doing its own polling and this
+ * only drives the client.
+ */
+bool await_session(const string&in what) {
+	say(what, SPEECH_RESPONSE);
+	timer patience;
+	while (patience.elapsed < 10000) {
+		pump_world();
+		if (link.in_world) return true;
+		if (link.state == SESSION_FAILED) {
+			dlg(link.failure, "ui/menuedge");
+			return false;
+		}
+		wait(5);
+	}
+	dlg("The server did not answer.", "ui/menuedge");
+	return false;
+}
+
+/* Keep everything alive while something modal is open.
+ *
+ * The dialogue and the trade menu both wait on the player, and a wait that
+ * stops polling drops the ENet peer. This is the one function both call.
+ */
+touch_mode live_touch_mode(){
+	if(input.current==MODE_TEXT_ENTRY)return TOUCH_TEXT;
+	if(form_pumping or input.current==MODE_DIALOGUE)return TOUCH_FORM;
+	if(bag.busy)return bag.choosing?TOUCH_PICK:TOUCH_BAG;
+	if(input.current==MODE_MENU or !link.in_world)return TOUCH_MENU;
+	return link.riding?TOUCH_RIDE:TOUCH_WALK;
+}
+
+void pump_world() {
+	clock.advance();
+	if(!android_path_root.empty()) {
+		if(!form_pumping)mobile_form_release();
+		mobile_keys.step(live_touch_mode(),is_window_active(),ticks(),input.epoch);
+	}
+	trace.flush(clock.tick_count);
+	if (hosting) { local_host.poll(); local_host.broadcast_snapshots(); }
+	link.poll();
+	update_desktop_duck();
+	if (link.in_world) drain_session();
+}
+
+void enter_world() {
+	// The menu's track stops here; the map's arrives with the world and the
+	// game loop starts it from wherever the player is standing.
+	tunes.stop();
+	if (!link.motd.empty()) say(link.motd, SPEECH_RESPONSE);
+	if (!link.place.empty()) say(link.place, SPEECH_AMBIENT);
+	run_game();
+	/* Whatever ended it -- signing out, or the connection going -- the world
+	 * does not follow us back to the menu. Here rather than at each of those
+	 * exits, because there are two of them and there will be more.
+	 */
+	ambience.clear();
+	weather_audio.clear();shower_loop.clear(@audio);
+	fires.clear();
+	tunes.clear();
+	stop_tracking_beacon();
+}
+
+/* Where to connect, from shared/server_address.nvgt, hosting the world here
+ * if that is where it lives. Returns false if a local world could not start.
+ */
+bool prepare_connection(string&out host, uint16&out port) {
+	port = SERVER_PORT;
+	if (!server_is_local()) { host = SERVER_HOST; return true; }
+	host = "127.0.0.1";
+	return ensure_local_host();
+}
+
+// What to say while the connection resolves.
+string connecting_text(const string&in doing) {
+	return server_is_local() ? doing : "Connecting to " + SERVER_HOST + ". " + doing;
+}
+
+/* Keep what got us in, so next time is one press.
+ *
+ * Saved after every successful sign-in or registration. The hash is what the
+ * challenge needs; the password is not kept. Sign-out keeps it too -- signing
+ * out is leaving the world, not forgetting who you are.
+ */
+void remember_signin(const string&in name) {
+	remembered_name = name;
+	config.last_account = name;
+	if (!link.credential_hash.empty()) {
+		config.saved_hash = link.credential_hash;
+		config.saved_salt = link.credential_salt;
+	}
+	config.save();
+}
+
+/* Sign in with the saved credential: no form, no password.
+ *
+ * The reference's "Login" item does this from its data file. If the server
+ * refuses the saved credential -- password changed, account recreated -- it is
+ * forgotten and the form is offered, rather than failing the same way every
+ * launch.
+ */
+/* Everything after the socket opens: wait for the world, keep what got us in.
+ *
+ * Logging in, creating an account and setting one all end the same way, so
+ * they share this. Returns true once we are in the world.
+ */
+bool join_world(const credentials&in c, const string&in what) {
+	if (!await_session(what)) return false;
+	remember_signin(c.name);
+	signed_in = true;
+	return true;
+}
+
+void do_quick_sign_in() {
+	credentials c;
+	c.ok = true;
+	c.name = config.last_account;
+	string host; uint16 port;
+	if (!prepare_connection(host, port)) return;
+	if (server_is_local()) local_host.set_solo_builder(c.name);
+	if (!link.sign_in_stored(host, port, c.name, config.saved_hash, config.saved_salt)) {
+		dlg(link.failure, "ui/menuedge");
+		return;
+	}
+	if (join_world(c, connecting_text("Logging in as " + c.name + "."))) {
+		enter_world();
+		return;
+	}
+	if (link.stored_credential_rejected) {
+		// Stale: the password changed or the account was recreated. Never ask
+		// for a password here -- that is what set account is for.
+		config.forget_signin();
+		config.save();
+		dlg("Error! The saved account was not accepted. Go to settings and set "
+		    "your account again.", "ui/menuedge");
+	}
+}
+
+/* Log in: the saved account, or an error saying how to get one.
+ *
+ * Never a password prompt. The password is typed once -- at create account,
+ * or at set account in the options -- and after that logging in is one press.
+ */
+void do_log_in() {
+	if (!config.has_saved_signin) {
+		dlg("Error! You must create or set an account in order to play. If you "
+		    "already created an account, go to settings to set it up.", "ui/menuedge");
+		return;
+	}
+	do_quick_sign_in();
+}
+
+/* Set account: for an account that already exists.
+ *
+ * Asks for the name and password once, proves them to the server, and keeps
+ * what the next log in needs. It signs in to check and straight back out --
+ * setting the account is not playing.
+ */
+void set_account() {
+	credentials c = account_screens.sign_in(remembered_name);
+	if (!c.ok) return;
+	string host; uint16 port;
+	if (!prepare_connection(host, port)) return;
+	if (server_is_local()) local_host.set_solo_builder(c.name);
+	if (!link.sign_in(host, port, c.name, c.password)) {
+		dlg(link.failure, "ui/menuedge");
+		return;
+	}
+	if (!join_world(c, connecting_text("Checking your account."))) return;
+	link.leave();
+	signed_in = false;
+	dlg("Account set. Choose log in to play.", "ui/notify");
+}
+
+void do_create_account() {
+	credentials c = account_screens.create();
+	if (!c.ok) return;
+	string host; uint16 port;
+	if (!prepare_connection(host, port)) return;
+	if (server_is_local()) local_host.set_solo_builder(c.name);
+	if (!link.create_account(host, port, c.name, c.password, c.email,
+	                         c.birth_year, c.birth_month, c.birth_day)) {
+		dlg(link.failure, "ui/menuedge");
+		return;
+	}
+	// A new account goes straight in; being told "created" and then having to
+	// find the play item is a step nobody wants.
+	if (join_world(c, connecting_text("Creating your account."))) enter_world();
+}
+
+void main_menu() {
+	while (true) {
+		/* The menu's own track, if this copy of the game has one. Asked for
+		 * every time round rather than once: it is a no-op while the same
+		 * track is still playing, and it is what starts it again after coming
+		 * back out of the world. A copy with no music/menu recorded is
+		 * silent here, which is a choice the author makes by what they ship.
+		 */
+		tunes.play("music/menu", MENU_MUSIC_VOLUME);
+		ui.reset("openworld");
+		// Signing in changes what the first item is, so a returning player's
+		// first arrow press is already on the thing they came to do.
+		if (signed_in) {
+			ui.add("Play as " + link.display_name, "play");
+			ui.add("Sign out", "signout");
+		} else {
+			// Log in is always there and never asks for a password. With no
+			// account set it says what to do instead.
+			ui.add(config.has_saved_signin ? "Log in as " + config.last_account : "Log in", "login");
+			ui.add("Create account", "create");
+		}
+		ui.add("Options", "options");
+		ui.add("Changelog", "changelog");
+		ui.add("Documentation", "docs");
+		ui.add("Controls", "controls");
+		ui.add("Learn the sounds", "sounds");
+		ui.add("Test speakers", "speakers");
+		ui.add("Exit", "exit");
+		string choice = ui.run(@clock);
+
+		if (choice == "play") {
+			if (link.in_world) { enter_world(); continue; }
+			do_log_in();
+		}
+		else if (choice == "login") do_log_in();
+		else if (choice == "create") do_create_account();
+		else if (choice == "signout") {
+			link.leave();
+			signed_in = false;
+			say("Signed out.", SPEECH_RESPONSE);
+		}
+		else if (choice == "options") show_options(@clock, @set_account);
+		else if (choice == "changelog")
+			show_document(@ui, @clock, doc_path("changelog.txt"), "Changelog",
+			              "The changelog is missing from this copy of the game.");
+		else if (choice == "docs")
+			show_document(@ui, @clock, doc_path("readme.txt"), "Documentation",
+			              "The readme is missing from this copy of the game.");
+		else if(choice=="controls")open_world_help(false);
+		else if(choice=="sounds")open_world_help(false,true);
+		else if (choice == "speakers") test_speakers();
+		else if (choice == "exit" or choice.empty()) {
+			if (choice == "exit" and config.confirm_on_exit) {
+				ui.reset("Really exit?");
+				ui.add("No, keep playing", "no");
+				ui.add("Yes, exit", "yes");
+				if (ui.run(@clock) != "yes") continue;
+			}
+			return;
+		}
+	}
+}

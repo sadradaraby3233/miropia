@@ -1,0 +1,287 @@
+// Map parsing, gatherable ground, and carrying what you took.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+game_server srv;
+const uint16 PORT = 37433;
+void pump(session@ a, uint n = 60) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+bool settle(session@ a) {
+	for (uint i = 0; i < 400; i++) {
+		srv.poll(); srv.broadcast_snapshots(); a.poll();
+		if (a.in_world or a.state == SESSION_FAILED) return true;
+		wait(5);
+	}
+	return false;
+}
+/* Walk until a coordinate is reached, or give up.
+ *
+ * Capped, and it gives up when a leg stops making progress, so a route that
+ * runs into a wall fails the assertion that follows instead of spinning.
+ */
+/* Face a compass heading, in absolute degrees.
+ *
+ * turn() takes a relative amount, and the client's idea of its own facing only
+ * updates when the server answers, so the difference is computed from the
+ * value that has actually come back.
+ */
+void face(session@ a, double heading) {
+	/* Asked until it lands, never once.
+	 *
+	 * A turn is an intent, and intents travel on the unreliable channel on
+	 * purpose -- the real client sends one per press and the player presses
+	 * again if nothing happened. A test that sends one and walks off on the
+	 * assumption it arrived walks the wrong way about one run in ten, which
+	 * reads as a route that ran into a wall.
+	 */
+	for (uint i = 0; i < 30; i++) {
+		double diff = angle_difference(a.facing, heading);
+		if (abs(diff) < 1.0) return;
+		a.turn(diff);
+		pump(a, 4);
+	}
+}
+
+/* Walk until the target is passed, or progress stops.
+ *
+ * Stops on passing rather than on being within a tolerance: position arrives a
+ * packet behind, so a "close enough" window is easy to step straight over and
+ * then chase forever.
+ */
+void walk_to_x(session@ a, int target) {
+	bool east = a.x < target;
+	face(a, east ? 90.0 : 270.0);
+	double last = a.x;
+	/* The stall window has to be longer than a step cadence.
+	 *
+	 * Steps are one per 15 ticks now, and a pump of one iteration is about a
+	 * third of a tick, so checking for progress every 25 iterations asked "did
+	 * you move in the last 8 ticks?" -- which is never, and the walk gave up
+	 * before a single step could be accepted. Every 120 iterations is about 40
+	 * ticks, room for two or three steps.
+	 */
+	for (uint i = 0; i < 900; i++) {
+		a.move(1.0, 0.0, true);
+		pump(a, 1);
+		if (east ? a.x >= target : a.x <= target) break;
+		if (i % 120 == 119) {
+			if (abs(a.x - last) < 0.05) break;   // against something
+			last = a.x;
+		}
+	}
+}
+
+void walk_to_y(session@ a, int target) {
+	bool north = a.y < target;
+	face(a, north ? 0.0 : 180.0);
+	double last = a.y;
+	for (uint i = 0; i < 900; i++) {
+		a.move(1.0, 0.0, true);
+		pump(a, 1);
+		if (north ? a.y >= target : a.y <= target) break;
+		if (i % 120 == 119) {
+			if (abs(a.y - last) < 0.05) break;
+			last = a.y;
+		}
+	}
+}
+
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+
+// How many of a kind are in the bag, read off the list the server sends.
+int carried(session@ a, const string&in kind) {
+	if (a.carrying.empty()) return 0;
+	string[]@ entries = a.carrying.split(";");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() >= 2 and f[0] == kind) return parse_int(f[1]);
+	}
+	return 0;
+}
+
+void main() {
+	tlog("== MAP FILE ==");
+	world w;
+	map_loader ml;
+	ml.init(@w);
+	map_load_result r = ml.load("../server/map/starting.map");
+	check("loaded", r.ok, r.problems.length() > 0 ? r.problems[0] : "");
+	check("read statements", r.statements > 8, "" + r.statements);
+	check("no problems", r.problems.length() == 0,
+		r.problems.length() > 0 ? r.problems[0] : "");
+	check("map named itself", w.general_zone == "outside your house", w.general_zone);
+	check("spawn came from the file", r.spawn_x == 6 and r.spawn_y == 4,
+		r.spawn_x + "," + r.spawn_y);
+	tlog("");
+
+	tlog("-- the syntax is object then parameters, space separated --");
+	string[]@ words = split_statement("tile 0 100 0 100 carpet");
+	check("split into 6 words", words.length() == 6, "" + words.length());
+	check("verb first", words[0] == "tile", words[0]);
+	check("last is the surface", words[5] == "carpet", words[5]);
+	check("comments are dropped", split_statement("tile 0 1 0 1 dirt # a note").length() == 6);
+	check("blank lines yield nothing", split_statement("   ").length() == 0);
+	check("runs of spaces collapse", split_statement("tile   0    1 0 1 dirt").length() == 6);
+	tlog("");
+
+	tlog("-- what the map built --");
+	check("bedroom is carpet", w.surface_at(2.0, 1.0, 0.0) == "carpet",
+		w.surface_at(2.0, 1.0, 0.0));
+	check("bedroom is named", w.zone_at(4, 2, 0) == "your bedroom",
+		w.zone_at(4, 2, 0));
+	check("the dirt patch is dirt", w.surface_at(30, 30, 0) == "dirt",
+		w.surface_at(30, 30, 0));
+	check("elsewhere is concrete", w.surface_at(-10.0, -10.0, 0.0) == "concrete",
+		w.surface_at(-10.0, -10.0, 0.0));
+	tlog("");
+
+	tlog("-- gatherable comes from the map, not from code --");
+	check("dirt yields dirt", w.gatherable_from("dirt") == "dirt", w.gatherable_from("dirt"));
+	check("carpet yields nothing", !w.is_gatherable("carpet"));
+	check("concrete yields nothing", !w.is_gatherable("concrete"));
+	tlog("");
+
+	tlog("== INVENTORY ==");
+	inventory inv;
+	check("empty reads as nothing", inv.describe().find("nothing") >= 0, inv.describe());
+	inv.add("dirt", 1);
+	check("one item", inv.count_of("dirt") == 1);
+	inv.add("dirt", 4);
+	check("stacks rather than listing five things", inv.kinds == 1 and inv.count_of("dirt") == 5,
+		inv.kinds + " kinds, " + inv.count_of("dirt") + " dirt");
+	check("total counts everything", inv.total == 5, "" + inv.total);
+	check("taking works", inv.take("dirt", 2) and inv.count_of("dirt") == 3);
+	check("cannot take more than held", !inv.take("dirt", 99));
+	check("cannot take what is not held", !inv.take("gold"));
+	inv.add("stone", 2);
+	check("reads as a sentence", inv.describe().find("3 dirt and 2 stone") >= 0, inv.describe());
+	string blob = inv.serialise();
+	inventory back;
+	back.deserialise(blob);
+	check("round-trips", back.count_of("dirt") == 3 and back.count_of("stone") == 2, blob);
+	tlog("");
+
+	tlog("== GATHERING OVER THE WIRE ==");
+	string acct = "../server/players/digger.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "digger", "Hunter2!x", "d@e.com", 1990, 1, 1);
+	check("signed in", settle(@a) and a.in_world, a.failure);
+	tlog("");
+
+	tlog("-- nothing to take on carpet --");
+	a.notices.resize(0);
+	a.gather();
+	pump(@a, 40);
+	check("told there is nothing here", last_notice(@a).find("nothing to take") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("-- walk onto the dirt and take some --");
+	/* The route matters: the bedroom is a closed box with one doorway.
+	 *
+	 * The north wall runs x -0.4 to 2.5, so the gap is x 2.5 to 5. Walking
+	 * straight east from the spawn hits the east wall, which is what a first
+	 * version of this test did -- it walked into a wall four hundred times and
+	 * timed out rather than failing.
+	 */
+	/* Straight north from the spawn.
+	 *
+	 * The spawn at x=2 is already in the doorway (x 1.5 to 3). The continuous
+	 * version of this test first walked to x=2.2 in 0.05m slivers; with 0.75m
+	 * steps the same call lands at 2.75, which is inside the bed's 0.3m
+	 * collision radius (the bed starts at x=3), and every step north from there
+	 * is blocked. A real player who steps east once at the spawn will bump the
+	 * bed heading for the door too -- that is the map, and it is honest.
+	 */
+	/* West of the bed first, then north. The bed runs x 3 to 5.5 against the
+	 * north wall, and the spawn is at x 3, so walking straight north from
+	 * where you start walks into it -- which is the map, and it is honest.
+	 */
+	/* The gap in the north wall is x 1.8 to 2.7, and a stride is 0.75, so the
+	 * target has to be chosen for where a stride actually lands: from x 3,
+	 * asking for 2.2 walks past the gap to 1.5 and then north into the wall.
+	 * 2.3 lands on 2.25, in the middle of the doorway.
+	 */
+	walk_to_x(@a, 4);        // under the door, which runs x 3 to 5
+	walk_to_y(@a, 11);       // up to it, stopping on the tile below
+	a.use_here();         // it starts closed, like the reference's passages
+	pump(@a, 30);
+	walk_to_y(@a, 18);       // out through it
+	walk_to_x(@a, 24);       // east onto the dirt patch, x 16..60, y 12..52
+	check("reached the dirt", a.surface == "dirt", a.surface + " at " + a.x + "," + a.y);
+	a.notices.resize(0);
+	a.ask_inventory(); pump(@a, 20);
+	int had = carried(@a, "dirt");
+	a.notices.resize(0);
+	a.gather();
+	pump(@a, 40);
+	a.ask_inventory(); pump(@a, 20);
+	/* Taking something says nothing at all.
+	 *
+	 * You pressed the key, so you know you took something; the sound says
+	 * what. Digging a dozen times running used to be a dozen sentences read
+	 * over each other. What is asserted is the dirt, because the bag is the
+	 * only thing that can prove it happened once the words are gone.
+	 */
+	check("took some dirt", carried(@a, "dirt") == had + 1,
+		had + " -> " + carried(@a, "dirt"));
+	/* The notice still arrives -- it carries the sound -- but it says nothing.
+	 * An empty one is exactly what a thing you can hear and do not need told
+	 * looks like on the wire.
+	 */
+	bool spoke = false;
+	for (uint i = 0; i < a.notices.length(); i++)
+		if (!a.notices[i].empty()) spoke = true;
+	check("and said nothing about it", !spoke,
+		a.notices.length() == 0 ? "(no notices)" : "[" + last_notice(@a) + "]");
+	tlog("");
+
+	tlog("-- full hands cannot gather --");
+	// Something actually in a hand: the server checks its own hands now, not
+	// a flag the client sends.
+	srv.drop_in_front("digger", "mug");
+	a.pick_up(0); pump(@a, 12);
+	// Picking up fills the bag, not a hand, so the mug is taken out into one.
+	a.use_hand(0, "mug"); pump(@a, 12);
+	a.notices.resize(0);
+	pump(@a, 40);
+	a.gather();
+	pump(@a, 40);
+	check("refused with a reason", last_notice(@a).find("hands are full") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("-- the inventory key reports what is carried --");
+	a.notices.resize(0);
+	a.ask_inventory();
+	pump(@a, 40);
+	check("reports dirt", a.carrying_text.find("dirt") >= 0, a.carrying_text);
+	tlog("");
+
+	tlog("-- it survives signing out and back in --");
+	a.leave();
+	for (uint i = 0; i < 60; i++) { srv.poll(); wait(5); }
+	session again;
+	again.sign_in("127.0.0.1", PORT, "digger", "Hunter2!x");
+	settle(@again);
+	again.ask_inventory();
+	pump(@again, 60);
+	check("still carrying it", again.carrying_text.find("dirt") >= 0, again.carrying_text);
+	tlog("");
+
+	again.leave(); srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

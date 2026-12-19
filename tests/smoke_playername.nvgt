@@ -1,0 +1,62 @@
+#include "../server/includes/playername.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+void reject(const string&in raw, const string&in why) {
+	bool blocked = !playername_valid(raw);
+	check("reject " + why + ": [" + raw + "]", blocked, blocked ? "" : "ACCEPTED -> " + playername_to_path(raw));
+}
+
+void main() {
+	tlog("-- valid names --");
+	check("kitsune", playername_valid("kitsune"));
+	check("test_01", playername_valid("test_01"));
+	check("a-b-c", playername_valid("a-b-c"));
+	tlog("");
+
+	tlog("-- path traversal --");
+	reject("../../etc/passwd", "parent traversal");
+	reject("..", "dotdot");
+	reject("a/b", "forward slash");
+	reject("a\b", "backslash");
+	reject("a:b", "drive colon");
+	tlog("");
+
+	tlog("-- windows reserved stems --");
+	reject("con", "CON");
+	reject("nul", "NUL");
+	reject("com1", "COM1");
+	reject("LPT9", "LPT9 uppercase");
+	tlog("");
+
+	tlog("-- other hostile input --");
+	reject("", "empty");
+	reject("ab", "too short");
+	reject("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "too long");
+	reject("kit sune", "space");
+	reject("kitsune.plinfo", "extension injection");
+	reject("kit*sune", "glob char");
+	reject("kitsune\x00x", "embedded null");
+	tlog("");
+
+	tlog("-- case folding is the same account --");
+	check("Kitsune -> kitsune", playername_normalise("Kitsune") == "kitsune");
+	check("KITSUNE and kitsune same path",
+		playername_to_path("KITSUNE") == playername_to_path("kitsune"),
+		playername_to_path("KITSUNE"));
+	tlog("");
+
+	tlog("-- path building --");
+	check("path is under players/", playername_to_path("kitsune") == "server/players/kitsune.plinfo",
+		playername_to_path("kitsune"));
+	check("invalid name yields empty path, not a bad path",
+		playername_to_path("../../boom") == "", "[" + playername_to_path("../../boom") + "]");
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

@@ -1,0 +1,209 @@
+/* account_ui.nvgt - the create-account and sign-in screens.
+ *
+ * These are audio forms rather than flat menus, and that is the exception
+ * aidocks/02 reserves them for: several fields filled in together, where a menu
+ * would mean walking in and out of six separate screens.
+ *
+ * Two things they do that most account screens get wrong for this audience:
+ *
+ *   - When validation fails, focus moves to the field that is wrong and says
+ *     what to do about it. Being told "invalid input" and left where you are is
+ *     useless when you cannot see which box is red.
+ *   - Birthday is three lists, not typed text. Nothing to mistype, no format to
+ *     guess at, and the day list is rebuilt when the month changes so February
+ *     never offers the 31st.
+ */
+
+#include "form.nvgt"
+#include "dialog.nvgt"
+#include "../../shared/account_rules.nvgt"
+#include "../../shared/net_protocol.nvgt"
+#include "output.nvgt"
+#include "input_modes.nvgt"
+#include "../../shared/tick.nvgt"
+
+const string[] MONTH_NAMES = {
+	"January", "February", "March", "April", "May", "June",
+	"July", "August", "September", "October", "November", "December"
+};
+
+// Oldest plausible player to the youngest allowed one.
+const int BIRTH_YEAR_OLDEST_OFFSET = 120;
+
+/* What the forms collect. Handed to the session, which does the talking.
+ *
+ * The forms no longer store anything: accounts live on the server now, so a
+ * form that wrote to a local file would be inventing an identity nobody else
+ * can see.
+ */
+class credentials {
+	bool ok = false;
+	string name;
+	string password;
+	string email;
+	int birth_year = 0, birth_month = 0, birth_day = 0;
+}
+
+class account_ui {
+	private tick_clock@ clock;
+
+	void init(tick_clock@ c) { @clock = @c; }
+
+	/* Kept only so the two screens read the same as they did.
+	 *
+	 * These run before there is a connection, so there is nothing to keep
+	 * alive -- but they go through the same helper as every other form so
+	 * there is one way to drive a form, not two. The pump is a no-op offline.
+	 */
+	private void pump(audio_form@ f = null) { monitor_form(@f); }
+
+	/* Create an account. Returns the signed-in account name, or "" if the
+	 * player backed out.
+	 */
+	credentials create() {
+		audio_form f;
+		f.create_window("Create account", false, true);
+
+		int c_name = f.create_input_box("Account &name", "", "", ACCOUNT_NAME_MAX);
+		int c_email = f.create_input_box("&Email address");
+		int c_pass = f.create_input_box("&Password", "", "*");
+		int c_confirm = f.create_input_box("&Confirm password", "", "*");
+
+		int c_day = f.create_list("Day of &birth");
+		int c_month = f.create_list("&Month of birth");
+		int c_year = f.create_list("&Year of birth");
+
+		int c_rules = f.create_checkbox("I agree to the &rules", false);
+		int c_create = f.create_button("C&reate account", true);
+		int c_cancel = f.create_button("Cancel", false, true);
+
+		for (uint m = 0; m < MONTH_NAMES.length(); m++) f.add_list_item(c_month, MONTH_NAMES[m]);
+		f.set_list_position(c_month, 0);
+		int this_year = DATE_YEAR;
+		for (int y = this_year - int(MIN_AGE_YEARS); y >= this_year - BIRTH_YEAR_OLDEST_OFFSET; y--)
+			f.add_list_item(c_year, "" + y);
+		f.set_list_position(c_year, 0);
+		int shown_month = -1;
+		f.focus(0);
+
+		input.push(MODE_DIALOGUE);
+		credentials result;
+
+		while (true) {
+			pump(@f);
+
+			// Rebuild the day list when the month changes, so February never
+			// offers a 30th and the selection stays valid.
+			int month_index = f.get_list_position(c_month);
+			if (month_index >= 0 and month_index != shown_month) {
+				shown_month = month_index;
+				int chosen_year = year_from(f, c_year, this_year);
+				int keep = f.get_list_position(c_day);
+				f.clear_list(c_day);
+				int days = days_in_month(month_index + 1, chosen_year);
+				for (int d = 1; d <= days; d++) f.add_list_item(c_day, "" + d);
+				f.set_list_position(c_day, keep >= 0 and keep < days ? keep : 0);
+			}
+
+			if (f.is_pressed(c_cancel) or key_pressed(KEY_ESCAPE)) {
+				say("Cancelled.", SPEECH_RESPONSE);
+				break;
+			}
+			if (!f.is_pressed(c_create)) continue;
+
+			string name = f.get_text(c_name);
+			string email = f.get_text(c_email);
+			string password = f.get_text(c_pass);
+			string confirm = f.get_text(c_confirm);
+			int day = f.get_list_position(c_day) + 1;
+			int month = f.get_list_position(c_month) + 1;
+			int year = year_from(f, c_year, this_year);
+
+			validation v = check_account_name(name);
+			if (!v.ok) { complain(f, c_name, v); continue; }
+			v = check_email(email);
+			if (!v.ok) { complain(f, c_email, v); continue; }
+			v = check_password(password);
+			if (!v.ok) { complain(f, c_pass, v); continue; }
+			if (password != confirm) {
+				complain(f, c_confirm, validation(FIELD_PASSWORD,
+					"The two passwords do not match."));
+				continue;
+			}
+			v = check_birthday(year, month, day, DATE_YEAR, DATE_MONTH, DATE_DAY);
+			if (!v.ok) { complain(f, c_day, v); continue; }
+			v = check_rules_agreed(f.is_checked(c_rules));
+			if (!v.ok) { complain(f, c_rules, v); continue; }
+
+			// Nothing is stored here. The session sends these to the server,
+			// which is the only thing that can actually create an account.
+			result.ok = true;
+			result.name = name;
+			result.password = password;
+			result.email = email;
+			result.birth_year = year;
+			result.birth_month = month;
+			result.birth_day = day;
+			break;
+		}
+
+		input.pop();
+		f.reset();
+		return result;
+	}
+
+	/* Sign in. Returns the account name, or "" if cancelled. */
+	credentials sign_in(const string&in remembered_name) {
+		audio_form f;
+		f.create_window("Sign in", false, true);
+		int c_name = f.create_input_box("Account &name", remembered_name, "", ACCOUNT_NAME_MAX);
+		int c_pass = f.create_input_box("&Password", "", "*");
+		int c_go = f.create_button("&Sign in", true);
+		int c_cancel = f.create_button("Cancel", false, true);
+		// Focus the password: the name is already filled in from last time, so
+		// the returning player types one thing and presses enter.
+		f.focus(remembered_name.empty() ? 0 : 1);
+
+		input.push(MODE_DIALOGUE);
+		credentials result;
+
+		while (true) {
+			pump(@f);
+			if (f.is_pressed(c_cancel) or key_pressed(KEY_ESCAPE)) {
+				say("Cancelled.", SPEECH_RESPONSE);
+				break;
+			}
+			if (!f.is_pressed(c_go)) continue;
+
+			string name = f.get_text(c_name);
+			string password = f.get_text(c_pass);
+			validation v = check_account_name(name);
+			if (!v.ok) { complain(f, c_name, v); continue; }
+			if (password.empty()) {
+				complain(f, c_pass, validation(FIELD_PASSWORD, "Enter your password."));
+				continue;
+			}
+			// Whether these are right is the server's answer, not ours.
+			result.ok = true;
+			result.name = name;
+			result.password = password;
+			break;
+		}
+
+		input.pop();
+		f.reset();
+		return result;
+	}
+
+	private int year_from(audio_form@ f, int control, int this_year) {
+		int index = f.get_list_position(control);
+		if (index < 0) index = 0;
+		return this_year - int(MIN_AGE_YEARS) - index;
+	}
+
+	// Say what to do, then put the cursor where it needs doing.
+	private void complain(audio_form@ f, int control, validation v) {
+		say(v.problem, SPEECH_RESPONSE);
+		f.focus(control);
+	}
+}

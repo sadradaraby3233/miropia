@@ -1,0 +1,12 @@
+Openworld NVGT Private QA
+
+This installer is for private testing. It does not update or migrate Miropia.
+It uses test settings beside the installed client and generates a fresh data
+key for the installed world. Reinstalling keeps that key and existing world
+files. Uninstalling removes the programs and shortcut, but preserves local
+world and settings files. Keep the key with any world files you back up.
+
+Use a disposable account, not a live Miropia account. This preview listens
+only on the same machine and is not a LAN or internet server. A playback device is
+needed for the normal client. If the title-bar close button does not work,
+use Escape or the Exit item on the main menu.

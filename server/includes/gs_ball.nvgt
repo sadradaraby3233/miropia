@@ -1,0 +1,76 @@
+/* Football actions layered on the common loose-flight simulation. */
+const uint64 BALL_BALANCE_TICKS=4*TICK_RATE;
+const uint64 BALL_DOWN_TICKS=50;
+int balance_arrow_bit(const string&in arrow) {
+    if(arrow=="up")return 1;if(arrow=="down")return 2;if(arrow=="left")return 4;if(arrow=="right")return 8;return 0;
+}
+mixin class gs_ball {
+    private bool throw_held_ball(connected_player@ p,int hand) {
+        string what=held(p,hand);
+        return !what.empty() and items.kind_of(what).has("bouncy") and release_held_flight(p,hand);
+    }
+    private bool use_ball(connected_player@ p,int hand) {
+        if(throw_held_ball(p,hand) or throw_held_ball(p,1-hand))return true;
+        world_item@ best;double best_distance=3.0;
+        world_item@[]@ nearby=items.within(p.x,p.y,p.z,2);
+        double rad=to_radians(p.facing),fx=sin(rad),fy=cos(rad);
+        for(uint i=0;i<nearby.length();i++) {
+            world_item@ it=nearby[i];
+            if(it.z!=p.z or !it.fetch_for.empty() or !items.kind_of(it.kind).has("bouncy"))continue;
+            double dx=it.x-p.x,dy=it.y-p.y;
+            if(abs(dx)>1 or abs(dy)>1)continue;
+            double distance=dx*dx+dy*dy;
+            if(distance>=best_distance or (distance>0 and (dx*fx+dy*fy)/sqrt(distance)<=0.5))continue;
+            int moving=flight_index(it.id);if(moving>=0 and flights[moving].h>it.z*UNIT_M+0.25)continue;
+            @best=it;best_distance=distance;
+        }
+        if(@best==null)return false;
+        if(start_flight(p,best,8.0,1.2,0.30))heard_at(p,"items/drop/ball",best.x,best.y,best.z,true);
+        return true;
+    }
+    private void balance_cue(connected_player@ p,const string&in outcome) {
+        json_object j;j.set("action",ACT_BALANCE_CUE);j.set("id",double(p.balance_id));j.set("outcome",outcome);
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private void finish_balance(connected_player@ p,const string&in outcome) {
+        if(p.balance_until==0)return;
+        p.balance_until=0;p.balance_arrows=0;p.balance_taps=0;p.balance_next=clock.tick_count+90;
+        balance_cue(p,outcome);
+    }
+    private bool ball_underfoot(connected_player@ p,int tx,int ty,int tz,int course) {
+        if(!feature_on("balance") or !balance_keys_enough() or p.balance_until!=0 or clock.tick_count<p.balance_next)return false;
+        world_item@[]@ near=items.within(tx,ty,tz,1);
+        double fx=heading_dx(course),fy=heading_dy(course),len=sqrt(fx*fx+fy*fy);fx/=len;fy/=len;
+        for(uint i=0;i<near.length();i++) {
+            world_item@ it=near[i];if(it.kind!="ball" or it.z!=tz or !it.fetch_for.empty())continue;
+            double bx=it.x*UNIT_M,by=it.y*UNIT_M;
+            int moving=flight_index(it.id);
+            if(moving>=0) {
+                item_flight@ b=flights[moving];if(b.h>tz*UNIT_M+0.16)continue;
+                bx=b.x;by=b.y;
+            }
+            double dx=bx-p.x*UNIT_M,dy=by-p.y*UNIT_M,along=dx*fx+dy*fy;
+            if(along<0.18 or along>len*UNIT_M+0.12 or abs(dx*fy-dy*fx)>0.20)continue;
+            cancel_pending_step(p);p.balance_id=++next_balance_id;p.balance_until=clock.tick_count+BALL_BALANCE_TICKS;
+            balance_cue(p,"start");heard_at(p,"items/drop/ball",it.x,it.y,it.z,true);return true;
+        }
+        return false;
+    }
+    private void do_balance_tap(connected_player@ p,json_object@ j) {
+        if(p.balance_until==0 or p.balance_until<=clock.tick_count or uint64(field_double(j,"id"))!=p.balance_id)return;
+        int mark=balance_arrow_bit(field_string(j,"arrow"));if(mark==0 or (p.balance_arrows&mark)!=0)return;
+        p.balance_arrows|=mark;if(++p.balance_taps>=3)finish_balance(p,"recovered");
+    }
+    private void advance_ball_balance() {
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];if(!p.playing or p.balance_until==0)continue;
+            if(!feature_on("balance") or !balance_keys_enough()){finish_balance(p,"canceled");continue;}
+            if(clock.tick_count<p.balance_until)continue;
+            finish_balance(p,"fell");p.down_until=clock.tick_count+BALL_DOWN_TICKS;p.down_told=false;
+            let_go(p);release_npc_patient(p,true);body_sound(p,"player/fall");send_state(p,"");
+        }
+    }
+    private bool balance_blocks(connected_player@ p,const string&in action) {
+        return p.balance_until!=0 and (action==ACT_MOVE or action==ACT_CLIMB or action==ACT_JUMP or action==ACT_MOUNT or action==ACT_SIT or action==ACT_DRAG);
+    }
+}

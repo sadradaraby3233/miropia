@@ -1,0 +1,66 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37589;
+const string KEY="npc-life-fixture-key",PASS="Fixture7!x",A="strollalpha",B="strollbeta";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) { for(uint i=0;i<n;i++){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);} }
+void ticks(uint64 n) { uint64 end=srv.tick+n;while(srv.tick<end)pump(1);pump(6); }
+void there(const string&in name,int x,int y,int facing=90) { srv.teleport(name,x,y,facing,0);pump(); }
+void clean() { string[] names={A,B};for(uint i=0;i<names.length();i++){string p="../server/players/"+names[i]+".plinfo";if(file_exists(p))file_delete(p);} }
+json_object@ event(session@ s,const string&in mode,const string&in who="") {
+    for(uint i=0;i<s.npc_speech_events.length();i++) {
+        json_object@ row=s.npc_speech_events[i];if(field_string(row,"mode")==mode and (who.empty() or field_string(row,"who")==who))return row;
+    }
+    return null;
+}
+bool heard_warning(session@ s) { for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with("player/bikewarning,"))return true;return false; }
+void main() {
+    clean();check("starts with the three authored Eastgate pairs",srv.start(PORT,KEY,true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two listeners authenticated",a.in_world and b.in_world);
+    npc@ baker=srv.npcs.by_id("baker_nilo"),porter=srv.npcs.by_id("porter_omid");
+    check("baker and porter are paired, as are the City Hall and transit pairs",baker.paired_walk and porter.paired_walk and srv.npcs.by_id("leyla_walk").paired_walk and srv.npcs.by_id("ramin_walk").paired_walk and srv.npcs.by_id("sima_walk").paired_walk and srv.npcs.by_id("danial_walk").paired_walk);
+    srv.w.add("listening fixture wall",115,134,22,22,0,3,20,AREA_SOLID,"brick");
+    there(A,118,18,0);there(B,118,24,0);
+    int before=baker.x;for(uint i=0;i<35 and @event(@a,"chatter",baker.display_name)==null;i++)ticks(7);
+    json_object@ first=event(@a,"chatter",baker.display_name);
+    string line=field_string(first,"text");double voice=field_double(first,"voice");
+    check("the first pair walked tile by tile and kept company",baker.x>before and baker.within(porter.x,porter.y,3) and (baker.x!=porter.x or baker.y!=porter.y));
+    check("unobstructed listener gets a named naturally split clause and distance",line.starts_with("So you wanted bread?") and line.length()<=70 and voice>0 and !field_string(first,"distance").empty());
+    check("a listener in range behind a brick barrier gets no line",baker.within(b.x,b.y,NPC_SPEECH_RADIUS) and srv.w.blockage_between(baker.x,baker.y,baker.z,b.x,b.y,b.z)>=0.14 and @event(@b,"chatter",baker.display_name)==null);
+    there(A,79,18,0);ticks(12);
+    check("walking out of range stops only the active voice",voice>0 and field_double(event(@a,"stop"),"voice")==voice);
+    bool continued=false;
+    for(uint i=0;i<45 and !continued;i++) {
+        if(!baker.within(b.x,b.y,10))there(B,baker.x,baker.y+6,0);
+        ticks(12);
+        continued=@event(@b,"chatter",baker.display_name)!=null or @event(@b,"chatter",porter.display_name)!=null;
+    }
+    check("later approach can hear a subsequent whole clause after the first listener has left",continued);
+    npc@ tomas=srv.npcs.by_id("tomas");tomas.x=130;tomas.y=26;tomas.z=0;tomas.schedule.resize(0);
+    npc_stop destination;destination.hour=0;destination.x=138;destination.y=26;tomas.schedule.insert_last(@destination);
+    srv.w.add("detour fixture wall",134,134,23,28,0,4,22,AREA_SOLID,"brick");
+    bool detoured=false,gradual=true;
+    for(uint i=0;i<48 and (tomas.x!=138 or tomas.y!=26);i++) {
+        int x=tomas.x,y=tomas.y;uint64 end=srv.tick+10;while(srv.tick<end)pump(1);
+        if(abs(tomas.x-x)>1 or abs(tomas.y-y)>1)gradual=false;
+        if(tomas.x==134 and tomas.y>=29)detoured=true;
+    }
+    check("scheduled NPC finds a bounded detour instead of walking through a wall",detoured and gradual and tomas.x==138 and tomas.y==26);
+    there(A,120,18,90);there(B,121,17,90);
+    npc@ warn=srv.npcs.by_id("dr_kamal");warn.x=129;warn.y=18;warn.z=0;
+    srv.drop_in_front(A,"bike");a.pick_up(0);pump();a.sit();pump();a.mount(0);pump();
+    for(uint i=0;i<35 and @event(@a,"warning",warn.display_name)==null;i++) { a.ride(true,false,false,false);ticks(6); }
+    check("live bike approach warns the rider by name and gives the bystander spatial audio",@event(@a,"warning",warn.display_name)!=null and @event(@b,"warning",warn.display_name)==null and heard_warning(@a) and heard_warning(@b));
+    there(B,75,19,270);ticks(550);
+    npc@ greeting=srv.npcs.by_id("nurse_roya");greeting.x=87;greeting.y=19;greeting.z=0;
+    there(B,85,19,270);ticks(25);
+    check("nearby greeting is not spoken when the listener faces away",@event(@b,"greeting",greeting.display_name)==null);
+    there(B,85,19,90);ticks(25);
+    check("facing the visible person in greeting range triggers named proximity speech",@event(@b,"greeting",greeting.display_name)!=null);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,91 @@
+/* Walking pushes move the same world item (and its solid footprint and
+ * contents). Props lose momentum on the terrain and cannot push a body
+ * or pass through a corner. The bike still uses its independent slide. */
+class prop_motion {
+    uint64 id,sound_at;
+    int x,y,z,course;
+    double speed;
+    travel displacement;
+}
+mixin class gs_props {
+    private bool prop_is_dragged(uint64 id) {
+        for(uint i=0;i<players.length();i++)if(players[i].playing and players[i].dragging==id)return true;
+        return false;
+    }
+    private bool prop_tile_clear(world_item@ it,item_kind@ k,int nx,int ny) {
+        for(int x=nx-k.span_back;x<=nx+k.span_forward;x++) {
+            for(int y=ny-k.span_back;y<=ny+k.span_forward;y++) {
+                if(w.floor_under(x,y,it.z)!=it.z or body_on_walk_tile(null,x,y,it.z))return false;
+                for(int z=it.z;z<it.z+k.height;z++)if(!w.passable(x,y,z))return false;
+            }
+        }
+        return true;
+    }
+    private bool prop_path_clear(world_item@ it,int dx,int dy) {
+        if(@it.area==null)return false;
+        item_kind@ k=items.kind_of(it.kind);
+        it.area.unframe();
+        bool pass=prop_tile_clear(it,k,it.x+dx,it.y+dy);
+        if(pass and dx!=0 and dy!=0)pass=prop_tile_clear(it,k,it.x+dx,it.y) and prop_tile_clear(it,k,it.x,it.y+dy);
+        it.area.reframe();return pass;
+    }
+    private double prop_mass(world_item@ it) {
+        item_detail@ d=details.get(it.kind);double kg=@d==null?1.0:d.weight;
+        string[]@ names=it.contents.names_list();
+        for(uint i=0;i<names.length() and kg<50.0;i++) {
+            item_detail@ what=details.get(names[i]);
+            if(@what!=null and what.weight>0.0)kg+=what.weight*it.contents.count_of(names[i]);
+        }
+        return kg<=0.05?0.05:(kg>50.0?50.0:kg);
+    }
+    private double prop_drag(world_item@ it) {
+        string surface=weather_surface(it.x,it.y,it.z);
+        if(w.is_water(surface))return 7.0;
+        if(surface=="snow" or surface=="sand" or surface=="deepsand" or surface=="grass" or surface=="lawn" or surface=="carpet" or surface=="puddle")return 3.3;
+        if(surface=="dirt" or surface=="mud" or surface=="gravel")return 2.4;
+        return 1.35;
+    }
+    private void press_prop(connected_player@ p,const move_result&in block,int course,double speed,double closing) {
+        if(block.rigid or closing<0.65)return;
+        coordinate_map_area@ frame=w.solid_at(block.blocker_x,block.blocker_y,p.z);
+        world_item@ it=items.by_frame(frame);
+        if(@it==null or (it.kind!="box" and it.kind!="sack") or prop_is_dragged(it.id))return;
+        if(speed>=2.5 and closing>=1.4 and clock.tick_count>=p.next_prop_trip) {
+            p.next_prop_trip=clock.tick_count+60;p.prop_recover_until=clock.tick_count+12;
+            cancel_pending_step(p);notify(p.peer_id,"You trip over "+it.display_name+" and catch yourself.");
+        }
+        if(!prop_path_clear(it,heading_dx(course),heading_dy(course)))return;
+        double launch=closing*1.8/(1.0+prop_mass(it)/5.0);
+        if(launch<0.4)return;
+        if(launch>6.0)launch=6.0;
+        for(uint i=0;i<props.length();i++) {
+            if(props[i].id!=it.id)continue;
+            prop_motion@ m=props[i];
+            if(m.course!=course)m.displacement.reset();
+            else if(m.speed>=launch)return;
+            m.speed=launch;m.course=course;return;
+        }
+        if(props.length()>=64)return;
+        prop_motion m;m.id=it.id;m.x=it.x;m.y=it.y;m.z=it.z;m.course=course;m.speed=launch;
+        m.sound_at=clock.tick_count+12;props.insert_last(@m);
+    }
+    private void advance_props(uint ticks) {
+        for(int i=int(props.length())-1;i>=0;i--) {
+            prop_motion@ m=props[i];world_item@ it=items.by_id(m.id);
+            if(@it==null or it.x!=m.x or it.y!=m.y or it.z!=m.z or prop_is_dragged(m.id)) { props.remove_at(i);continue; }
+            int dx=heading_dx(m.course),dy=heading_dy(m.course);
+            double diagonal=dx!=0 and dy!=0?sqrt(2.0):1.0;
+            for(uint t=0;t<ticks and m.speed>0.0;t++) {
+                int hops=m.displacement.advance(m.speed*TICK_SECONDS/diagonal);
+                for(int h=0;h<hops;h++) {
+                    if(!prop_path_clear(it,dx,dy)){m.speed=0.0;heard_at(null,"walls/"+items.kind_of(it.kind).material,it.x,it.y,it.z,true);break;}
+                    m.x+=dx;m.y+=dy;items.move_to(it,m.x,m.y,m.z);
+                    if(clock.tick_count>=m.sound_at){heard_at(null,"player/drag",it.x,it.y,it.z,true);m.sound_at=clock.tick_count+13;}
+                }
+                m.speed-=prop_drag(it)*TICK_SECONDS;
+                if(m.speed<0.10)m.speed=0.0;
+            }
+            if(m.speed<=0.0)props.remove_at(i);
+        }
+    }
+}

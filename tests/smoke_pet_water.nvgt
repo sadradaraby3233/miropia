@@ -1,0 +1,84 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37537;
+const string A="bowlfirst", B="bowlsecond", PASS="Fixture7!x", KEY="bowl-fixture-key";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(4); } }
+bool said(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+json_object@ pet(const string&in who) {
+    stored_account r;
+    return srv.accounts.load(who,r) and !r.pet_data.empty() ? parse_json(string_base64_decode(r.pet_data)) : null;
+}
+void main() {
+    string fa="../server/players/"+A+".plinfo",fb="../server/players/"+B+".plinfo";
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    check("server started",srv.start(PORT,KEY,true)); srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,"first@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,"second@example.com",1994,4,4);
+    for (uint i=0;i<310 and (!a.in_world or !b.in_world);i++) pump(1);
+    check("owner and witness joined",a.in_world and b.in_world);
+    npc@ dog=srv.npcs.by_id("plaza_dog");
+    dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+2400; dog.animal.next_need=srv.tick+2400;
+    srv.teleport(A,130,23,90,0); srv.teleport(B,131,22,0,0); pump();
+    a.pick_menu("animal:actions:plaza_dog","adopt"); pump();
+    check("owner adopted Milo",said(@a,"You adopt Milo"));
+    srv.give(A,"bread",5); srv.give(A,"mug",2); srv.give(A,"water_bottle");
+    a.pick_menu("pet:mine","food_bowl"); pump();
+    check("stocking remotely is refused",said(@a,"Get beside the home pet nook") and field_int(pet(A),"food_bowl")==0);
+    a.drop("mug",true); pump();
+    check("an empty mug request is refused without dropping the mug",said(@a,"Put some water in your bag"));
+    // Only the account that put down this bottle is its offerer.
+    srv.give(B,"water_bottle"); b.drop("water_bottle"); pump();
+    world_item@ foreign=srv.items.nearest_water_offer(B,132,23,0,5);
+    check("the second player's bottle has physical state and correct owner",@foreign!=null and foreign.water_servings==1);
+    dog.animal.thirst=56; dog.animal.next_step=0; pump(30);
+    check("the adopted dog does not consume a different owner's water",@foreign!=null and foreign.water_servings==1 and dog.animal.thirst>50);
+    // Freeze the dog while observing a full vessel. On slower runners the
+    // dog otherwise sometimes takes the drink before the test reads it.
+    dog.animal.next_step=srv.tick+2400;
+    srv.give(A,"water",2); a.drop("mug",true); pump();
+    world_item@ mug=srv.items.nearest_water_offer(A,132,23,0,5);
+    check("a filled mug takes exactly one serving out of the bag",@mug!=null and mug.kind=="mug" and mug.water_kind=="water" and mug.water_servings==1 and a.carrying.find("water,1,")>=0);
+    dog.x=132; dog.y=23; dog.animal.next_step=0; pump(28);
+    check("Milo drinks only its owner's mug and leaves the empty mug",@mug!=null and mug.water_servings==0 and srv.items.by_id(mug.id) is mug and dog.animal.thirst<24);
+    dog.animal.next_step=srv.tick+2400;
+    a.drop("water_bottle"); pump();
+    world_item@ bottle=srv.items.nearest_water_offer(A,132,23,0,5);
+    check("a sealed bottle supplies one physical serving",@bottle!=null and bottle.kind=="water_bottle" and bottle.water_servings==1);
+    dog.animal.thirst=70; dog.animal.next_step=0; pump();
+    check("drinking opens the bottle and uses up its water",@bottle!=null and bottle.kind=="opened_water_bottle" and bottle.water_servings==0 and dog.animal.thirst<15);
+    // Pick up a different full mug before the dog drinks it.
+    dog.animal.next_step=srv.tick+2400;
+    srv.teleport(A,130,24,90,0); pump(); a.drop("mug",true); pump();
+    world_item@ full=srv.items.nearest_water_offer(A,132,23,0,5);
+    a.pick_up(0); pump();
+    check("picking up a still-full mug returns its single serving instead of duplicating it",@full!=null and srv.items.by_id(full.id) is null and a.carrying.find("water,1,")>=0);
+    srv.teleport(A,7,15,90,0); pump();
+    bool blocked=directory_create(fa+".tmp");
+    a.pick_menu("pet:mine","food_bowl"); pump();
+    check("failed stocking leaves the serving unspent and the saved dish empty",blocked and said(@a,"Nothing was spent") and field_int(pet(A),"food_bowl")==0);
+    if (blocked) directory_delete(fa+".tmp");
+    for (uint i=0;i<5;i++) { a.pick_menu("pet:mine","food_bowl"); pump(); }
+    a.pick_menu("pet:mine","water_bowl"); pump();
+    check("home dish caps at four and keeps the fifth food in the bag",said(@a,"already full") and field_int(pet(A),"food_bowl")==4 and a.carrying.find("bread,1,")>=0);
+    check("home bowl saves the water portion and the new bag count",field_int(pet(A),"water_bowl")==1 and a.carrying.find(";water,")<0);
+    a.pick_menu("pet:mine","status"); pump();
+    check("status speaks both serving counts",said(@a,"Food dish 4 of 4. Water bowl 1 of 4."));
+    a.leave(); b.leave(); pump(45); srv.shutdown();
+    game_server cold;
+    check("fresh server loaded bowls",cold.start(PORT+1,KEY,true)); cold.set_quiet();
+    npc@ reloaded=cold.npcs.by_id("plaza_dog");
+    reloaded.animal.hunger=76; reloaded.animal.thirst=79; reloaded.animal.next_need=0;
+    for (int i=0;i<45;i++) { cold.poll(); wait(4); }
+    check("a dog at home eats and drinks autonomously while its owner is offline",reloaded.animal.hunger<36 and reloaded.animal.thirst<32);
+    check("each part of offline bowl use is durably deducted once",field_int(pet(A),"food_bowl")==3 and field_int(pet(A),"water_bowl")==0);
+    cold.shutdown();
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

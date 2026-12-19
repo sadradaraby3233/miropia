@@ -1,0 +1,154 @@
+// Stepped movement: a press is a whole step, held keys repeat at cadence,
+// pressing quickly moves quickly, and bumping a wall runs at walking pace
+// rather than once per iteration.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37488;
+void pump(session@ a, uint n = 1) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+
+void main() {
+	string acct = "../server/players/stepper.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "stepper", "Hunter2!x", "s@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("-- a single press is a whole step, immediately --");
+	double y0 = a.y;
+	a.move(1.0, 0.0, false);
+	pump(@a, 6);
+	check("moved on the first press", a.y > y0, y0 + " -> " + a.y);
+	check("by a whole step, not a sliver", abs((a.y - y0) - STEP_LENGTH) < 0.001,
+		"" + (a.y - y0));
+	tlog("");
+
+	tlog("-- asking faster than the cadence gains nothing --");
+	// Sixty intents over roughly a second. At walking cadence that is about
+	// four steps, and a client that could turn sixty asks into sixty steps
+	// would be walking at 45 metres a second.
+	double y1 = a.y;
+	uint64 t0 = srv.tick;
+	for (uint i = 0; i < 60; i++) { a.move(1.0, 0.0, false); pump(@a, 1); }
+	pump(@a, 6);
+	uint64 elapsed = srv.tick - t0;
+	double steps_taken = (a.y - y1) / STEP_LENGTH;
+	double steps_allowed = double(elapsed) / double(WALK_STEP_TICKS) + 1.0;
+	check("steps are capped by the cadence", steps_taken <= steps_allowed + 0.01,
+		steps_taken + " steps in " + elapsed + " ticks, cap " + steps_allowed);
+	check("but some got through", steps_taken >= 0.99, "" + steps_taken);
+	check("each one a whole step",
+		abs(steps_taken - floor(steps_taken + 0.5)) < 0.001, "" + steps_taken);
+	tlog("");
+
+	tlog("-- but pressing quickly moves quickly --");
+	/* The same sixty intents, flagged as fresh presses rather than a held key.
+	 *
+	 * A held key keeps the author's cadence; a press is a decision, and
+	 * pressing again is another one. The only floor is TAP_MIN_TICKS, which is
+	 * there for a modified client claiming sixty presses a second and not for
+	 * any hand.
+	 *
+	 * Somewhere open, because this covers real ground: the far side of the
+	 * dirt, well clear of the house and of the bicycle.
+	 */
+	srv.teleport("stepper", 20.0, 10.0, 0.0);
+	pump(@a, 20);
+	double yt = a.y;
+	uint64 t_tap = srv.tick;
+	for (uint i = 0; i < 60; i++) { a.move(1.0, 0.0, false, true); pump(@a, 1); }
+	pump(@a, 6);
+	uint64 tap_window = srv.tick - t_tap;
+	double tap_steps = (a.y - yt) / STEP_LENGTH;
+	double held_cap = double(tap_window) / double(WALK_STEP_TICKS) + 1.0;
+	double tap_cap = double(tap_window) / double(TAP_MIN_TICKS) + 1.0;
+	check("presses are not held to the walking cadence", tap_steps > held_cap,
+		tap_steps + " steps in " + tap_window + " ticks; a held key would give "
+		+ held_cap);
+	check("and the floor still holds", tap_steps <= tap_cap + 0.01,
+		tap_steps + " steps, floor allows " + tap_cap);
+	check("each one still a whole step",
+		abs(tap_steps - floor(tap_steps + 0.5)) < 0.001, "" + tap_steps);
+	tlog("");
+
+	tlog("-- and a load is paid whichever way you ask --");
+	/* Pressing quickly is not a way round the weight in your hands. The floor
+	 * a press clears is the press floor plus the load, so a bicycle costs the
+	 * same eighteen ticks a step however the step was asked for.
+	 */
+	srv.give("stepper", "bike", 1);
+	a.ask_inventory(); pump(@a, 20);
+	a.use_hand(0, "bike"); pump(@a, 20);
+	srv.teleport("stepper", 20.0, 10.0, 0.0);
+	pump(@a, 20);
+	double yl = a.y;
+	uint64 t_laden = srv.tick;
+	for (uint i = 0; i < 60; i++) { a.move(1.0, 0.0, false, true); pump(@a, 1); }
+	pump(@a, 6);
+	double laden_steps = (a.y - yl) / STEP_LENGTH;
+	check("a load slows a tapped walk too", laden_steps < tap_steps,
+		laden_steps + " laden vs " + tap_steps + " empty handed");
+	a.use_hand(0, ""); pump(@a, 20);
+	tlog("");
+
+	tlog("-- running is faster, and still capped --");
+	pump(@a, 20);
+	double y2 = a.y;
+	uint64 t1 = srv.tick;
+	for (uint i = 0; i < 60; i++) { a.move(1.0, 0.0, true); pump(@a, 1); }
+	pump(@a, 6);
+	double run_steps = (a.y - y2) / STEP_LENGTH;
+	double run_cap = double(srv.tick - t1) / double(RUN_STEP_TICKS) + 1.0;
+	check("running steps are capped too", run_steps <= run_cap + 0.01,
+		run_steps + " steps, cap " + run_cap);
+	check("and running is quicker than walking", RUN_STEP_TICKS < WALK_STEP_TICKS);
+	tlog("");
+
+	tlog("-- bumping a wall runs at walking pace --");
+	// Back to the house for the wall.
+	srv.teleport("stepper", 3.0, 4.0, 180.0);
+	pump(@a, 20);
+	/* Turn south and walk back through the door into the south wall.
+	 *
+	 * By now the player has stepped north five times and is outside the room,
+	 * past the doorway, with nothing to the east for metres -- a first version
+	 * of this test turned east there and never bumped anything. South from
+	 * x=2 goes straight back through the door to the wall at y=0.
+	 */
+	a.turn(180.0); pump(@a, 8);
+	for (uint i = 0; i < 400; i++) {
+		a.move(1.0, 0.0, false); pump(@a, 1);
+		if (a.blocked_this_tick) break;
+	}
+	uint bumps = 0;
+	uint64 t2 = srv.tick;
+	for (uint i = 0; i < 90; i++) {
+		a.move(1.0, 0.0, false);
+		pump(@a, 1);
+		if (a.blocked_this_tick) bumps++;
+	}
+	uint64 bump_window = srv.tick - t2;
+	double bump_cap = double(bump_window) / double(WALK_STEP_TICKS) + 1.0;
+	check("bumped at least once", bumps >= 1, "" + bumps);
+	check("bumps are gated to the step cadence, not one per iteration",
+		double(bumps) <= bump_cap + 0.01,
+		bumps + " bumps in " + bump_window + " ticks, cap " + bump_cap);
+	check("far fewer bumps than intents", bumps < 30, "" + bumps);
+	tlog("");
+
+	a.leave(); srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

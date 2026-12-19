@@ -1,0 +1,418 @@
+/* npcs.nvgt - people who are not players.
+ *
+ * One JSON file per person in server/npcs, the same shape as server/items:
+ *
+ *     {
+ *       "id": "mara",
+ *       "name": "Mara",
+ *       "at":    { "x": 12, "y": 12 },
+ *       "goes":  [ { "hour": 7, "x": 12, "y": 12 }, ... ],
+ *       "says":  { "default": "Morning.", "work": "I dig on the east side." },
+ *       "sells": { "bread": 6 },
+ *       "buys":  { "dirt": 2 },
+ *       "job":   { "resource": "dirt", "count": 5, "pay": 20,
+ *                  "pitch": "I need earth for the beds." }
+ *     }
+ *
+ * A FILE EACH, LIKE THE ITEMS
+ * ---------------------------
+ * They lived in one `data/npcs.txt` in a verb-first syntax of their own, which
+ * meant a second parser to maintain, a second syntax to remember, and one file
+ * two authors could not add two people to without colliding. Items already
+ * settled this: a file each, so a person who will not parse is one broken
+ * person reported by name and the rest of the town still turns up.
+ *
+ * `id` is optional -- the filename is used when it is missing -- so renaming a
+ * person is renaming their file.
+ *
+ * MORE THAN ONE BEHAVIOUR, MORE THAN ONE SOUND
+ * --------------------------------------------
+ * aidocks/04 quotes the community thread on this: "the simplistic enemies that
+ * chase you and play one sound and hit you when they're near your tile and...
+ * that's it." An NPC with one behaviour is not a character. So the smallest
+ * thing this supports is a daily route -- somewhere to be in the morning and
+ * somewhere else in the evening -- and being somewhere is what makes talking
+ * to them worth doing.
+ *
+ * Three NPCs with real routines beat thirty standing still.
+ */
+
+#include "world.nvgt"
+#include "animal_state.nvgt"
+#include "../../shared/tick.nvgt"
+#include "../../shared/net_protocol.nvgt"
+#include "../../shared/mathutil.nvgt"
+#include "../../shared/entity.nvgt"
+
+const double NPC_WALK_SPEED = 1.6;      // m/s -- slower than a player in a hurry
+const int NPC_ARRIVED = 1;              // units; close enough to have arrived
+/* A person occupies one tile, exactly as a player does.
+ *
+ * There is no radius any more, on either of us. A wall that stops one body has
+ * to stop all of them, and the way that is guaranteed is that they all ask the
+ * same tile question.
+ */
+// Idle wander: how far an npc drifts from its schedule stop while waiting.
+const int NPC_WANDER_RADIUS = 6;        // units; three metres
+const uint NPC_WANDER_WAIT_MIN = 120;   // ticks before wandering again (2 s at 60 Hz)
+const uint NPC_WANDER_WAIT_MAX = 600;   // up to 10 s
+
+/* A job: bring me N of something and I pay you.
+ *
+ * The smallest thing that satisfies aidocks/04's M6 done-condition -- work a
+ * shift, get paid -- and it is built from parts that already exist: gathering,
+ * carrying, and money. A job is a contract, not a minigame.
+ */
+class npc_job {
+	string resource;
+	int count = 1;
+	int pay = 1;
+	string pitch;   // what the npc says when offering it
+}
+
+class npc_stop {
+	uint hour = 0;
+	double x = 0.0, y = 0.0;
+}
+
+class npc : entity {
+	bool system_hidden,care_hidden;
+	bool get_policy_hidden() const property { return system_hidden or care_hidden; }
+	string care_owner;
+	int care_home_x,care_home_y,care_home_z;
+	uint64 care_recover_at;
+	bool paired_walk;
+	int route_x,route_y;
+	uint64 next_route_check;
+	npc_path_point@[] walk_path;
+	string id;
+	animal_state@ animal;
+	/* Fixed rather than re-rolled, because an npc does not sign in and out.
+	 * Somebody who walks the same route every day should sound like the same
+	 * person every day.
+	 */
+	int beacon_pitch = BEACON_PITCH_MIDDLE;
+	npc_stop@[] schedule;
+	dictionary lines;                    // topic -> what they say
+	dictionary sells;                    // item -> price
+	dictionary buys;                     // item -> price
+	npc_job@ job;                        // at most one per npc, for now
+
+	// Idle wander: drifts slowly near the schedule stop while waiting.
+	int wander_x = 0, wander_y = 0;         // current wander target
+	/* How far through the current tile this person's walk has got.
+	 *
+	 * A walking speed is metres a second and the world is tiles, so this
+	 * holds the difference -- the same accumulator a fall, a slide and a
+	 * ride use. See `travel` in shared/units.nvgt.
+	 */
+	travel walked;
+	bool wandering = false;
+	uint wander_wait = 0;                     // ticks until next wander pick
+
+	void say_line(const string&in topic, const string&in text) { lines.set(topic.lower(), text); }
+
+	string line_for(const string&in topic) {
+		string text;
+		if (lines.get(topic.lower(), text)) return text;
+		if (lines.get("default", text)) return text;
+		return "";
+	}
+
+	bool get_is_trader() const property { return sells.get_size() > 0 or buys.get_size() > 0; }
+	int opens=-1,closes=-1;
+	bool shop_is_open(uint hour) {
+		if (opens<0 or closes<0)return true;
+		if (opens<closes)return int(hour)>=opens and int(hour)<closes;
+		return int(hour)>=opens or int(hour)<closes;
+	}
+
+	int sell_price(const string&in item) {
+		int price;
+		return sells.get(item.lower(), price) ? price : 0;
+	}
+	int buy_price(const string&in item) {
+		int price;
+		return buys.get(item.lower(), price) ? price : 0;
+	}
+	string[]@ stock() { return sells.get_keys(); }
+
+	/* Where this npc should be at the given hour.
+	 *
+	 * The latest stop at or before now, wrapping to the last stop of the day
+	 * when it is earlier than the first -- so somebody whose day starts at 8
+	 * is still where they were overnight at 3am rather than nowhere.
+	 */
+	npc_stop@ stop_for_hour(uint hour) {
+		if (schedule.length() == 0) return null;
+		npc_stop@ best = schedule[schedule.length() - 1];
+		for (uint i = 0; i < schedule.length(); i++) {
+			if (schedule[i].hour <= hour) @best = @schedule[i];
+		}
+		return best;
+	}
+
+	/* Walk toward wherever this hour says to be, and wander while waiting.
+	 *
+	 * Returns true if a step was taken, so the caller can make a footstep
+	 * sound rather than guessing at one.
+	 *
+	 * When the schedule stop is reached, the npc picks a random nearby point
+	 * and drifts toward it -- left, right, slowly -- rather than standing
+	 * still. The wander radius is small enough that the npc stays near its
+	 * post, but the motion makes it feel alive.
+	 */
+	/* Move, if the world lets us.
+	 *
+	 * WALLS APPLY TO PEOPLE TOO
+	 * -------------------------
+	 * This used to assign x and y outright, so an npc on a route that crossed
+	 * a building walked through it -- and an idle one could drift through a
+	 * closed door into a room nobody had opened. "We are not ghosts" was only
+	 * ever enforced against the player bumping into them, which made the rule
+	 * true in one direction and false in the other.
+	 *
+	 * A blocked step tries each axis on its own before giving up, so somebody
+	 * walking at a wall at an angle slides along it rather than standing
+	 * against it for the rest of the day. Returns true if the body moved.
+	 */
+	private bool step_to(world@ w, int sx, int sy) {
+		if (sx == 0 and sy == 0) return false;
+		if (@w == null) { x += sx; y += sy; return true; }
+		move_result m = w.try_move(x, y, z, sx, sy);
+		if (!m.blocked) { x = m.x; y = m.y; return true; }
+		if (sx != 0) {
+			m = w.try_move(x, y, z, sx, 0);
+			if (!m.blocked) { x = m.x; y = m.y; return true; }
+		}
+		if (sy != 0) {
+			m = w.try_move(x, y, z, 0, sy);
+			if (!m.blocked) { x = m.x; y = m.y; return true; }
+		}
+		return false;
+	}
+
+	/* Walk this far, in metres, a whole tile at a time.
+	 *
+	 * The walking speed is metres a second and the world is tiles, so `walked`
+	 * holds the difference -- the same accumulator a fall, a slide and a ride
+	 * use. Without it, a tenth of a tile a tick truncated to nothing and
+	 * nobody in the world ever moved again.
+	 */
+	private bool walk_metres(world@ w, double metres, int heading) {
+		int hops = walked.advance(metres);
+		bool moved = false;
+		for (int h = 0; h < hops; h++) {
+			if (!step_to(w, heading_dx(heading), heading_dy(heading))) break;
+			moved = true;
+		}
+		return moved;
+	}
+
+	bool advance(uint hour, uint ticks, world@ w = null) {
+		npc_stop@ target = stop_for_hour(hour);
+		if (@target == null) return false;
+
+		// Walk toward the schedule stop first.
+		int dx = target.x - x, dy = target.y - y;
+		int distance = distance_between(x, y, target.x, target.y);
+		if (distance > NPC_ARRIVED) {
+			wandering = false;
+			wander_wait = 0;
+			return walk_metres(w, NPC_WALK_SPEED * TICK_SECONDS * double(ticks),
+			                   heading_towards(dx, dy));
+		}
+
+		// At the stop -- idle wander.
+		if (wander_wait > 0) {
+			if (wander_wait > ticks) { wander_wait -= ticks; return false; }
+			wander_wait = 0;
+		}
+		if (!wandering) {
+			// Pick a nearby tile to drift toward, in one of the eight
+			// directions anybody can actually walk.
+			int course = random(0, 7) * 45;
+			int dist = random(1, NPC_WANDER_RADIUS);
+			wander_x = target.x + heading_dx(course) * dist;
+			wander_y = target.y + heading_dy(course) * dist;
+			wandering = true;
+		}
+
+		int wdx = wander_x - x, wdy = wander_y - y;
+		int wdist = distance_between(x, y, wander_x, wander_y);
+		if (wdist <= NPC_ARRIVED) {
+			// Arrived at the wander point; wait before picking another.
+			wandering = false;
+			wander_wait = uint(random(NPC_WANDER_WAIT_MIN, NPC_WANDER_WAIT_MAX));
+			return false;
+		}
+		if (walk_metres(w, NPC_WALK_SPEED * TICK_SECONDS * 0.5 * double(ticks),
+		                heading_towards(wdx, wdy))) return true;
+		// Drifted into something. Pick somewhere else next time rather than
+		// leaning on it until the hour changes.
+		wandering = false;
+		wander_wait = uint(random(NPC_WANDER_WAIT_MIN, NPC_WANDER_WAIT_MAX));
+		return false;
+	}
+}
+
+class npc_registry {
+	npc@[] all;
+
+	npc@ by_id(const string&in id) {
+		for (uint i = 0; i < all.length(); i++)
+			if (all[i].id == id.lower()) return all[i];
+		return null;
+	}
+
+	npc@ nearest(int x, int y, int range, bool include_animals = false) {
+		npc@ best = null;
+		int best_d = range;
+		for (uint i = 0; i < all.length(); i++) {
+			if (all[i].policy_hidden or !all[i].care_owner.empty() or (!include_animals and @all[i].animal != null)) continue;
+			int d = all[i].distance_to(x, y);
+			if (d <= best_d) { best_d = d; @best = @all[i]; }
+		}
+		return best;
+	}
+
+	// Everyone within range, for the peer snapshot.
+	npc@[]@ within(int x, int y, int range) {
+		npc@[] found;
+		for (uint i = 0; i < all.length(); i++)
+			if (!all[i].policy_hidden and all[i].within(x, y, range)) found.insert_last(all[i]);
+		return found;
+	}
+
+	/* Is there somebody at this point? For collision: a body needs room to
+	 * stand.
+	 *
+	 * Two bodies, so two radii. Testing only the npc's meant you could get
+	 * a third of a metre closer to a person than to a wall, which made
+	 * standing on top of somebody possible in a game whose one rule about
+	 * people is that we are not ghosts. The caller passes its own radius.
+	 */
+	/* Whoever is standing on this tile, or null.
+	 *
+	 * A tile holds one body. There is no radius to choose and no near-miss to
+	 * tune: you are on somebody's tile or you are not.
+	 */
+	npc@ npc_at(int x, int y) {
+		for (uint i = 0; i < all.length(); i++)
+			if (!all[i].policy_hidden and all[i].at_tile(x, y)) return all[i];
+		return null;
+	}
+
+	void advance_all(uint hour, uint ticks, world@ w = null) {
+		for (uint i = 0; i < all.length(); i++) if (!all[i].policy_hidden and all[i].care_owner.empty() and @all[i].animal == null) all[i].advance(hour, ticks, w);
+	}
+}
+
+/* Load every person in a folder.
+ *
+ * Forgiving in the same way the item loader is: a file that will not parse is
+ * reported by name and skipped, and the others still load. A town missing one
+ * shopkeeper is a poorer town; a town that fails to load at all is a bug.
+ */
+uint load_npcs(npc_registry@ reg, const string&in dir, string[]&out problems) {
+	if (dir.empty()) return 0;
+	string[]@ files = find_files(dir + "*.json");
+	uint defined = 0;
+	for (uint i = 0; i < files.length(); i++) {
+		string body = read_whole(dir + files[i]);
+		if (body.empty()) { problems.insert_last(files[i] + ": could not be read"); continue; }
+		json_object@ j = parse_json(body);
+		if (@j == null) { problems.insert_last(files[i] + ": is not valid json"); continue; }
+
+		npc@ made = npc();
+		made.kind = "npc";
+		made.beacon_pitch = BEACON_PITCH_MIDDLE
+			+ random(-BEACON_PITCH_SPREAD, BEACON_PITCH_SPREAD);
+		// The filename is the id unless the file says otherwise, so renaming a
+		// person is renaming their file and nothing else.
+		string stem = files[i].substr(0, files[i].find_last("."));
+		made.id = field_string(j, "id", stem).lower();
+		made.display_name = field_string(j, "name", made.id);
+
+		if (j.exists("at") and j.is_object("at")) {
+			json_object@ at = j.get_object("at");
+			made.x = field_double(at, "x");
+			made.y = field_double(at, "y");
+			made.z = field_int(at,"z");
+		}
+		if (j.exists("animal") and j.is_object("animal")) {
+			json_object@ traits = j.get_object("animal");
+			string species = field_string(traits,"species").lower();
+			if (species != "dog" and species != "deer" and species != "rabbit" and species != "boar") {
+				problems.insert_last(files[i] + ": unknown animal species"); continue;
+			}
+			@made.animal = animal_state();
+			made.kind = "animal";
+			made.animal.species = species;
+			made.animal.home_x = made.x; made.animal.home_y = made.y;
+			double hunger=field_double(traits,"hunger"), thirst=field_double(traits,"thirst");
+			made.animal.hunger = hunger < 0 ? 0 : (hunger > 100 ? 100 : hunger);
+			made.animal.thirst = thirst < 0 ? 0 : (thirst > 100 ? 100 : thirst);
+			reg.all.insert_last(@made); defined++; continue;
+		}
+		if (j.exists("goes") and j.is_array("goes")) {
+			json_array@ route = j.get_array("goes");
+			for (uint k = 0; k < route.length(); k++) {
+				json_object@ stop_at = cast<json_object@>(route[k]);
+				if (@stop_at == null) continue;
+				npc_stop@ st = npc_stop();
+				st.hour = uint(field_int(stop_at, "hour"));
+				st.x = field_double(stop_at, "x");
+				st.y = field_double(stop_at, "y");
+				made.schedule.insert_last(@st);
+			}
+		}
+		if (j.exists("says") and j.is_object("says")) {
+			json_object@ lines = j.get_object("says");
+			string[]@ topics = lines.get_keys();
+			for (uint k = 0; k < topics.length(); k++)
+				made.say_line(topics[k], string(lines[topics[k]]));
+		}
+		if(j.exists("shopHours")) {
+			if(j.is_object("shopHours")) {
+				json_object@ h=j.get_object("shopHours");string opens=field_string(h,"opens"),closes=field_string(h,"closes");
+				int a=parse_int(opens),b=parse_int(closes);
+				if(a>=0 and a<=23 and b>=0 and b<=23 and a!=b and opens==""+a and closes==""+b) { made.opens=a;made.closes=b; }
+				else problems.insert_last(files[i]+": invalid shop hours");
+			} else problems.insert_last(files[i]+": invalid shop hours");
+		}
+		if (j.exists("sells") and j.is_object("sells")) {
+			json_object@ stock = j.get_object("sells");
+			string[]@ what = stock.get_keys();
+			for (uint k = 0; k < what.length(); k++) {
+				int price = int(parse_double(string(stock[what[k]])));
+				if (price > 0) made.sells.set(what[k].lower(), price);
+				else problems.insert_last(files[i] + ": " + what[k] + " sells for nothing");
+			}
+		}
+		if (j.exists("buys") and j.is_object("buys")) {
+			json_object@ wanted = j.get_object("buys");
+			string[]@ what = wanted.get_keys();
+			for (uint k = 0; k < what.length(); k++) {
+				int price = int(parse_double(string(wanted[what[k]])));
+				if (price > 0) made.buys.set(what[k].lower(), price);
+				else problems.insert_last(files[i] + ": " + what[k] + " buys for nothing");
+			}
+		}
+		if (j.exists("job") and j.is_object("job")) {
+			json_object@ work = j.get_object("job");
+			npc_job@ jb = npc_job();
+			jb.resource = field_string(work, "resource").lower();
+			jb.count = field_int(work, "count");
+			jb.pay = field_int(work, "pay");
+			jb.pitch = field_string(work, "pitch");
+			if (jb.resource.empty() or jb.count <= 0 or jb.pay <= 0)
+				problems.insert_last(files[i] + ": a job needs a resource, a count and a pay above zero");
+			else @made.job = @jb;
+		}
+
+		reg.all.insert_last(@made);
+		defined++;
+	}
+	return defined;
+}

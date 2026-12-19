@@ -1,0 +1,111 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37551;
+const string KEY="activity-fixture-key",PASS="Fixture7!x", A="parkvisitor", B="bookvisitor", C="routevisitor";
+const string CATALOG="../server/data/activities.json", BACKUP="../server/players/activities-last-good.json";
+game_server srv;
+session a,b,c;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for(uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); c.poll(); wait(4); } }
+void ticks(uint64 n) { uint64 end=srv.tick+n; while(srv.tick<end) pump(1); pump(6); }
+bool said(session@ s,const string&in needle) {
+    for(uint i=0;i<s.notices.length();i++) if(s.notices[i].find(needle)>=0) return true;
+    return false;
+}
+void create(session@ s,const string&in name) { s.create_account("127.0.0.1",PORT,name,PASS,name+"@example.com",1994,4,4); }
+bool write_text(const string&in path,const string&in text) {
+    file f; if(!f.open(path,"wb")) return false;
+    uint n=f.write(text); f.close();return n==text.length();
+}
+void clean() {
+    string[] names={A,B,C};
+    for(uint i=0;i<names.length();i++) { string path="../server/players/"+names[i]+".plinfo"; if(file_exists(path)) file_delete(path); }
+}
+json_object@ profile(game_server@ server,const string&in name) {
+    stored_account r;
+    return server.accounts.load(name,r) and !r.activity_data.empty()?parse_json(string_base64_decode(r.activity_data)):null;
+}
+int coins(game_server@ server,const string&in name) { stored_account r;return server.accounts.load(name,r)?r.money:-1; }
+int bag(game_server@ server,const string&in name,const string&in item) {
+    stored_account r;if(!server.accounts.load(name,r)) return -1;
+    inventory inv;inv.deserialise(r.inventory);return inv.count_of(item);
+}
+string menu_action(session@ s,const string&in prefix) {
+    string[]@ lines=s.menu_items.split("\n");
+    for(uint i=0;i<lines.length();i++) {
+        int split=lines[i].find("|"); if(split<0) continue;
+        string op=lines[i].substr(split+1); if(op.starts_with(prefix)) return op;
+    }
+    return "";
+}
+void pick(session@ s,const string&in action) { s.pick_menu(s.menu_name,action);pump(); }
+void start(session@ s,const string&in id) { s.activities();pump();pick(s,"details:"+id);pick(s,menu_action(s,"start:")); }
+void main() {
+    string original=read_whole(CATALOG),old_backup=read_whole(BACKUP);
+    if(original.empty() or file_exists(BACKUP+".editor-tmp") or file_exists(BACKUP+".editor-bak")) {
+        check("use only a disposable catalog fixture",false);tlog("1 FAILURES");tlog_close();return;
+    }
+    clean();
+    check("starts with the stock Eastgate catalog",srv.start(PORT,KEY,true));srv.set_quiet();
+    create(@a,A);create(@b,B);create(@c,C);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world or !c.in_world);i++) pump(1);
+    check("three independent people joined",a.in_world and b.in_world and c.in_world);
+    a.activities();pump();
+    check("F12 lists all three exact stock routes",a.menu_name=="activity:board" and a.menu_items.find("park_report")>=0 and a.menu_items.find("reading_swap")>=0 and a.menu_items.find("market_orientation")>=0);
+    pick(@a,"details:park_report");pick(@a,"guide_start:park_report");
+    check("the start guide gives the authored approach and limits remote starts",said(@a,"walk west to the fountain") and menu_action(@a,"start:").empty());
+    a.pick_menu("activity:details","start:park_report:1:0");pump();
+    check("a forged remote start fails server-side",said(@a,"Get beside the west edge") and profile(@srv,A) is null);
+    srv.teleport(A,129,24,90,0);pump();start(@a,"park_report");
+    check("nearby start saves the first exact objective",field_string(profile(@srv,A),"step")=="select_route");
+    a.activities();pump();pick(@a,menu_action(@a,"choices:"));
+    check("route offers both real branches",a.menu_items.find("Take the park path")>=0 and a.menu_items.find("Check the hospital garden")>=0);
+    pick(@a,"choose:1:1");
+    check("garden branch is saved instead of park branch",field_string(profile(@srv,A),"step")=="walk_garden");
+    srv.teleport(A,95,43,90,0);pump();a.pick_menu("activity:board","do:2");pump();
+    check("the other branch cannot be checked in by forging its location",field_string(profile(@srv,A),"step")=="walk_garden");
+    srv.teleport(A,178,45,90,0);pump();a.activities();pump();pick(@a,menu_action(@a,"do:"));
+    srv.teleport(A,95,59,90,0);pump();a.activities();pump();pick(@a,menu_action(@a,"do:"));
+    check("the report finishes once and pays the exact nine coins",coins(@srv,A)==29 and field_int(profile(@srv,A),"completed")==1 and field_int(profile(@srv,A),"earnings")==9 and said(@a,"earned 9 coins"));
+    a.pick_menu("activity:board","do:3");pump();
+    srv.teleport(A,129,24,90,0);pump();a.pick_menu("activity:details","start:park_report:1:4");pump();
+    check("replay cannot pay twice and global cooldown prevents starting again",coins(@srv,A)==29 and said(@a,"Wait before starting another activity"));
+    srv.teleport(B,126,4,90,0);pump();start(@b,"reading_swap");b.activities();pump();pick(@b,menu_action(@b,"do:"));
+    srv.teleport(B,159,5,90,0);pump();b.activities();pump();pick(@b,menu_action(@b,"do:"));
+    check("item objective requires a physical book in the bag",said(@b,"Bring book in your bag") and field_string(profile(@srv,B),"step")=="leave_book");
+    srv.give(B,"book");b.ask_inventory();pump();
+    string stage="../server/players/"+B+".plinfo.tmp";bool blocked=directory_create(stage);
+    b.activities();pump();pick(@b,menu_action(@b,"do:"));
+    check("failed completion save refunds the offered book and changes no saved reward",blocked and said(@b,"Nothing changed") and b.carrying.find("book,1,")>=0 and coins(@srv,B)==20);
+    if(blocked) directory_delete(stage);
+    b.activities();pump();pick(@b,menu_action(@b,"do:"));
+    check("successful book handoff consumes exactly one book and earns six coins",coins(@srv,B)==26 and bag(@srv,B,"book")==0 and field_int(profile(@srv,B),"completed")==1);
+    check("host's invalid live catalog cannot replace the last good one",write_text(CATALOG,"[{invalid]") );ticks(190);c.activities();pump();
+    check("stock routes remain available after an invalid edit",c.menu_items.find("park_report")>=0 and c.menu_items.find("reading_swap")>=0);
+    string fixture="{\"id\":\"interrupted_route\",\"title\":\"Interrupted route fixture\",\"summary\":\"A route to test a vanished objective.\",\"pay\":7,\"cooldownSeconds\":60,\"start\":{\"label\":\"first tile\",\"x\":42,\"y\":16,\"z\":0,\"approach\":\"Begin here.\"},\"steps\":[{\"id\":\"leave_item\",\"at\":{\"label\":\"first tile\",\"x\":42,\"y\":16,\"z\":0,\"approach\":\"Begin here.\"},\"action\":\"Hand in book\",\"result\":\"You handed in a book.\",\"item\":\"book\"},{\"id\":\"next\",\"at\":{\"label\":\"second tile\",\"x\":43,\"y\":16,\"z\":0,\"approach\":\"Walk east.\"},\"action\":\"Finish here\",\"result\":\"Done.\"}]}";
+    int bracket=original.find_last("]");
+    check("authored forward-only route installed",bracket>0 and write_text(CATALOG,original.substr(0,bracket)+","+fixture+"]\n"));
+    ticks(190);c.activities();pump();
+    check("valid file-only edit hot-loads without reconnecting",c.in_world and c.menu_items.find("interrupted_route")>=0);
+    srv.give(C,"book");srv.teleport(C,42,16,90,0);pump();start(@c,"interrupted_route");c.activities();pump();pick(@c,menu_action(@c,"do:"));
+    check("mid-route handoff stores the spent item and exact next step",field_string(profile(@srv,C),"spent")=="book" and field_string(profile(@srv,C),"step")=="next" and bag(@srv,C,"book")==0);
+    srv.teleport(C,47,16,90,0);pump();c.leave();pump(45);srv.shutdown();
+    check("valid catalog removing an offline route written before restart",write_text(CATALOG,original));
+    game_server cold;
+    check("cold server loaded current catalog",cold.start(PORT+1,KEY,true));cold.set_quiet();
+    session returned;
+    returned.sign_in("127.0.0.1",PORT+1,C,PASS);
+    for(uint i=0;i<450 and !returned.in_world;i++) { cold.poll();returned.poll();wait(4); }
+    for(uint i=0;i<65;i++) { cold.poll();returned.poll();wait(4); }
+    check("offline interruption returns the exact starting tile, refunds the book, and pays half",returned.in_world and returned.x==42 and returned.y==16 and bag(@cold,C,"book")==1 and coins(@cold,C)==23 and said(@returned,"3 coins in compensation"));
+    check("compensation clears the run and cooldown without crediting completion",!profile(@cold,C).exists("run") and field_int(profile(@cold,C),"completed")==0 and field_int(profile(@cold,C),"eligible")==0);
+    returned.leave();for(uint i=0;i<40;i++){cold.poll();returned.poll();wait(4);}
+    session again;again.sign_in("127.0.0.1",PORT+1,C,PASS);
+    for(uint i=0;i<450 and !again.in_world;i++){cold.poll();again.poll();wait(4);}
+    check("rejoining never pays a second time",again.in_world and coins(@cold,C)==23 and bag(@cold,C,"book")==1);
+    cold.shutdown();clean();
+    check("all fixture catalog bytes restored",write_text(CATALOG,original));
+    if(!old_backup.empty()) write_text(BACKUP,old_backup); else if(file_exists(BACKUP)) file_delete(BACKUP);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

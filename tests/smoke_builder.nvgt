@@ -1,0 +1,279 @@
+// The map builder: staff only, parsed by the same parser the map file goes
+// through, applied to the live world, and appended to the file.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37525;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+
+// "ok|problem" from the last build answer.
+string build_reply(session@ a, const string&in statement) {
+	a.builds.resize(0);
+	a.preview_build(statement);
+	pump(@a);
+	if (!a.build_preview_ready) return "(no preview)";
+	if (!a.build_preview_problem.empty()) return "0|"+a.build_preview_problem;
+	a.confirm_build(a.build_preview_token);
+	pump(@a);
+	if (a.builds.length() == 0) return "(no answer)";
+	string[]@ f = a.builds[a.builds.length() - 1].split(",");
+	if (f.length() < 3) return "(short answer)";
+	return f[0] + "|" + undash(f[1]);
+}
+
+void main() {
+	/* The builder writes to the map file, so this test works on a copy and
+	 * puts the original back. A test that appended to the real map would grow
+	 * it by a line every run, and the next run would load whatever the last
+	 * one built.
+	 */
+	string map_path = "../server/map/starting.map";
+	string backup = "";
+	file mf;
+	if (mf.open(map_path, "rb")) { backup = mf.read(); mf.close(); }
+	check("the map was readable", !backup.empty());
+
+	string acct = "../server/players/mason.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	string plain = "../server/players/plain.plinfo";
+	if (file_exists(plain)) file_delete(plain);
+
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	// The in-process solo client can nominate its account for builder only.
+	srv.set_solo_builder("mason");
+	session a;
+	a.create_account("127.0.0.1", PORT, "mason", "Hunter2!x", "m@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("staff signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== A WALL BUILT IS A WALL YOU BUMP INTO ==");
+	/* Somewhere empty: well away from the house, from what the map lays out,
+	 * and from the people. The people matter -- somebody standing with you
+	 * opens their menu before a sign underfoot is read, which is right in the
+	 * game and makes for a test of the wrong thing.
+	 */
+	srv.teleport("mason", 60, 60, 0.0);
+	pump(@a, 6);
+	check("nothing is there to start with",
+		@srv.w.solid_at(62, 60, 0) == null,
+		@srv.w.solid_at(62, 60, 0) == null ? "clear" : "something is there");
+	string r = build_reply(@a, "wall 62 59 63 61 0 6 wood a test wall");
+	check("the server accepted it", r == "1|", r);
+	// The point of the whole thing: the world changed, not just a file.
+	coordinate_map_area@ built = srv.w.solid_at(62, 60, 0);
+	check("and the world has it now", @built != null and built.data1 == "a test wall",
+		@built == null ? "(nothing)" : built.data1);
+	tlog("");
+
+	tlog("== AN ITEM BUILT IS ON THE GROUND AT ONCE ==");
+	// Item statements are collected at load and placed after the catalogue, so
+	// a built one has to be finished by hand or it exists only in the file.
+	uint before = srv.items.loose_count;
+	r = build_reply(@a, "item sack 61 61 0");
+	check("accepted", r == "1|", r);
+	check("and it is lying there", srv.items.loose_count == before + 1,
+		srv.items.loose_count + " was " + before);
+	world_item@ dropped = srv.items.nearest_within(61, 61, 0, 2);
+	check("as the kind that was asked for", @dropped != null and dropped.kind == "sack",
+		@dropped == null ? "(none)" : dropped.kind);
+	tlog("");
+
+	tlog("== A SIGN BUILT CAN BE READ ==");
+	r = build_reply(@a, "sign 58 58 61 61 0 4 A test notice.");
+	check("accepted", r == "1|", r);
+	/* Inside the sign, but out of arm's reach of the sack built a moment ago:
+	 * enter takes the thing on the ground before it reads the sign, so
+	 * standing next to both tests the ordering rather than the sign.
+	 */
+	// Inside the sign, on a tile the sack is not in front of.
+	srv.teleport("mason", 58, 58, 0.0);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	bool read = false;
+	for (uint i = 0; i < a.notices.length(); i++)
+		if (a.notices[i].find("A test notice") >= 0) read = true;
+	check("and reads back", read,
+		a.notices.length() == 0 ? "(nothing)" : a.notices[a.notices.length() - 1]);
+	tlog("");
+
+	tlog("== WHAT IS REFUSED ==");
+	// Only the statements a builder should reach. Bounds, spawn and the map's
+	// own name belong in the file, by hand.
+	r = build_reply(@a, "bounds 999 999 999");
+	check("a statement outside the builder is refused", r.find("0|") == 0, r);
+	check("and says which one", r.find("bounds") >= 0, r);
+	r = build_reply(@a, "wall 1 2");
+	check("a malformed statement is refused", r.find("0|") == 0, r);
+	r = build_reply(@a, "");
+	check("an empty statement is refused", r.find("0|") == 0, r);
+	tlog("");
+
+	tlog("== THE FILE REMEMBERS ==");
+	file check_file;
+	string written = "";
+	if (check_file.open(map_path, "rb")) { written = check_file.read(); check_file.close(); }
+	check("the wall was appended", written.find("wall 62 59 63 61 0 6 wood a test wall") >= 0);
+	check("so was the sign", written.find("sign 58 58 61 61 0 4 A test notice.") >= 0);
+	check("and the original is still there",
+		written.find("general concrete outside your house") >= 0);
+	tlog("");
+
+	tlog("== THE MENU COMES FROM THE SERVER ==");
+	/* Which statements a map can contain is the map format's business, and the
+	 * server owns the parser. The client used to hold its own copy of that
+	 * list; two definitions of one fact, and only one of them would learn a
+	 * new statement.
+	 */
+	a.menu_fresh = false;
+	a.menu_items = "";
+	a.ask_menu("builder");
+	pump(@a, 20);
+	check("the server sent one", a.menu_fresh and a.menu_name == "builder",
+		"[" + a.menu_name + "]");
+	string[]@ offered = a.menu_items.split(ascii_to_character(10));
+	check("with every statement it knows how to write",
+		offered.length() == BUILDABLE_MENU.length(),
+		offered.length() + " of " + BUILDABLE_MENU.length());
+	// Each line is "label|verb|label|shape|parts": what to show, then
+	// everything the client needs to ask for it.
+	bool shaped = true;
+	for (uint i = 0; i < offered.length(); i++)
+		if (offered[i].split("|").length() < 5) shaped = false;
+	check("each carrying how to ask for it", shaped,
+		offered.length() == 0 ? "(none)" : offered[0]);
+	check("a wall is offered", a.menu_items.find("|wall|") >= 0);
+	check("and so is a music zone", a.menu_items.find("|music_zone|") >= 0);
+	// The things that reconfigure the whole map are not in it.
+	check("but not the map's own name", a.menu_items.find("|name|") < 0);
+	check("nor its bounds", a.menu_items.find("|bounds|") < 0);
+	tlog("");
+
+	tlog("== NOT STAFF, NOT BUILDING ==");
+	/* The most attackable verb in the game: a wall removed is a locked room
+	 * opened. So it is checked against the server's own idea of rank.
+	 */
+	// The expressly selected solo builder does not grant access to anyone else.
+	session b;
+	b.create_account("127.0.0.1", PORT, "plain", "Hunter2!x", "p@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !b.in_world; i++) { srv.poll(); a.poll(); b.poll(); wait(5); }
+	check("an ordinary player signed in", b.in_world, b.failure);
+	b.builds.resize(0);
+	b.confirm_build("not-authorized");
+	for (uint i = 0; i < 60; i++) { srv.poll(); srv.broadcast_snapshots(); b.poll(); wait(5); }
+	string refused = "(no answer)";
+	if (b.builds.length() > 0) {
+		string[]@ f = b.builds[b.builds.length() - 1].split(",");
+		if (f.length() >= 3) refused = f[0] + "|" + undash(f[1]);
+	}
+	check("refused", refused.find("0|") == 0, refused);
+	/* The menu is refused in words, with the same words a refused build gets.
+	 * Refusing in silence would be indistinguishable from a key that is not
+	 * bound -- which is exactly how it looked to the developer whose own
+	 * account had no rank yet.
+	 */
+	b.menu_fresh = false;
+	b.menu_items = "";
+	b.notices.resize(0);
+	b.ask_menu("builder");
+	for (uint i = 0; i < 60; i++) { srv.poll(); srv.broadcast_snapshots(); b.poll(); wait(5); }
+	check("no menu for them", !b.menu_fresh and b.menu_items.empty(), "[" + b.menu_items + "]");
+	bool told = false;
+	for (uint i = 0; i < b.notices.length(); i++)
+		if (b.notices[i].find("cannot do that") >= 0) told = true;
+	string all;
+	for (uint i = 0; i < b.notices.length(); i++) all += "[" + b.notices[i] + "]";
+	check("but told why", told, all.empty() ? "(nothing at all)" : all);
+	check("and the world did not change",
+		@srv.w.solid_at(70, 70, 0) == null,
+		@srv.w.solid_at(70, 70, 0) == null ? "clear" : "it was built anyway");
+    tlog("== PREVIEW, OCCUPANCY, AND COMMIT ==");
+    string note="sign 76 75 76 75 0 2 A preview should not mutate.";
+    string initial=read_whole(map_path);
+    uint sign_count=srv.loader.signs.all.length();
+    a.preview_build(note); pump(@a);
+    string token=a.build_preview_token;
+    check("preview returns a nonempty token without changing authored bytes or live signs",!token.empty() and read_whole(map_path)==initial and srv.loader.signs.all.length()==sign_count);
+    b.confirm_build(token); pump(@b);
+    check("the same token from an unprivileged second client changes nothing",read_whole(map_path)==initial and b.builds[b.builds.length()-1].find("You cannot do that")>=0);
+    a.discard_build(); pump(@a); a.confirm_build(token); pump(@a);
+    check("discarded previews cannot be applied",read_whole(map_path)==initial);
+    a.preview_build("wall 75.5 74 75 75 0 2 wood unsafe decimal"); pump(@a);
+    check("fractional geometry is refused rather than silently placed at zero",a.build_preview_token.empty() and a.build_preview_problem.find("whole numbers")>=0);
+    a.preview_build("item imaginaryfixture 75 74 0"); pump(@a);
+    check("unknown item kind is refused",a.build_preview_token.empty() and a.build_preview_problem.find("existing item")>=0);
+    a.preview_build("ambience 75 74 75 74 0 2 ambiences/../bad -15"); pump(@a);
+    check("an authored sound cannot escape the in-game palette",a.build_preview_token.empty() and a.build_preview_problem.find("in-game sound")>=0);
+    a.preview_build("wall 75 74 75 74 0 2 wood staff fixture"); pump(@a);
+    token=a.build_preview_token;
+    check("a currently clear wall can be previewed",!token.empty());
+    srv.teleport("plain",75,74,90,0); pump(@b);
+    a.confirm_build(token); pump(@a);
+    check("a player who enters the footprint after preview blocks commit",read_whole(map_path)==initial and srv.w.solid_at(75,74,0) is null);
+    srv.teleport("plain",70,77,90,0); pump(@b);
+    a.preview_build(note); pump(@a); token=a.build_preview_token;
+    bool locked=directory_create(map_path+".builder-tmp");
+    a.confirm_build(token); pump(@a);
+    check("a failed staging write does not change the map or live signs",locked and read_whole(map_path)==initial and srv.loader.signs.all.length()==sign_count);
+    if (locked) directory_delete(map_path+".builder-tmp");
+    // Promote the second fixture out of band as its host would. There is
+    // no network command that steps around the rank gates.
+    b.leave(); pump(@a);
+    stored_account second;
+    bool role=srv.accounts.load("plain",second);
+    second.rank="worldwright";
+    check("second Builder fixture saved",role and srv.accounts.save(second));
+    b.sign_in("127.0.0.1",PORT,"plain","Hunter2!x");
+    for (uint i=0;i<300 and !b.in_world;i++) pump(@b,1);
+    a.preview_build(note); pump(@a); token=a.build_preview_token;
+    string competitor="sign 76 77 76 77 0 2 The other builder was here.";
+    check("second authorized Builder can separately preview and apply",build_reply(@b,competitor)=="1|");
+    string competing_bytes=read_whole(map_path);
+    a.confirm_build(token); pump(@a);
+    check("another builder's confirmed edit makes the old preview stale",read_whole(map_path)==competing_bytes and competing_bytes.find(note)<0 and competing_bytes.find(competitor)>=0);
+    a.unbuild(); pump(@a);
+    check("a non-operator Builder may not undo someone else's addition",read_whole(map_path)==competing_bytes);
+    world_item@ runtime_bike=srv.items.by_id(srv.items.drop("bike",80,77,0,srv.tick));
+    world_fire@ runtime_fire=srv.fires.light(@srv.w,80,75,0,60);
+    srv.loader.doors.all[0].is_open=true; srv.loader.doors.all[0].apply();
+    b.unbuild(); pump(@b);
+    check("own undo restores the exact prior map bytes",read_whole(map_path)==initial);
+    check("undo preserves open doors, live fire heat, and existing loose-item collision",srv.loader.doors.all[0].is_open and @runtime_fire!=null and !srv.w.heat_at(80,75,0).empty() and @runtime_bike!=null and srv.items.by_id(runtime_bike.id) is runtime_bike and srv.w.solid_at(80,77,0) !is null);
+    a.preview_build(note); pump(@a); token=a.build_preview_token;
+    string digression=initial+"# manual edit fixture\n";
+    file outside;
+    bool wrote=outside.open(map_path,"wb");
+    if (wrote) { outside.write(digression); outside.close(); }
+    a.confirm_build(token); pump(@a);
+    check("external edit after preview is preserved and not overwritten",wrote and read_whole(map_path)==digression and read_whole(map_path).find(note)<0);
+    b.leave();
+    tlog("");
+
+	a.leave();
+	srv.shutdown();
+
+	// Put the map back exactly as it was.
+	file restore;
+	if (!backup.empty() and restore.open(map_path, "wb")) {
+		restore.write(backup);
+		restore.close();
+	}
+	file verify;
+	string after = "";
+	if (verify.open(map_path, "rb")) { after = verify.read(); verify.close(); }
+	check("the map file was restored", after == backup,
+		after.length() + " bytes of " + backup.length());
+
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

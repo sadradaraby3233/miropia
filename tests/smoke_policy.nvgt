@@ -1,0 +1,77 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37543;
+const string KEY="policy-fixture-key", PASS="Fixture7!x", ADMIN="switchboss", USER="switchguest";
+const string PATH="../server/players/developer-policy.json";
+game_server srv;
+session admin,user;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); admin.poll(); user.poll(); wait(4); } }
+bool said(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+void cleanup_accounts() {
+    string[] names={ADMIN,USER};
+    for(uint i=0;i<names.length();i++) {
+        string s="../server/players/"+names[i]+".plinfo";
+        if (file_exists(s)) file_delete(s);
+    }
+}
+void main() {
+    if(file_exists(PATH) or file_exists(PATH+".bak") or file_exists(PATH+".tmp") or directory_exists(PATH+".tmp")) {
+        check("the test only runs with disposable policy state",false); tlog("1 FAILURES"); tlog_close(); return;
+    }
+    cleanup_accounts();
+    check("server starts with default policy",srv.start(PORT,KEY,true)); srv.set_quiet();
+    stored_account a; string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(ADMIN,"operator@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,a);
+    a.rank="developer"; check("explicit Developer fixture saved",v.ok and srv.accounts.save(a));
+    admin.sign_in("127.0.0.1",PORT,ADMIN,PASS);
+    user.create_account("127.0.0.1",PORT,USER,PASS,"player@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!admin.in_world or !user.in_world);i++) pump(1);
+    check("Developer and player joined",admin.in_world and user.in_world);
+    admin.ask_menu("developer"); pump();
+    check("Alt+D exposes both live switch lists to the Developer",admin.menu_items.find("Gameplay systems|systems")>=0 and admin.menu_items.find("World keys|keys")>=0);
+    admin.pick_menu("developer","systems"); pump();
+    string first=admin.menu_name;
+    check("first list carries a revision and real switches",first=="policy:systems:0" and admin.menu_items.find("Animals, on. Turn off|off:animals")>=0);
+    user.pick_menu(first,"off:animals"); pump();
+    npc@ dog=srv.npcs.by_id("plaza_dog");
+    check("ordinary client cannot apply a direct policy change",said(@user,"require Developer") and !dog.policy_hidden and !file_exists(PATH));
+    bool blocked=directory_create(PATH+".tmp");
+    admin.pick_menu(first,"off:animals"); pump();
+    check("save failure leaves policy, client and world unchanged",blocked and said(@admin,"Nothing changed") and !dog.policy_hidden and user.control_on("F7","animals"));
+    if (blocked) directory_delete(PATH+".tmp");
+    admin.pick_menu(first,"off:animals"); pump();
+    check("live switch hides existing animals and removes their collision",dog.policy_hidden and srv.npcs.npc_at(dog.x,dog.y) is null and file_exists(PATH));
+    user.notices.resize(0); user.animals("list"); pump();
+    check("every player gets client flags and old clients cannot bypass the server",!user.control_on("F7","animals") and said(@user,"control is disabled"));
+    admin.pick_menu(first,"on:animals"); pump();
+    check("stale preview is rejected",said(@admin,"Reopen the control list") and dog.policy_hidden);
+    admin.pick_menu("developer","systems"); pump();
+    admin.pick_menu(admin.menu_name,"on:animals"); pump();
+    check("fresh preview restores the same animal and collision",!dog.policy_hidden and srv.npcs.npc_at(dog.x,dog.y) is dog);
+    admin.pick_menu("developer","keys"); pump();
+    admin.pick_menu(admin.menu_name,"off:Alt+D"); pump();
+    check("recovery chord is not a valid switch",said(@admin,"session recovery cannot be disabled"));
+    admin.pick_menu(admin.menu_name,"off:H"); pump();
+    user.notices.resize(0); user.ask_health(); pump();
+    check("named key turns off at the client and the server",!user.control_on("H") and said(@user,"control is disabled"));
+    admin.pick_menu("developer","systems"); pump();
+    admin.pick_menu(admin.menu_name,"off:npcs"); pump();
+    npc@ baker=srv.npcs.by_id("baker_nilo");
+    check("people can be paused without pausing animals",baker.policy_hidden and !dog.policy_hidden);
+    srv.shutdown();
+    game_server cold;
+    check("fresh server reloaded the same persisted policy",cold.start(PORT+1,KEY,true)); cold.set_quiet();
+    check("cold world still has people paused",cold.npcs.by_id("baker_nilo").policy_hidden and !cold.npcs.by_id("plaza_dog").policy_hidden);
+    session fresh;
+    fresh.sign_in("127.0.0.1",PORT+1,USER,PASS);
+    for(uint i=0;i<450 and !fresh.in_world;i++) { cold.poll(); fresh.poll(); wait(4); }
+    check("sign-in packet itself restores key and system flags",fresh.in_world and !fresh.control_on("H") and !fresh.control_on("J","npcs") and fresh.control_on("F7","animals"));
+    cold.shutdown(); cleanup_accounts();
+    if(file_exists(PATH)) file_delete(PATH);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

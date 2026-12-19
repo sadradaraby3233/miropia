@@ -1,0 +1,157 @@
+/* account_rules.nvgt - what makes an account valid.
+ *
+ * In shared/ on purpose. The client checks these so it can tell the player what
+ * is wrong while they type; the server checks them again because a client can
+ * be modified and its opinion is not evidence. If the two ever disagreed, an
+ * account would be creatable that the server then refused to load.
+ *
+ * Every message here is spoken aloud, so each says what to do rather than what
+ * went wrong: "passwords need a capital letter", not "invalid password".
+ */
+
+#include "mathutil.nvgt"
+
+const uint ACCOUNT_NAME_MIN = 3;
+const uint ACCOUNT_NAME_MAX = 20;
+const uint PASSWORD_MIN = 8;
+const uint MIN_AGE_YEARS = 13;
+
+/* Words that cannot appear in an account name.
+ *
+ * Deliberately short and deliberately not clever. A substring blocklist cannot
+ * be made complete, and a long one starts refusing innocent names -- the
+ * classic case being a player called Scunthorpe. This stops the laziest abuse
+ * and nothing more; anything beyond it belongs to moderation and the report
+ * system, not to a list in a header.
+ */
+const string[] BLOCKED_NAME_WORDS = {
+	"admin", "administrator", "moderator", "staff", "owner", "official",
+	"server", "system", "console", "openworld"
+};
+
+enum account_field {
+	FIELD_NAME = 0,
+	FIELD_EMAIL,
+	FIELD_PASSWORD,
+	FIELD_BIRTHDAY,
+	FIELD_RULES
+}
+
+class validation {
+	bool ok = true;
+	account_field field = FIELD_NAME;
+	string problem;
+
+	validation() {}
+	validation(account_field f, const string&in message) {
+		ok = false;
+		field = f;
+		problem = message;
+	}
+}
+
+bool is_ascii_letter(const string&in c) {
+	return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z");
+}
+bool is_ascii_digit(const string&in c) { return c >= "0" and c <= "9"; }
+
+/* Account names double as the file name in server/players/, so this is
+ * deliberately strict. Anything not plainly safe is refused rather than
+ * escaped -- see server/players/README.md.
+ */
+validation check_account_name(const string&in raw) {
+	string name = raw.lower();
+	if (name.length() < ACCOUNT_NAME_MIN)
+		return validation(FIELD_NAME, "Names need at least " + ACCOUNT_NAME_MIN + " characters.");
+	if (name.length() > ACCOUNT_NAME_MAX)
+		return validation(FIELD_NAME, "Names can be at most " + ACCOUNT_NAME_MAX + " characters.");
+	for (uint i = 0; i < name.length(); i++) {
+		string c = name.substr(i, 1);
+		if (c == " ")
+			return validation(FIELD_NAME, "Names cannot contain spaces. Use an underscore instead.");
+		if (!is_ascii_letter(c) and !is_ascii_digit(c) and c != "_" and c != "-")
+			return validation(FIELD_NAME, "Names can only use letters, numbers, underscore and hyphen.");
+	}
+	for (uint i = 0; i < BLOCKED_NAME_WORDS.length(); i++) {
+		if (name.find(BLOCKED_NAME_WORDS[i]) >= 0)
+			return validation(FIELD_NAME, "That name is reserved. Please choose another.");
+	}
+	return validation();
+}
+
+/* Shape only. A real address can only be confirmed by sending mail to it, and
+ * pretending otherwise refuses valid addresses -- plenty of them have plus
+ * signs, apostrophes or unusual domains.
+ */
+validation check_email(const string&in email) {
+	if (email.empty())
+		return validation(FIELD_EMAIL, "An email address is required.");
+	int at = email.find("@");
+	if (at < 1)
+		return validation(FIELD_EMAIL, "That does not look like an email address. It needs an at sign.");
+	if (email.find("@", at + 1) >= 0)
+		return validation(FIELD_EMAIL, "An email address can only contain one at sign.");
+	string domain = email.substr(at + 1);
+	int dot = domain.find(".");
+	if (dot < 1 or dot >= int(domain.length()) - 1)
+		return validation(FIELD_EMAIL, "The part after the at sign needs a dot, like example.com.");
+	if (email.find(" ") >= 0)
+		return validation(FIELD_EMAIL, "An email address cannot contain spaces.");
+	return validation();
+}
+
+validation check_password(const string&in password) {
+	if (password.length() < PASSWORD_MIN)
+		return validation(FIELD_PASSWORD, "Passwords need at least " + PASSWORD_MIN + " characters.");
+	bool upper = false, digit = false, special = false;
+	for (uint i = 0; i < password.length(); i++) {
+		string c = password.substr(i, 1);
+		if (c >= "A" and c <= "Z") upper = true;
+		else if (is_ascii_digit(c)) digit = true;
+		else if (!is_ascii_letter(c) and c != " ") special = true;
+	}
+	if (!upper) return validation(FIELD_PASSWORD, "Passwords need at least one capital letter.");
+	if (!digit) return validation(FIELD_PASSWORD, "Passwords need at least one number.");
+	if (!special)
+		return validation(FIELD_PASSWORD, "Passwords need at least one special character, like an exclamation mark.");
+	return validation();
+}
+
+bool is_leap_year(int year) {
+	return (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
+}
+
+int days_in_month(int month, int year) {
+	int[] lengths = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	if (month < 1 or month > 12) return 0;
+	if (month == 2 and is_leap_year(year)) return 29;
+	return lengths[month - 1];
+}
+
+int years_between(int by, int bm, int bd, int ny, int nm, int nd) {
+	int age = ny - by;
+	if (nm < bm or (nm == bm and nd < bd)) age--;
+	return age;
+}
+
+validation check_birthday(int year, int month, int day, int today_year, int today_month, int today_day) {
+	if (month < 1 or month > 12)
+		return validation(FIELD_BIRTHDAY, "That month does not exist.");
+	if (day < 1 or day > days_in_month(month, year))
+		return validation(FIELD_BIRTHDAY, "That day does not exist in that month.");
+	if (year > today_year or (year == today_year and (month > today_month
+		or (month == today_month and day > today_day))))
+		return validation(FIELD_BIRTHDAY, "That date is in the future.");
+	int age = years_between(year, month, day, today_year, today_month, today_day);
+	if (age > 120)
+		return validation(FIELD_BIRTHDAY, "Please check the year of birth.");
+	if (age < int(MIN_AGE_YEARS))
+		return validation(FIELD_BIRTHDAY, "You need to be at least " + MIN_AGE_YEARS + " to create an account.");
+	return validation();
+}
+
+validation check_rules_agreed(bool agreed) {
+	if (!agreed)
+		return validation(FIELD_RULES, "You need to agree to the rules before creating an account.");
+	return validation();
+}

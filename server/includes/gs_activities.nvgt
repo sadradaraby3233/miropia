@@ -1,0 +1,348 @@
+/* F12 activities are data. The server owns route progression and every
+ * account transaction. Client menus carry revisions, not permission. */
+const int ACTIVITY_LIMIT=24, ACTIVITY_STEP_LIMIT=12, ACTIVITY_FILE_LIMIT=420000, ACTIVITY_REACH=3;
+class activity_place { string label,approach; int x,y,z; }
+class activity_choice { string label,next,result; }
+class activity_step { string id,action,result,item,next; activity_place@ at; activity_choice@[] choices; }
+class activity_card {
+    string id,title,summary,source;
+    int pay,cooldown;
+    activity_place@ start;
+    activity_step@[] steps;
+    int step_number(const string&in id) {
+        for (uint i=0;i<steps.length();i++) if (steps[i].id==id) return int(i);
+        return -1;
+    }
+}
+class activity_progress {
+    activity_card@ run;
+    string step;
+    int revision,completed;
+    int64 earnings;
+    uint64 eligible;
+    int ox,oy,oz;
+    double facing;
+    string[] spent;
+}
+
+mixin class gs_activities {
+    private activity_place@ parse_activity_place(json_object@ row,bool require_map) {
+        if (@row==null) return null;
+        activity_place at;
+        at.label=field_string(row,"label"); at.approach=field_string(row,"approach");
+        if (!content_text(at.label,70) or !content_text(at.approach,230)
+            or !bounded_build_integer(field_string(row,"x"),at.x) or !bounded_build_integer(field_string(row,"y"),at.y)
+            or !bounded_build_integer(field_string(row,"z"),at.z)) return null;
+        if (require_map and (!w.passable(at.x,at.y,at.z) or w.floor_under(at.x,at.y,at.z)!=at.z)) return null;
+        return @at;
+    }
+    private bool forward_activity(activity_card@ c,const string&in next,int from) {
+        return next.empty() or next=="finish" or next=="leave" or c.step_number(next)>from;
+    }
+    private activity_card@ parse_activity_card(json_object@ row,bool require_map) {
+        if (@row==null or !row.is_object("start") or !row.is_array("steps")) return null;
+        activity_card c;
+        c.id=field_string(row,"id");c.title=field_string(row,"title");c.summary=field_string(row,"summary");
+        if (!simple_content_id(c.id) or !content_text(c.title,70) or !content_text(c.summary,190)
+            or !bounded_build_integer(field_string(row,"pay"),c.pay) or !bounded_build_integer(field_string(row,"cooldownSeconds"),c.cooldown)
+            or c.pay<0 or c.pay>50 or c.cooldown<0 or c.cooldown>7200 or (c.pay>0 and c.cooldown<45)) return null;
+        @c.start=parse_activity_place(row.get_object("start"),require_map); if (@c.start==null) return null;
+        json_array@ steps=row.get_array("steps"); if (steps.length()<1 or steps.length()>ACTIVITY_STEP_LIMIT) return null;
+        for (uint i=0;i<steps.length();i++) {
+            json_object@ step=cast<json_object@>(steps[i]);
+            if (@step==null or !step.is_object("at")) return null;
+            activity_step s;
+            s.id=field_string(step,"id");s.action=field_string(step,"action");s.result=field_string(step,"result");
+            s.item=field_string(step,"item");s.next=field_string(step,"next");
+            @s.at=parse_activity_place(step.get_object("at"),require_map);
+            if (!simple_content_id(s.id) or s.id=="finish" or s.id=="leave" or c.step_number(s.id)>=0 or @s.at==null
+                or !content_text(s.action,125) or !content_text(s.result,190)
+                or (!s.item.empty() and (!simple_content_id(s.item) or (require_map and !items.has(s.item)) or step.exists("choices")))) return null;
+            if (step.exists("choices")) {
+                if (!step.is_array("choices")) return null;
+                json_array@ options=step.get_array("choices"); if (options.length()<2 or options.length()>5) return null;
+                for (uint k=0;k<options.length();k++) {
+                    json_object@ option=cast<json_object@>(options[k]); if (@option==null) return null;
+                    activity_choice pick; pick.label=field_string(option,"label"); pick.next=field_string(option,"next"); pick.result=field_string(option,"result");
+                    if (!content_text(pick.label,125) or !content_text(pick.result,190)) return null;
+                    s.choices.insert_last(@pick);
+                }
+            }
+            c.steps.insert_last(@s);
+        }
+        for (uint i=0;i<c.steps.length();i++) {
+            activity_step@ s=c.steps[i];
+            if (!forward_activity(c,s.next,int(i))) return null;
+            for (uint k=0;k<s.choices.length();k++) if (!forward_activity(c,s.choices[k].next,int(i))) return null;
+        }
+        c.source=row.stringify();
+        return @c;
+    }
+    private bool parse_activity_catalog(const string&in text,activity_card@[]&out result) {
+        if (text.empty() or text.length()>ACTIVITY_FILE_LIMIT) return false;
+        try {
+            json_object@ root=parse_json("{\"catalog\":"+text+"}");
+            if (@root==null or root.get_keys().length()!=1 or !root.is_array("catalog")) return false;
+            json_array@ rows=root.get_array("catalog"); if (rows.length()>ACTIVITY_LIMIT) return false;
+            dictionary ids;
+            for (uint i=0;i<rows.length();i++) {
+                activity_card@ c=parse_activity_card(cast<json_object@>(rows[i]),true);
+                if (@c==null or ids.exists(c.id)) return false;
+                ids.set(c.id,true);
+                uint at=0;
+                while (at<result.length() and result[at].title.lower()<=c.title.lower()) at++;
+                result.insert_at(at,@c);
+            }
+            return true;
+        } catch { return false; }
+    }
+    private string read_activity_source(const string&in path) {
+        file f; if (!f.open(path,"rb")) return "";
+        if (f.size>ACTIVITY_FILE_LIMIT) { f.close(); return ""; }
+        string text=f.read(); f.close(); return text;
+    }
+    private bool write_activity_backup(const string&in text) {
+        string before=read_activity_source(activity_backup);
+        if (!before.empty()) return before==text or replace_authored(activity_backup,before,text);
+        if (file_exists(activity_backup) or directory_exists(activity_backup)) return false;
+        string stage=activity_backup+".editor-tmp";
+        file f; if (!f.open(stage,"wb")) return false;
+        uint count=f.write(text); f.close();
+        bool saved=count==text.length() and read_activity_source(stage)==text and file_copy(stage,activity_backup,false);
+        file_delete(stage); return saved;
+    }
+    private void load_activities() {
+        activity_catalog.resize(0);activity_revision=0;activity_recheck=0;activity_observed_digest="";activity_valid_digest="";
+        activity_file=content_dir("data")+"activities.json";activity_backup=players_dir()+"activities-last-good.json";
+        if (!file_exists(activity_backup) and file_exists(activity_backup+".editor-bak")) file_move(activity_backup+".editor-bak",activity_backup);
+        if (reload_activity_catalog()) return;
+        string saved=read_activity_source(activity_backup);activity_card@[] valid;
+        if (parse_activity_catalog(saved,valid)) { activity_catalog=valid;activity_revision++;log("ACTIVITIES loaded the last valid backup."); }
+    }
+    private bool reload_activity_catalog() {
+        string candidate=read_activity_source(activity_file),fingerprint=string_hash_sha256(candidate);
+        if (fingerprint==activity_observed_digest) return false;
+        activity_observed_digest=fingerprint;
+        activity_card@[] valid;
+        if (!parse_activity_catalog(candidate,valid)) { log("ACTIVITIES kept the last valid catalog after an invalid or unreadable update."); return false; }
+        activity_catalog=valid;activity_revision++;activity_valid_digest=fingerprint;
+        if (!write_activity_backup(candidate)) log("ACTIVITIES could not save its last-valid backup.");
+        log("ACTIVITIES loaded "+valid.length()+" definitions, revision "+activity_revision+".");
+        return true;
+    }
+    private activity_card@ activity_named(const string&in id) {
+        for (uint i=0;i<activity_catalog.length();i++) if (activity_catalog[i].id==id) return activity_catalog[i];
+        return null;
+    }
+    private activity_progress@ read_activity_record(const string&in data) {
+        activity_progress d;
+        if (data.empty()) return @d;
+        if (data.length()>100000) return null;
+        try {
+            json_object@ j=parse_json(string_base64_decode(data)); if (@j==null) return null;
+            d.revision=field_int(j,"revision");d.completed=field_int(j,"completed");
+            d.earnings=int64(field_double(j,"earnings"));d.eligible=uint64(field_double(j,"eligible"));
+            if (d.revision<0 or d.revision>=2147483647 or d.completed<0 or d.earnings<0 or d.earnings>1000000000000 or d.eligible>4102444800) return null;
+            string saved=field_string(j,"run"); if (saved.empty()) return @d;
+            @d.run=parse_activity_card(parse_json(saved),false); if (@d.run==null) return null;
+            d.step=field_string(j,"step"); if (d.run.step_number(d.step)<0) return null;
+            d.ox=field_int(j,"ox");d.oy=field_int(j,"oy");d.oz=field_int(j,"oz");d.facing=field_double(j,"facing");
+            d.spent=field_string(j,"spent").split(",");
+            if (d.spent.length()>ACTIVITY_STEP_LIMIT) return null;
+            for (uint i=0;i<d.spent.length();i++) if (!simple_content_id(d.spent[i])) return null;
+            return @d;
+        } catch { return null; }
+    }
+    private string save_activity_record(activity_progress@ d) {
+        if (@d==null or (d.revision==0 and @d.run==null)) return "";
+        json_object j;
+        j.set("revision",d.revision);j.set("completed",d.completed);j.set("earnings",double(d.earnings));j.set("eligible",double(d.eligible));
+        if (@d.run!=null) {
+            j.set("run",d.run.source);j.set("step",d.step);j.set("ox",d.ox);j.set("oy",d.oy);j.set("oz",d.oz);j.set("facing",d.facing);
+            string items_used;
+            for (uint i=0;i<d.spent.length();i++) { if (!items_used.empty()) items_used+=",";items_used+=d.spent[i]; }
+            j.set("spent",items_used);
+        }
+        return string_base64_encode(j.stringify());
+    }
+    private activity_progress@ clone_activity(activity_progress@ old) {
+        activity_progress next;
+        @next.run=old.run; next.step=old.step; next.revision=old.revision; next.completed=old.completed;
+        next.earnings=old.earnings;next.eligible=old.eligible;next.ox=old.ox;next.oy=old.oy;next.oz=old.oz;next.facing=old.facing;next.spent=old.spent;
+        return @next;
+    }
+    private void clear_activity_run(activity_progress@ a) { @a.run=null;a.step="";a.spent.resize(0); }
+    private bool activity_near(connected_player@ p,activity_place@ at) {
+        return p.z==at.z and p.within(at.x,at.y,ACTIVITY_REACH) and w.passable(at.x,at.y,at.z)
+            and w.blockage_between(p.x,p.y,p.z,at.x,at.y,at.z)<0.001;
+    }
+    private bool can_check_in(connected_player@ p,activity_place@ at) {
+        if (p.airborne or p.sitting or p.riding or p.dragging!=0 or !p.patient.empty() or is_down(p)) { notify(p.peer_id,"Stand on the ground and free yourself before checking in."); return false; }
+        if (!activity_near(p,at)) { notify(p.peer_id,"Get beside "+at.label+", with nothing in the way."); return false; }
+        return true;
+    }
+    private void activity_guide(connected_player@ p,activity_place@ where) {
+        npc target; target.x=where.x;target.y=where.y;target.z=where.z;
+        notify(p.peer_id,where.label+", "+animal_position(@target,p)+". "+where.approach);
+    }
+    private bool save_activity(connected_player@ p,activity_progress@ next,const string&in item="",int pay=0) {
+        if (int64(p.money)+pay>2147483647) { notify(p.peer_id,"Spend some coins before collecting this reward."); return false; }
+        if (!item.empty() and !p.carrying.take(item)) { notify(p.peer_id,"Bring "+items.display_of(item)+" in your bag first."); return false; }
+        activity_progress@ before=p.activity;
+        next.revision=before.revision+1;@p.activity=next;p.money+=pay;
+        if (persist(p)) { if (!item.empty()) send_inventory(p); return true; }
+        @p.activity=before;p.money-=pay;if (!item.empty()) p.carrying.add(item);
+        notify(p.peer_id,"Your activity could not be saved. Nothing changed.");return false;
+    }
+    private bool reconcile_activity(connected_player@ p) {
+        activity_progress@ old=p.activity;
+        if (@old==null) return false;
+        if (@old.run==null) return true;
+        activity_card@ current=activity_named(old.run.id);
+        if (@current!=null and current.source==old.run.source) return true;
+        if (activity_revision==0) return false;
+        activity_progress@ next=clone_activity(old);
+        int pay=old.run.pay/2;
+        if (int64(p.money)+pay>2147483647) pay=2147483647-p.money;
+        next.earnings+=pay;next.eligible=0;next.revision++;clear_activity_run(next);
+        int x=p.x,y=p.y,z=p.z;double facing=p.facing;
+        bool home=w.passable(old.ox,old.oy,old.oz) and w.floor_under(old.ox,old.oy,old.oz)==old.oz;
+        p.x=home?old.ox:int(spawn_x);p.y=home?old.oy:int(spawn_y);p.z=home?old.oz:int(spawn_z);p.facing=home?old.facing:spawn_facing;
+        for (uint i=0;i<old.spent.length();i++) p.carrying.add(old.spent[i]);
+        @p.activity=next;p.money+=pay;
+        if (!persist(p)) {
+            p.x=x;p.y=y;p.z=z;p.facing=facing;
+            for (uint i=0;i<old.spent.length();i++) p.carrying.take(old.spent[i]);
+            @p.activity=old;p.money-=pay;
+            if (clock.tick_count>=p.next_activity_notice) { p.next_activity_notice=clock.tick_count+900;notify(p.peer_id,"This route changed. The server is waiting to save your return."); }
+            return false;
+        }
+        if (p.riding) {
+            int nx=p.x,ny=p.y,nz=p.z;
+            p.x=x;p.y=y;p.z=z;put_down_vehicle(p);
+            p.x=nx;p.y=ny;p.z=nz;send_riding(p,false,0);
+        }
+        p.airborne=false;p.vz=0;p.sitting=false;p.slide_speed=0;cancel_pending_step(p);let_go(p);
+        send_state(p,"");if (old.spent.length()>0) send_inventory(p);
+        notify(p.peer_id,"The route you were on, "+old.run.title+", was "+(@current==null?"removed.":"updated.")
+            +(home?" You were returned to where you started.":" Your starting tile is blocked, so you were returned to the world start.")
+            +" You received "+pay+" coins in compensation."+(old.spent.length()>0?" Your handed-in items were returned.":"")+" Press F12 to continue.");
+        return true;
+    }
+    private void step_activities() {
+        if (clock.tick_count<activity_recheck) return;
+        activity_recheck=clock.tick_count+180;reload_activity_catalog();
+        if (!feature_on("activities")) return;
+        for (uint i=0;i<players.length();i++) if (players[i].playing) reconcile_activity(players[i]);
+    }
+    private bool activity_card_blocked(activity_card@ a,const int[]&in box) {
+        if (@a==null) return false;
+        if (within_build_box(box,a.start.x,a.start.y,a.start.z)) return true;
+        for (uint i=0;i<a.steps.length();i++) { activity_place@ p=a.steps[i].at; if (within_build_box(box,p.x,p.y,p.z)) return true; }
+        return false;
+    }
+    private bool protected_activity_tile(const int[]&in box) {
+        for (uint i=0;i<activity_catalog.length();i++) if (activity_card_blocked(activity_catalog[i],box)) return true;
+        for (uint i=0;i<players.length();i++) if (@players[i].activity!=null and activity_card_blocked(players[i].activity.run,box)) return true;
+        return false;
+    }
+    private string activity_row(const string&in label,const string&in op) { return recipe_menu_text(label)+"|"+op+"\n"; }
+    private void open_activities(connected_player@ p) {
+        activity_progress@ a=p.activity;
+        string title="Eastgate activity board", rows;
+        if (@a.run!=null) {
+            activity_step@ step=a.run.steps[uint(a.run.step_number(a.step))];
+            title=a.run.title+". Current objective: "+step.action;
+            if (!step.item.empty()) title+=". Requires "+items.display_of(step.item)+" from your bag.";
+            if (activity_near(p,step.at)) rows+=activity_row(step.action,(step.choices.length()>0?"choices:":"do:")+a.revision);
+            rows+="Directions to the current objective|guide_step\n"+activity_row("Leave activity without pay","leave:"+a.revision);
+        } else {
+            for (uint i=0;i<activity_catalog.length();i++) {
+                activity_card@ c=activity_catalog[i];
+                rows+=activity_row(c.title+(c.pay>0?", "+c.pay+" coins":""),"details:"+c.id);
+            }
+            if (activity_catalog.length()==0) title+=". No activities published yet.";
+        }
+        rows+="Hear your activity record|record";
+        if (can_build_world(p)) rows+="\nOpen the activity workshop|workshop";
+        animal_menu(p,"activity:board",recipe_menu_text(title),rows);
+    }
+    private void finish_activity_step(connected_player@ p,const string&in op,int choice) {
+        activity_progress@ before=p.activity;
+        activity_card@ run=before.run;activity_step@ s=run.steps[uint(run.step_number(before.step))];
+        if (!can_check_in(p,s.at)) return;
+        string next=s.next,result=s.result;
+        if (s.choices.length()>0) {
+            if (op!="choose" or choice<0 or uint(choice)>=s.choices.length()) return;
+            next=s.choices[uint(choice)].next;result=s.choices[uint(choice)].result;
+        } else if (op!="do") return;
+        if (next.empty()) { int n=run.step_number(s.id)+1;next=n<int(run.steps.length())?run.steps[uint(n)].id:"finish"; }
+        bool finish=next=="finish",leave=next=="leave";
+        activity_progress@ edited=clone_activity(before);
+        if (finish or leave) clear_activity_run(edited);
+        else { edited.step=next;if (!s.item.empty()) edited.spent.insert_last(s.item); }
+        if (finish) {
+            edited.eligible=TIME_STAMP+run.cooldown;
+            if (edited.completed<2147483646) edited.completed++;
+            edited.earnings=edited.earnings>1000000000000-run.pay?1000000000000:edited.earnings+run.pay;
+        }
+        if (!save_activity(p,edited,s.item,finish?run.pay:0)) return;
+        if (finish) notify(p.peer_id,result+" Activity complete. You earned "+run.pay+" coins. Balance "+p.money+" coins.");
+        else notify(p.peer_id,result+(leave?" You left the activity without pay.":" Press F12 for the next objective."));
+    }
+    private bool handle_activity_menu(connected_player@ p,const string&in menu,const string&in choice) {
+        if (!menu.starts_with("activity:")) return false;
+        if (@p.activity==null) { notify(p.peer_id,"Your saved activity could not be opened. Ask the host for help."); return true; }
+        if (!reconcile_activity(p)) return true;
+        activity_progress@ a=p.activity;
+        string[]@ parts=choice.split(":");if (parts.length()==0) return true;
+        string op=parts[0];
+        if (op=="menu") { open_activities(p);return true; }
+        if (op=="record") { notify(p.peer_id,"Activities completed: "+a.completed+". Coins earned: "+a.earnings+".");return true; }
+        if ((op=="details" or op=="guide_start") and parts.length()==2) {
+            activity_card@ c=activity_named(parts[1]);if (@c==null) return true;
+            if (op=="guide_start") activity_guide(p,c.start);
+            else {
+                string choices=activity_row("Directions to the start","guide_start:"+c.id)+"Back to activity board|menu";
+                if (@a.run==null and activity_near(p,c.start) and TIME_STAMP>=a.eligible)
+                    choices=activity_row("Start activity","start:"+c.id+":"+activity_revision+":"+a.revision)+choices;
+                string wait=TIME_STAMP<a.eligible?" Wait "+(a.eligible-TIME_STAMP)+" seconds before your next activity.":"";
+                animal_menu(p,"activity:details",recipe_menu_text(c.title+". "+c.summary+wait),choices);
+            }
+            return true;
+        }
+        if (op=="start" and parts.length()==4) {
+            if (parts[2]!=""+activity_revision or parts[3]!=""+a.revision) { notify(p.peer_id,"That activity changed. Reopen the board before starting.");return true; }
+            activity_card@ c=activity_named(parts[1]);
+            if (@a.run!=null or @c==null) return true;
+            if (TIME_STAMP<a.eligible) { notify(p.peer_id,"Wait before starting another activity.");return true; }
+            if (!can_check_in(p,c.start)) return true;
+            activity_progress@ next=clone_activity(a);@next.run=@c;next.step=c.steps[0].id;next.ox=p.x;next.oy=p.y;next.oz=p.z;next.facing=p.facing;next.spent.resize(0);
+            if (save_activity(p,next)) notify(p.peer_id,"Started "+c.title+". F12 tells you the first objective and gives directions.");
+            return true;
+        }
+        if (@a.run==null) return true;
+        activity_step@ step=a.run.steps[uint(a.run.step_number(a.step))];
+        if (op=="guide_step") { activity_guide(p,step.at);return true; }
+        if (parts.length()<2 or parts[1]!=""+a.revision) { notify(p.peer_id,"That activity changed. Open F12 again.");return true; }
+        if (op=="leave") {
+            activity_progress@ next=clone_activity(a);clear_activity_run(next);
+            if (save_activity(p,next)) notify(p.peer_id,"You left the activity without pay.");
+        } else if (op=="choices" and step.choices.length()>0 and can_check_in(p,step.at)) {
+            string choices;
+            for (uint i=0;i<step.choices.length();i++) choices+=activity_row(step.choices[i].label,"choose:"+a.revision+":"+i);
+            choices+="Back to activity board|menu";
+            animal_menu(p,"activity:choices",recipe_menu_text(step.action),choices);
+        } else if (op=="do" or (op=="choose" and parts.length()==3)) {
+            int index=-1;
+            if (op=="choose" and !bounded_build_integer(parts[2],index)) return true;
+            finish_activity_step(p,op,index);
+        }
+        return true;
+    }
+    private void do_activity(connected_player@ p,json_object@ j) {
+        if (@p.activity==null) { notify(p.peer_id,"Your saved activity could not be opened. Ask the host for help.");return; }
+        if (reconcile_activity(p)) open_activities(p);
+        else if (activity_revision==0) notify(p.peer_id,"The activity catalog is unavailable. Your run was not changed.");
+    }
+}

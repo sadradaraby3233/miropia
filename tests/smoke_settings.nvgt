@@ -1,0 +1,127 @@
+#include "../client/includes/options.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	tlog("-- options.nvgt and its whole include chain compile --");
+	check("compiled", true);
+	tlog("");
+
+	tlog("-- defaults are sane before any file exists --");
+	settings_store s;
+	check("turn 45 degrees (eight compass points)", s.turn_degrees == 45, "" + s.turn_degrees);
+	check("verbosity normal", s.verbosity == VERBOSITY_NORMAL);
+	check("HRTF on by default", s.hrtf);
+	check("menu wrap on", s.menu_wrap);
+	check("ambience quieter than sfx", s.volume_ambience < s.volume_sfx);
+	tlog("");
+
+	tlog("-- persistence round-trips --");
+	bool opened = s.open();
+	check("store opens", opened, opened ? "" : "setup failed");
+	if (s.active) {
+		s.turn_degrees = 90;
+		s.verbosity = VERBOSITY_VERBOSE;
+		s.hrtf = false;
+		s.volume_music = -42;
+		s.menu_wrap = false;
+		bool saved = s.save();
+		check("save", saved);
+		check("successful save is announced", options_saved_message(saved) == "Settings saved");
+
+		settings_store reloaded;
+		reloaded.open();
+		check("turn_degrees persisted", reloaded.turn_degrees == 90, "" + reloaded.turn_degrees);
+		check("verbosity persisted", reloaded.verbosity == VERBOSITY_VERBOSE, "" + reloaded.verbosity);
+		check("hrtf=false persisted (not lost as a falsy default)", reloaded.hrtf == false);
+		check("volume persisted", reloaded.volume_music == -42, "" + reloaded.volume_music);
+		check("menu_wrap=false persisted", reloaded.menu_wrap == false);
+
+		// Restore defaults so a rerun starts clean.
+		reloaded.turn_degrees = 45;
+		reloaded.verbosity = VERBOSITY_NORMAL;
+		reloaded.hrtf = true;
+		reloaded.volume_music = -15;
+		reloaded.menu_wrap = true;
+		reloaded.save();
+
+		// Hold the good file aside and put a directory at its path. The
+		// real NVGT file open must fail, even on a privileged runner.
+		string path = reloaded.backing.data_helper.get_data_path();
+		string backup = path + ".smoke-backup";
+		bool moved = file_move(path, backup);
+		bool blocked = moved and directory_create(path);
+		check("made the settings destination unwritable as a file", blocked);
+		if (blocked) {
+			bool failed_save = reloaded.save();
+			check("real write failure propagates", !failed_save);
+			check("failure is announced instead of success",
+				options_saved_message(failed_save) == "The options could not be saved.");
+			directory_delete(path);
+		}
+		if (moved) check("restored prior settings file", file_move(backup, path));
+
+		string stage=path+".nvgt-stage",pending_backup=path+".nvgt-bak";
+		string before=file_get_contents(path);
+		bool blocked_stage=directory_create(stage);
+		check("a failed staged write leaves the previous encrypted settings untouched",
+			blocked_stage and !reloaded.save() and file_get_contents(path)==before);
+		if(blocked_stage)directory_delete(stage);
+		bool interrupted=file_move(path,pending_backup);
+		settings_store recovered;
+		check("restart recovers the last committed settings from an interrupted replacement",
+			interrupted and recovered.open() and file_get_contents(path)==before);
+
+		if(file_exists(path)) {
+			const string unreadable="fixture: not encrypted settings";
+			bool isolated=file_move(path,backup);
+			if(isolated)file_put_contents(path,unreadable);
+			settings_store wrong;
+			check("unreadable settings stay untouched and cannot be saved over",
+				isolated and !wrong.open() and wrong.key_mismatch and !wrong.save() and file_get_contents(path)==unreadable);
+			if(isolated){file_delete(path);file_move(backup,path);}
+		}
+	}
+	tlog("");
+
+	tlog("-- portable QA settings stay with the unpacked world --");
+	string marker="../private-qa-transport.txt",local=SETTINGS_COMPANY+"/"+SETTINGS_PRODUCT+"/settings.ini";
+	bool clean=!private_qa_package() and !file_exists(local) and !directory_exists(SETTINGS_COMPANY);
+	check("portable fixture has a disposable destination",clean);
+	if(clean){
+		string dev_path=s.backing.data_helper.get_data_path(),dev_before=file_get_contents(dev_path);
+		file_put_contents(marker,"temporary portable profile fixture");
+		settings_store portable;
+		check("portable settings do not inherit the development profile",portable.open() and portable.turn_degrees==45 and
+			portable.backing.data_helper.get_data_path()!=dev_path);
+		portable.turn_degrees=180;
+		check("settings save beside the portable client only",portable.save() and file_exists(local) and
+			file_get_contents(dev_path)==dev_before);
+		settings_store reopened;
+		check("reopening the portable copy uses the same per-copy settings",reopened.open() and reopened.turn_degrees==180);
+		file_delete(local);directory_delete(SETTINGS_COMPANY+"/"+SETTINGS_PRODUCT);directory_delete(SETTINGS_COMPANY);
+		file_delete(marker);
+	}
+	tlog("");
+
+	tlog("-- apply() reaches the engine --");
+	settings_store a;
+	a.hrtf = false;
+	a.verbosity = VERBOSITY_TERSE;
+	a.apply();
+	check("sound_global_hrtf followed the setting", sound_global_hrtf == false);
+	check("output verbosity followed", output.verbosity == VERBOSITY_TERSE);
+	a.hrtf = true;
+	a.verbosity = VERBOSITY_NORMAL;
+	a.apply();
+	check("and back on", sound_global_hrtf == true);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

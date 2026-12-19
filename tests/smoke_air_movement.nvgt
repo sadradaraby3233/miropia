@@ -1,0 +1,42 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37611;
+const string A="airalpha",B="airbravo",PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;double px,py,pf;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump() { srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4); }
+void ticks(uint64 n) { uint64 end=srv.tick+n;while(srv.tick<end)pump(); }
+void clean() {
+    string[] people={A,B};for(uint i=0;i<people.length();i++){string path="../server/players/"+people[i]+".plinfo";if(file_exists(path))file_delete(path);}
+}
+void jump_from(int facing,double forward,double strafe,bool running=false) {
+    srv.teleport(A,62,52,facing,0);ticks(4);a.jump(forward,strafe,running);ticks(3);
+}
+double distance() { srv.where_is(A,px,py,pf);return sqrt((px-62)*(px-62)+(py-52)*(py-52))*UNIT_M; }
+bool heard(session@ c,const string&in clue) { for(uint i=0;i<c.heard.length();i++)if(c.heard[i].find(clue)>=0)return true;return false; }
+void main() {
+    clean();check("server starts",srv.start(PORT,"air-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();
+    check("both clients enter",a.in_world and b.in_world);
+    srv.teleport(B,63,47,0,0);ticks(5);
+    jump_from(0,-1,0);check("a backward jump actually starts in the air",srv.is_airborne(A));ticks(54);distance();
+    check("backward velocity is south, not the direction faced",px==62 and py<52 and !srv.is_airborne(A));
+    jump_from(0,0,1);a.turn(90);ticks(16);distance();
+    check("turning midair changes facing but not launch direction",px>62 and py==52 and pf==90 and srv.is_airborne(A));
+    check("self receives updated airborne position without a fake footstep",a.x==px and a.y==py and a.z>0 and a.travelled==0.0);
+    ticks(39);distance();check("strafe lands on its lateral course",px>62 and py==52 and !srv.is_airborne(A));
+    jump_from(0,1,0,true);ticks(55);double straight=distance();
+    jump_from(0,1,1,true);ticks(55);double diagonal=distance();
+    check("diagonal direction moves on both axes but does not gain speed",px>62 and py>52 and straight>0.0 and diagonal<=straight+UNIT_M and straight<=3.0);
+    jump_from(0,0,0);ticks(55);
+    check("a standing jump has no inherited horizontal momentum",distance()==0.0 and !srv.is_airborne(A));
+    srv.w.add_solid_ref("QA wall side",63,63,52,52,0,6,"wood");
+    b.heard.resize(0);jump_from(0,1,1);ticks(55);
+    check("a diagonal jump cannot clip through the side of a wall corner",distance()==0.0 and heard(@b,"walls/wood"));
+    srv.w.add_solid_ref("QA low ceiling",62,62,52,52,1,1,"metal");
+    b.heard.resize(0);jump_from(0,0,0);ticks(12);
+    check("a rising jump stops at a low obstruction and emits its positional contact",a.z==0 and !srv.is_airborne(A) and heard(@b,"walls/metal"));
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

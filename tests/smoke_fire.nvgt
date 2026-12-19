@@ -1,0 +1,196 @@
+// Striking a light, feeding it, and letting it go out. The point of the whole
+// system is the last section: a lit fire is a heat source like the stove, so
+// cooking works over one without a line anywhere joining fire to cooking.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37531;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+void into_hand(session@ a, int hand, const string&in kind) {
+	a.use_hand(hand, kind);
+	pump(@a, 12);
+}
+void empty_hand(session@ a, int hand) {
+	a.use_hand(hand, "");
+	pump(@a, 12);
+}
+// How many fires the client has been told about, from the list it was sent.
+int fires_heard(session@ a) {
+	return a.fires.empty() ? 0 : int(a.fires.split(";").length());
+}
+
+void main() {
+	string acct = "../server/players/kindler.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "kindler", "Hunter2!x", "k@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== WHAT THE GROUND IS WORTH IS A PROPERTY OF THE GROUND ==");
+	// A table in the code beside the gatherables, not something a map marks.
+	check("leaf litter burns well", srv.w.fire_seconds_from("leaves") > 300.0);
+	check("bare earth barely", srv.w.fire_seconds_from("dirt") < 100.0);
+	check("and water not at all", srv.w.fire_seconds_from("shallow") == 0.0);
+	// Ground nobody listed still takes a light. Refusing everything unnamed
+	// would make most of a map unlightable for no reason you could hear.
+	check("ground nobody listed still takes one",
+		srv.w.fire_seconds_from("something_nobody_named") > 0.0);
+	tlog("");
+
+	tlog("== A FIRESTARTER LIGHTS ONE WHERE YOU STAND ==");
+	srv.give("kindler", "firestarter", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "firestarter");
+	check("holding it", a.left_hand == "firestarter", "[" + a.left_hand + "]");
+	srv.teleport("kindler", 24, 20);   // the patch of bare earth
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("the fire catches", any_notice(@a, "the fire catches"), last_notice(@a));
+	check("and there is one", srv.fires.count == 1, "" + srv.fires.count);
+	check("the client was told where", fires_heard(@a) == 1, "[" + a.fires + "]");
+	// Not a match: it is still in the hand afterwards.
+	check("the firestarter is not used up", a.left_hand == "firestarter",
+		"[" + a.left_hand + "]");
+	tlog("");
+
+	tlog("== A FIRE IS A HEAT SOURCE, LIKE THE STOVE ==");
+	/* The whole payoff. gs_cooking asks the world what heat is here; it does
+	 * not know fires exist, and does not need to.
+	 */
+	check("heat where the fire is", !srv.w.heat_at(24, 20, 0).empty(),
+		"[" + srv.w.heat_at(24, 20, 0) + "]");
+	check("and none a few metres off", srv.w.heat_at(16.0, 10.0, 0.0).empty(),
+		"[" + srv.w.heat_at(16.0, 10.0, 0.0) + "]");
+	tlog("");
+
+	tlog("== ONE FIRE TO A PLACE ==");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("striking again says there is already one", any_notice(@a, "already a fire"),
+		last_notice(@a));
+	check("and made no second one", srv.fires.count == 1, "" + srv.fires.count);
+	tlog("");
+
+	tlog("== FIREWOOD GOES ON THE FIRE ==");
+	empty_hand(@a, 0);
+	srv.give("kindler", "wood", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "wood");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("it goes on", any_notice(@a, "on the fire"), last_notice(@a));
+	check("and is gone from the hand", a.left_hand.empty(), "[" + a.left_hand + "]");
+	tlog("");
+
+	tlog("== NOTHING CATCHES ON WATER ==");
+	empty_hand(@a, 0);
+	into_hand(@a, 0, "firestarter");
+	srv.teleport("kindler", 54, 46);   // the edge of the pond
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("refused, and it says why", any_notice(@a, "nothing will catch"), last_notice(@a));
+	check("with no fire lit", srv.fires.count == 1, "" + srv.fires.count);
+	tlog("");
+
+	tlog("== A MATCH WANTS ITS BOX, OR SOMEWHERE ROUGH ==");
+	empty_hand(@a, 0);
+	srv.give("kindler", "match", 3);
+	srv.give("kindler", "matchbox", 1);
+	a.ask_inventory(); pump(@a, 12);
+	srv.teleport("kindler", 4, 2);     // the bedroom carpet
+	pump(@a, 6);
+	into_hand(@a, 0, "match");
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("on carpet, alone, it says what it wants", any_notice(@a, "matchbox"),
+		last_notice(@a));
+	check("and nothing was lit", srv.fires.count == 1, "" + srv.fires.count);
+
+	// Concrete is rough enough to strike on, so the box is not needed there.
+	srv.teleport("kindler", 32, 6);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("on concrete it strikes", any_notice(@a, "the fire catches"), last_notice(@a));
+	check("a second fire", srv.fires.count == 2, "" + srv.fires.count);
+	check("and the match is used up", a.left_hand.empty(), "[" + a.left_hand + "]");
+	tlog("");
+
+	tlog("== OR THE TWO OF THEM TOGETHER, WITH T ==");
+	srv.teleport("kindler", 4, 2);     // back on the carpet, where a match alone failed
+	pump(@a, 6);
+	into_hand(@a, 0, "match");
+	into_hand(@a, 1, "matchbox");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("striking one on the other lights it", any_notice(@a, "the fire catches"),
+		last_notice(@a));
+	check("a third fire", srv.fires.count == 3, "" + srv.fires.count);
+	check("the match is gone", a.left_hand.empty(), "[" + a.left_hand + "]");
+	check("the box is not", a.right_hand == "matchbox", "[" + a.right_hand + "]");
+	tlog("");
+
+	tlog("== A FIRE NOBODY FEEDS GOES OUT, AND TAKES ITS HEAT WITH IT ==");
+	/* On wet ground, which is worth twenty seconds. The point is not the
+	 * number: it is that the heat area is unframed when the fire dies, so
+	 * cooking over a dead fire is not a thing that can happen.
+	 */
+	empty_hand(@a, 0);
+	empty_hand(@a, 1);
+	into_hand(@a, 0, "firestarter");
+	srv.teleport("kindler", 42, 36);   // the patch of wet ground
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_selected(0); pump(@a);
+	check("lit on wet ground", any_notice(@a, "the fire catches"), last_notice(@a));
+	uint before = srv.fires.count;
+	check("four alight", before == 4, "" + before);
+	check("with heat over it", !srv.w.heat_at(42, 36, 0).empty());
+	// Twenty seconds of fuel, and a little over that in ticks.
+	pump_ticks(@a, 1260);
+	check("its heat has gone with it", srv.w.heat_at(42, 36, 0).empty(),
+		"[" + srv.w.heat_at(42, 36, 0) + "]");
+	check("one fewer alight", srv.fires.count < before,
+		before + " -> " + srv.fires.count);
+	check("and the client was told", fires_heard(@a) == int(srv.fires.count),
+		"[" + a.fires + "]");
+	/* The one on the carpet is worth two hundred seconds and is still going,
+	 * which is the point of the table: what the ground is decides how long a
+	 * fire lives on it.
+	 */
+	check("the one on better ground is still burning",
+		!srv.w.heat_at(4, 2, 0).empty(), "[" + srv.w.heat_at(4, 2, 0) + "]");
+	tlog("");
+
+	a.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

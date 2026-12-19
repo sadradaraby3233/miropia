@@ -1,0 +1,62 @@
+#include "learn_sounds.nvgt"
+bool world_help_busy=false;
+bool world_help_ingame=false;
+lesson_preview world_help_preview;
+const string[] HELP_TOPICS={"Movement and orientation","People, trade and chat","Nearby voices","Items, hands and cooking","Balancing on a ball","Fractures and first aid","Crafting fracture supports","Helping injured people","Packages and hospital work","University and doctor work","Animals and the whistle","Adopted dogs","Landmarks","Weather and seasons","Help desk and staff","Activities","Following and status"};
+const string[] HELP_TEXT={
+    "Up and Down move forward and back. Left and Right sidestep. Q and E turn. F checks facing. W switches walking and running. L describes the area and floor. Shift plus R describes the first thing ahead. Hold Alt plus G and use arrows or Page Up and Page Down for the sound camera. Control plus Space jumps. Page Up and Page Down climb where possible. Hold Control plus Down for the duck cue. R sits or stands. B gets on or off a bike. Up pedals, Down brakes, Q and E steer. Escape leaves the world.",
+    "P lists nearby people. Face a person and press Enter to talk. X opens trade. J opens the work journal. Slash opens chat. F5 changes chat language. F1 opens the online roster and private messaging. F4 turns player beacons on or off.",
+    "You can hear people chat as they walk together. Their name and distance come before the line. Walk away or put a wall between you and the conversation to stop hearing it. Face someone up close for a greeting. People in your bike's path can call out.",
+    "G picks up what is in front. Shift plus G gathers from the ground. I opens the bag. 1 and 2 select and describe the hands, and 3 describes both. Z opens left-hand actions and Shift plus Z opens right-hand actions. T interacts with both hands for containers or recipes. Space chooses a nearby or held use, such as medicine, a football, a fire, or food. In the hand menu, Use acts on that hand only. In the bag, Enter or Delete drops one item, and Shift plus Enter sets a filled mug down. Alt plus Space throws. Enter interacts with a person, sign, door, or item in front. Find the crafting book in your house. Face it on the ground and use Space, or hold it with the other hand empty and press T.",
+    "Space kicks a nearby football in front of you or throws one you are holding. If you step onto one, listen for the balance cue and tap three different arrows within four seconds. If you miss, you fall and get up after a moment.",
+    "H lists your health and fractures. A fractured arm weakens throws, and fractured ribs slow running. Fractures mend on their own. Hold the matching support and press Space to help the fracture mend faster. The Eastgate General pharmacy sells supports and health pills. Pills restore health, not bones.",
+    "Read the crafting book. A leg brace uses wood and a sack. A head support uses clay and a sack. An arm splint uses wood and clay. A rib support uses two sacks. Hold an ingredient in each hand and press T.",
+    "If your bike or a thrown item injures someone, get off the bike and free both hands. Press Enter beside the person to carry them. At Eastgate General reception, press Enter to hand them over. Care costs 12 coins. If you cannot pay, they still get care. Return to reception to settle the bill. H lists patients and bills.",
+    "J opens the work journal. Browse an offer to hear where to start. When accepted, J names the next task. Go to each stop. Train on a mannequin first. For hospital work, pick up the requested supply at its station with an empty right hand, then use J or Space beside the patient or doctor. Sign off to get paid.",
+    "After training and one paid helper shift, open the university entry in J. Pick up the anatomy book at the library and read it. Pass the exam, go to the university to collect the diploma, then show it to hospital reception to unlock paid doctor cases.",
+    "A calls out nearby animals with condition, direction and distance. Shift plus A opens the tracking list. F7 offers nearby animal interactions. Get close to offer food or water. Some animals defend themselves. Hold a whistle and press Space to call a nearby dog. Animals can drink at the civic plaza fountain.",
+    "Use F7 beside an adoptable dog to adopt it. Alt plus P opens its menu: check needs, follow, stay, go home, roam, groom, or play fetch with a ball. A bottle or filled mug set down within reach lets the dog drink. You can also lead it to the civic fountain. Dogs can find a drink or get food while roaming. Their needs change while you are offline.",
+    "F6 opens private landmarks. Name and save the spot you stand on. A saved name gives straight-line distance, direction and height, not a route around walls. Use the same menu to remove a landmark.",
+    "F10 reports the season, your local weather, shelter and forecast. Rain sounds different under cover. Walk through puddles: running can cause a slip. Snow changes footsteps and slows walking and cycling outdoors.",
+    "F11 creates a private support ticket or opens your replies. Assigned staff receive the tickets. Alt plus D opens the staff desk for roles with access. Builders can preview and build; authorized developers can control live systems and keys.",
+    "F12 opens the activity board. Read the offer and directions to its start. Check in at each place, choose a branch or deliver an item. Published changes take effect without a restart. If your active route is replaced, it can return you to the start with half pay.",
+    "M lists loose items, K places, Y people. N reports what you follow, and Shift plus N stops. H checks health, S thirst, U hunger, and Shift plus W dirt and wetness. F2 reports server uptime, online count and traffic. Shift plus F3 measures delay. F3 toggles typing sounds."
+};
+bool world_help_continue() {return !world_help_ingame or link.in_world;}
+void play_world_lesson(const string&in cue) {
+    trace.note("help preview " + cue);
+    if(!world_help_preview.play(@audio,@sfx,cue))say("This sound could not be played.",SPEECH_RESPONSE);
+}
+void stop_world_lesson_at_focus(const string&in cue) {world_help_preview.stop();}
+void browse_world_sounds() {
+    sound_lesson@[]@ list=sound_lessons(@sfx);
+    if(list.length()==0){dlg("No sounds are loaded in this installation.","ui/menuedge",true,-1,@world_help_continue);return;}
+    while(world_help_continue()) {
+        int[] counts(SOUND_LESSON_CATEGORIES.length());
+        for(uint i=0;i<list.length();i++)counts[list[i].category]++;
+        ui.reset("Learn the sounds. Choose a category, or press Escape to go back.");
+        for(uint i=0;i<counts.length();i++)if(counts[i]>0)ui.add(SOUND_LESSON_CATEGORIES[i]+", "+counts[i]+" cues",""+i);
+        string choice=ui.run(@clock,@world_help_continue);if(choice.empty())break;
+        int group=parse_int(choice);if(group<0 or group>=int(counts.length()))break;
+        ui.reset(SOUND_LESSON_CATEGORIES[group]+". Up and Down browse. Enter plays a preview. Space repeats the description. Escape goes back.");
+        for(uint i=0;i<list.length();i++)if(list[i].category==group)ui.add(list[i].label,list[i].cue);
+        ui.preview_with(@stop_world_lesson_at_focus);
+        ui.run(@clock,@world_help_continue,@play_world_lesson);
+        world_help_preview.stop();
+    }
+}
+void open_world_help(bool in_world,bool sounds_only=false) {
+    if(world_help_busy)return;
+    world_help_ingame=in_world;world_help_busy=true;
+    trace.note(sounds_only ? "sound lessons opened" : "controls opened");
+    if(sounds_only)browse_world_sounds();
+    else while(world_help_continue()) {
+        ui.reset("Controls. Choose a topic, or press Escape to go back.");
+        for(uint i=0;i<HELP_TOPICS.length();i++)ui.add(HELP_TOPICS[i],""+i);
+        ui.add("Learn the sounds","sounds");
+        string chosen=ui.run(@clock,@world_help_continue);if(chosen.empty())break;
+        if(chosen=="sounds")browse_world_sounds();
+        else {int i=parse_int(chosen);if(i>=0 and i<int(HELP_TEXT.length()))dlg(HELP_TEXT[i],"",true,-1,@world_help_continue);}
+    }
+    world_help_preview.stop();world_help_busy=false;world_help_ingame=false;
+}

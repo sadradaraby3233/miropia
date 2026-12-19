@@ -1,0 +1,197 @@
+/* In-world responsibility for injured Eastgate people. Pending patients and
+ * fees belong to the responsible player's encrypted account, not the carrier
+ * object or the NPC's authored definition. */
+const string NPC_CARE_RECEPTION="hospital reception and waiting room";
+const int NPC_CARE_FEE=12, NPC_CARE_LIMIT=32, NPC_CARE_MAX_BILLS=99996;
+const uint64 NPC_RECOVERY_TIME=30*TICK_RATE;
+class care_location { string id;int x,y,z; }
+class care_record { int bills;care_location@[] pending; }
+
+mixin class gs_npc_care {
+    private care_record@ read_care_record(const string&in encoded) {
+        care_record data;
+        if(encoded.empty())return @data;
+        if(encoded.length()>10000)return null;
+        try {
+            json_object@ j=parse_json(string_base64_decode(encoded));if(@j==null)return null;
+            if(!bounded_build_integer(field_string(j,"bills"),data.bills) or data.bills<0 or data.bills>NPC_CARE_MAX_BILLS or data.bills%NPC_CARE_FEE!=0)return null;
+            string raw=field_string(j,"pending");if(raw.empty())return @data;
+            string[]@ rows=raw.split(";");if(rows.length()>NPC_CARE_LIMIT)return null;
+            for(uint i=0;i<rows.length();i++) {
+                string[]@ cols=rows[i].split(",");care_location patient;
+                if(cols.length()!=4 or !simple_content_id(cols[0]) or care_index(data,cols[0])>=0
+                    or !bounded_build_integer(cols[1],patient.x) or !bounded_build_integer(cols[2],patient.y) or !bounded_build_integer(cols[3],patient.z))return null;
+                patient.id=cols[0];data.pending.insert_last(@patient);
+            }
+            return @data;
+        } catch { return null; }
+    }
+    private string write_care_record(care_record@ state) {
+        if(@state==null or (state.bills==0 and state.pending.length()==0))return "";
+        json_object j;string pending;
+        for(uint i=0;i<state.pending.length();i++) {
+            care_location@ n=state.pending[i];if(i>0)pending+=";";
+            pending+=n.id+","+n.x+","+n.y+","+n.z;
+        }
+        j.set("bills",state.bills);j.set("pending",pending);return string_base64_encode(j.stringify());
+    }
+    private int care_index(care_record@ state,const string&in id) {
+        if(@state==null)return -1;
+        for(uint i=0;i<state.pending.length();i++)if(state.pending[i].id==id)return int(i);
+        return -1;
+    }
+    private bool care_floor(int x,int y,int z) {
+        return w.passable(x,y,z) and w.floor_under(x,y,z)==z;
+    }
+    private bool care_space(npc@ who,int x,int y,int z) {
+        if(!care_floor(x,y,z))return false;
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];if(p.playing and p.x==x and p.y==y and p.z==z)return false;
+        }
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(@n!=@who and !n.policy_hidden and n.x==x and n.y==y and n.z==z)return false;
+        }
+        return true;
+    }
+    private void restore_npc_care() {
+        care_available=w.zone_at(126,36,0)==NPC_CARE_RECEPTION and care_floor(126,36,0);
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];n.care_home_x=n.x;n.care_home_y=n.y;n.care_home_z=n.z;
+        }
+        if(!care_available)return;
+        string[]@ names=accounts.care_names();
+        for(uint i=0;i<names.length();i++) {
+            stored_account acc;if(!accounts.load(names[i],acc) or acc.name!=names[i] or acc.care_data.empty())continue;
+            care_record@ r=read_care_record(acc.care_data);
+            if(@r==null) { log("NPC CARE ignored an unreadable care record.");continue; }
+            for(uint k=0;k<r.pending.length();k++) {
+                care_location@ saved=r.pending[k];npc@ n=npcs.by_id(saved.id);
+                if(@n==null or @n.animal!=null or !n.care_owner.empty())continue;
+                n.care_owner=acc.name;
+                if(care_floor(saved.x,saved.y,saved.z)) { n.x=saved.x;n.y=saved.y;n.z=saved.z; }
+            }
+        }
+    }
+    private void register_npc_injury(connected_player@ p,npc@ n) {
+        if(!care_available or !feature_on("injuries") or @p.care==null or @n==null or @n.animal!=null or n.policy_hidden
+            or !n.care_owner.empty() or n.care_recover_at!=0 or p.care.pending.length()>=NPC_CARE_LIMIT)return;
+        care_location at;at.id=n.id;at.x=n.x;at.y=n.y;at.z=n.z;
+        string old=p.account.care_data;p.care.pending.insert_last(@at);
+        if(!persist(p)) { p.care.pending.remove_last();p.account.care_data=old;notify(p.peer_id,"The incident could not be saved. No care fee was recorded.");return; }
+        n.care_owner=p.name;
+        notify(p.peer_id,n.display_name+" is injured. Free both hands and press Enter beside them. Bring them to Eastgate General reception. Their care costs "+NPC_CARE_FEE+" coins.");
+        log("NPC CARE recorded "+n.id+" with "+p.name);
+    }
+    private npc@ care_npc_at(int x,int y,int z) {
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(!n.policy_hidden and @n.animal==null and n.x==x and n.y==y and n.z==z)return n;
+        }
+        return null;
+    }
+    private bool care_standing(connected_player@ p) { return !p.airborne and !p.sitting and !p.riding and p.dragging==0 and !is_down(p); }
+    private bool patient_carry_blocks(connected_player@ p,const string&in action) {
+        if(p.patient.empty())return false;
+        bool blocked=action==ACT_HAND or action==ACT_TAKEOUT or action==ACT_PICKUP or action==ACT_GATHER or action==ACT_THROW
+            or action==ACT_INTERACT or action==ACT_DRAG or action==ACT_MOUNT or action==ACT_JUMP or action==ACT_CLIMB or action==ACT_SIT or action==ACT_SPACE;
+        if(blocked)notify(p.peer_id,"Your hands are occupied carrying a patient. Take them to hospital reception or press Enter to set them down.");
+        return blocked;
+    }
+    private string care_status(connected_player@ p) {
+        if(@p.care==null)return " Your saved care record is unavailable.";
+        string text=p.patient.empty()?"":" You are carrying a patient; bring them to Eastgate General reception.";
+        uint count=p.care.pending.length();if(count>0)text+=" You have "+count+(count==1?" patient":" patients")+" to bring to Eastgate General.";
+        if(p.care.bills>0)text+=" You owe "+p.care.bills+" coins for care. Press Enter in hospital reception to pay.";
+        return text;
+    }
+    private bool try_npc_care(connected_player@ p) {
+        if(!care_available or @p.care==null)return false;
+        bool reception=p.z==0 and w.zone_at(p.x,p.y,p.z)==NPC_CARE_RECEPTION;
+        if(!p.patient.empty()) {
+            if(!care_standing(p))notify(p.peer_id,"Stand on the ground and free yourself before setting the patient down.");
+            else if(reception)admit_npc_patient(p);
+            else if(release_npc_patient(p))notify(p.peer_id,"You set the patient down. They still need hospital care.");
+            else notify(p.peer_id,"The patient could not be set down here. Find an open space and try again.");
+            return true;
+        }
+        npc@ closest=null;int dist=4;bool owned=false;
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];
+            if (n.care_owner.empty() or n.policy_hidden or n.z!=p.z or !n.within(p.x,p.y,3) or w.blockage_between(p.x,p.y,p.z,n.x,n.y,n.z)>=0.001)continue;
+            int d=n.distance_to(p.x,p.y);bool own=n.care_owner==p.name;
+            if(@closest==null or (own and !owned) or (owned==own and d<dist)) { @closest=n;dist=d;owned=own; }
+        }
+        if(owned) {
+            if(!care_standing(p) or !p.left_hand.empty() or !p.right_hand.empty() or !work_supply(p).empty()) {
+                notify(p.peer_id,"Stand, free both hands and stop riding or dragging before carrying the patient.");return true;
+            }
+            if(care_index(p.care,closest.id)<0)return true;
+            p.patient=closest.id;closest.care_hidden=true;cancel_pending_step(p);send_state(p,"");
+            notify(p.peer_id,"You pick up "+closest.display_name+". Walk to Eastgate General reception and press Enter there. Outside reception, Enter sets them down.");return true;
+        }
+        if(reception and p.care.bills>0) { pay_npc_care(p);return true; }
+        if(@closest==null)return false;
+        notify(p.peer_id,closest.display_name+" is waiting for the player responsible to bring them to hospital.");return true;
+    }
+    private bool release_npc_patient(connected_player@ p,bool force=false) {
+        if(p.patient.empty())return false;
+        int index=care_index(p.care,p.patient);npc@ n=npcs.by_id(p.patient);
+        if(index<0 or @n==null or n.care_owner!=p.name) {
+            p.patient="";if(!force)send_state(p,"");return false;
+        }
+        care_location@ old=p.care.pending[uint(index)];care_location candidate;candidate.id=old.id;
+        int[] dx={0,1,0,-1},dy={-1,0,1,0};bool found=false;
+        if(!p.airborne)for(uint i=0;i<4;i++) {
+            candidate.x=p.x+dx[i];candidate.y=p.y+dy[i];candidate.z=p.z;
+            if(care_space(n,candidate.x,candidate.y,candidate.z)){found=true;break;}
+        }
+        if(!found and !force)return false;
+        string before=p.account.care_data;
+        if(found) {
+            @p.care.pending[uint(index)]=@candidate;
+            if(!persist(p)) {
+                @p.care.pending[uint(index)]=old;p.account.care_data=before;
+                if(!force)return false;
+            }
+        }
+        care_location@ at=p.care.pending[uint(index)];
+        if(care_floor(at.x,at.y,at.z)) { n.x=at.x;n.y=at.y;n.z=at.z; }
+        n.care_hidden=false;p.patient="";cancel_pending_step(p);if(!force)send_state(p,"");return true;
+    }
+    private void admit_npc_patient(connected_player@ p) {
+        int index=care_index(p.care,p.patient);npc@ n=npcs.by_id(p.patient);
+        if(index<0 or @n==null or n.care_owner!=p.name)return;
+        int funds=p.money,bills=p.care.bills;bool paid=funds>=NPC_CARE_FEE;
+        if(!paid and bills>NPC_CARE_MAX_BILLS-NPC_CARE_FEE) { notify(p.peer_id,"The current care balance needs settling first.");return; }
+        if(paid)p.money-=NPC_CARE_FEE;else p.care.bills+=NPC_CARE_FEE;
+        care_location@ before=p.care.pending[uint(index)];string old=p.account.care_data;
+        p.care.pending.remove_at(uint(index));
+        if(!persist(p)) {
+            p.money=funds;p.account.money=funds;p.care.bills=bills;p.care.pending.insert_at(uint(index),before);p.account.care_data=old;
+            notify(p.peer_id,"Reception could not record the admission. You are still carrying the patient. Try again.");return;
+        }
+        p.patient="";n.care_owner="";n.care_hidden=true;n.care_recover_at=clock.tick_count+NPC_RECOVERY_TIME;
+        send_state(p,"");
+        notify(p.peer_id,"Reception takes "+n.display_name+" into care. "+(paid?"You paid "+NPC_CARE_FEE+" coins. You have "+p.money+" left.":"You owe "+p.care.bills+" coins. Return here to pay when you have enough."));
+        log("NPC CARE admitted "+n.id+(paid?" (paid)":" (unpaid)"));
+    }
+    private void pay_npc_care(connected_player@ p) {
+        int payment=minint(NPC_CARE_FEE,p.care.bills);
+        if(p.money<payment) { notify(p.peer_id,"You owe "+p.care.bills+" coins. You need "+payment+" coins to pay the next bill.");return; }
+        string old=p.account.care_data;p.money-=payment;p.care.bills-=payment;
+        if(!persist(p)) {
+            p.money+=payment;p.account.money=p.money;p.care.bills+=payment;p.account.care_data=old;
+            notify(p.peer_id,"Reception could not record the payment. You were not charged. Try again.");return;
+        }
+        notify(p.peer_id,"You paid "+payment+" coins for hospital care. Remaining bills: "+p.care.bills+" coins.");
+    }
+    private void step_npc_recovery() {
+        if(clock.tick_count%18!=0)return;
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];if(n.care_recover_at==0 or clock.tick_count<n.care_recover_at)continue;
+            int x=n.care_home_x,y=n.care_home_y,z=n.care_home_z;npc_stop@ stop=n.stop_for_hour(game_hour(clock.tick_count));
+            if(@stop!=null) { x=stop.x;y=stop.y; }
+            if(!care_space(n,x,y,z))continue;
+            n.x=x;n.y=y;n.z=z;n.care_hidden=false;n.care_recover_at=0;
+        }
+    }
+}

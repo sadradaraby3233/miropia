@@ -1,0 +1,70 @@
+/* ambience.nvgt - room tone and outdoor sound, by where you are standing.
+ *
+ * Each box from the map is one looping sound in the pool with ranges set to
+ * the box's extent: inside it the sound is around you, and from outside it is
+ * heard from the nearest edge, so a room's tone reaches its doorway. The pool
+ * does the positioning; this only turns the map's boxes into loops.
+ *
+ * The boxes come from the map, sent on join. Nothing here is authored in code.
+ */
+
+#include "world_audio.nvgt"
+#include "weather_audio.nvgt"
+
+class ambience_box {
+	int minx, maxx, miny, maxy, minz, maxz;
+	string logical;        // e.g. "ambiences/roomtone3"
+	double volume = 0.0;   // dB offset
+	int slot = -1;
+
+	bool contains(int x, int y, int z) const {
+		return x >= minx and x <= maxx and y >= miny and y <= maxy
+			and z >= minz and z <= maxz;
+	}
+}
+
+class ambience_player {
+	private ambience_box@[] boxes;
+	private string previous;
+
+	void clear() {
+		for (uint i = 0; i < boxes.length(); i++) audio.stop(boxes[i].slot);
+		boxes.resize(0);previous="";
+	}
+
+	/* Load from "minx,maxx,miny,maxy,minz,maxz,logical,volume;..." -- the
+	 * shape the server sends on join -- and start every loop. The pool keeps
+	 * them positioned from then on.
+	 */
+	void load(const string&in packed) {
+		if(packed==previous)return;
+		clear();previous=packed;
+		if (packed.empty()) return;
+		string[]@ entries = packed.split(";");
+		for (uint i = 0; i < entries.length(); i++) {
+			string[]@ f = entries[i].split(",");
+			if (f.length() < 7) continue;
+			ambience_box@ b = ambience_box();
+			b.minx = parse_int(f[0]); b.maxx = parse_int(f[1]);
+			b.miny = parse_int(f[2]); b.maxy = parse_int(f[3]);
+			b.minz = parse_int(f[4]); b.maxz = parse_int(f[5]);
+			b.logical=f[6];
+			if(b.logical.empty() or b.minx>b.maxx or b.miny>b.maxy or b.minz>b.maxz)continue;
+			b.volume = f.length() > 7 ? parse_double(f[7]) : 0.0;
+			int cx = (b.minx + b.maxx) / 2, cy = (b.miny + b.maxy) / 2, cz = (b.minz + b.maxz) / 2;
+			b.slot = audio.loop_at(b.logical, cx, cy, cz, b.volume,
+				int(cx - b.minx), int(b.maxx - cx), int(cy - b.miny), int(b.maxy - cy),
+				int(cz - b.minz), int(b.maxz - cz));
+			boxes.insert_last(@b);
+		}
+	}
+
+	uint get_count() const property { return boxes.length(); }
+
+	// The box the listener is inside, if any: what is around you right now.
+	string inside(int x, int y, int z) const {
+		for (uint i = 0; i < boxes.length(); i++)
+			if (boxes[i].contains(x, y, z)) return boxes[i].logical;
+		return "";
+	}
+}

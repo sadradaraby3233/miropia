@@ -1,0 +1,140 @@
+/* gs_survival.nvgt - hunger and thirst: two numbers that drain over time.
+ *
+ * Every living thing needs food and water. Thirst and hunger each start at 0
+ * and rise steadily; at 1000 you black out and wake at home. Water and food
+ * bring them back down. The values are on the player, not in the world, and
+ * they persist with the account so you cannot log out to reset them.
+ *
+ * DRAIN RATES
+ * -----------
+ * thirst drains 5 per minute; hunger drains 4 per minute.
+ * Thirst hits 1000 in about 3 hours 20 minutes; hunger in about 4 hours 10
+ * minutes. Thirst is faster on purpose: you can go longer without food than
+ * without water, and the asymmetry means the two warnings come at different
+ * times rather than stacking.
+ *
+ * RESTORATION
+ * -----------
+ * Drinking from a natural water source: 30 thirst.
+ * Drinking from a bottle (stored_water): 80 thirst.
+ * Eating raw food (egg, tuna_can): 25 hunger.
+ * Eating cooked food (fried_egg): 50 hunger.
+ * Eating bread: 40 hunger.
+ *
+ * The amount is on the item detail, so adding a new food is a JSON file.
+ *
+ * HOW THE PLAYER HEARS IT
+ * -----------------------
+ * S says thirst, U says hunger. Each gives a plain number and a warning
+ * when the value is high: "You are getting thirsty" above 500, "You are
+ * very thirsty" above 750, and "You are dying of thirst" above 900.
+ * Blackout is silent -- the world says you blacked out, the same as any
+ * other health loss. No announcements while you play: thirst and hunger
+ * are questions you ask, not observations that talk over you.
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+const double SURVIVAL_TICKS_PER_MINUTE = double(TICK_RATE)*60.0;
+const double SURVIVAL_BLACKOUT = 1000.0;
+
+// Dirty and wet are 0-100 percentages.
+const double DIRTY_PER_TICK = 1.0 / (60.0 * 60.0);   // 1 per minute
+const double WET_DRY_PER_TICK = 2.0 / (60.0 * 60.0); // 2 per minute drying
+
+// How much each kind of drink or food restores, in the item detail.
+// These are read from JSON at load time; nothing here guesses.
+
+mixin class gs_survival {
+    private bool showering_at(connected_player@ p) {
+        return feature_on("survival") and !p.airborne and !p.riding and !is_down(p) and !w.shower_at(p.x,p.y,p.z).empty();
+    }
+
+	/* Drain hunger and thirst every tick, for every player.
+	 *
+	 * Silent on purpose: a voice saying "thirst 42" every few seconds is
+	 * exactly the kind of chatter aidocks/01 forbids. The player asks with
+	 * S and U.
+	 */
+	private void step_survival(uint ticks) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing) continue;
+			p.thirst += thirst_per_minute * double(ticks) / SURVIVAL_TICKS_PER_MINUTE;
+			p.hunger += hunger_per_minute * double(ticks) / SURVIVAL_TICKS_PER_MINUTE;
+			p.dirtiness += DIRTY_PER_TICK * double(ticks);
+			if (p.dirtiness > 100.0) p.dirtiness = 100.0;
+			// Dry off slowly when not in water.
+			if (!w.is_water(w.surface_at(p.x, p.y, p.z))) {
+				p.wetness -= WET_DRY_PER_TICK * double(ticks);
+				if (p.wetness < 0.0) p.wetness = 0.0;
+			}
+            bool showering=showering_at(p);
+            if(showering){p.dirtiness=0.0;p.wetness=100.0;}
+            if(showering!=p.shower_last){p.shower_last=showering;mark_dirty(p);send_state(p,"");}
+			if (p.thirst >= SURVIVAL_BLACKOUT) {
+				survival_blackout(p, "thirst");
+				continue;
+			}
+			if (p.hunger >= SURVIVAL_BLACKOUT) {
+				survival_blackout(p, "hunger");
+				continue;
+			}
+		}
+	}
+
+	/* The survival blackout caps both needs at the midpoint. It doesn't
+	 * repair fractures, refill the player, or replace their health number. */
+	private void survival_blackout(connected_player@ p, const string&in cause) {
+        reset_body_to_spawn(p);
+        if(p.thirst>500.0)p.thirst=500.0;
+        if(p.hunger>500.0)p.hunger=500.0;
+		mark_dirty(p);
+		log("SURVIVAL " + p.name + " blacked out from " + cause);
+		string text="You black out from "+cause+" and wake up at home.";
+		notify(p.peer_id, text, "player/blackout");
+		send_state(p, "");
+	}
+
+	/* Report thirst on S.
+	 *
+	 * Whole numbers and plain words. No decimals, no filler: a number and
+	 * a warning when it matters.
+	 */
+	private void do_thirst(connected_player@ p) {
+		int value = int(p.thirst);
+		if (value >= 900)
+			notify(p.peer_id, "You are dying of thirst. Thirst " + value + " of 1000.");
+		else if (value >= 750)
+			notify(p.peer_id, "You are very thirsty. Thirst " + value + " of 1000.");
+		else if (value >= 500)
+			notify(p.peer_id, "You are getting thirsty. Thirst " + value + " of 1000.");
+		else
+			notify(p.peer_id, "Thirst " + value + " of 1000.");
+	}
+
+	/* Report hunger on U.
+	 */
+	private void do_hunger(connected_player@ p) {
+		int value = int(p.hunger);
+		if (value >= 900)
+			notify(p.peer_id, "You are starving. Hunger " + value + " of 1000.");
+		else if (value >= 750)
+			notify(p.peer_id, "You are very hungry. Hunger " + value + " of 1000.");
+		else if (value >= 500)
+			notify(p.peer_id, "You are getting hungry. Hunger " + value + " of 1000.");
+		else
+			notify(p.peer_id, "Hunger " + value + " of 1000.");
+	}
+
+	/* Report dirty and wet on W.
+	 */
+	private void do_dirtiness(connected_player@ p) {
+		int d = int(p.dirtiness);
+		int w_val = int(p.wetness);
+		string msg = "Dirty " + d + " percent. Wet " + w_val + " percent.";
+		if (showering_at(p))
+			msg += " You are showering.";
+		notify(p.peer_id, msg);
+	}
+}

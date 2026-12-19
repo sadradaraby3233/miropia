@@ -1,4 +1,0 @@
-# One account name per line. These are admins whenever they sign in and
-# cannot be demoted from inside the game, so the server is always
-# recoverable. A hash starts a comment that runs to the end of the line.
-bossman

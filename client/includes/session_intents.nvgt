@@ -1,0 +1,364 @@
+/* session_intents.nvgt - what the client asks the world for.
+ *
+ * Every verb the player has, as a packet. Direction only, never outcome:
+ * the server owns the distance, the price, the hands and the answer. Mixed
+ * into session so they share its socket; see session.nvgt.
+ */
+
+#include "../../shared/net_protocol.nvgt"
+
+mixin class session_intents {
+	// --- Intents. Direction only; the server owns the distance. ---
+
+	/* `tapped` says this intent came from a fresh key press rather than from a
+	 * key being held down.
+	 *
+	 * Only this half can tell the two apart -- key_pressed() is edge triggered
+	 * and key_down() is not -- so it is said here. The server takes it as a
+	 * claim about the keyboard and not about the outcome: a tapped step still
+	 * has to clear the floor and still pays for whatever the hands are full of.
+	 */
+	void move(double forward, double strafe, bool running, bool tapped = false) {
+		json_object j;
+		j.set("action", ACT_MOVE);
+		j.set("forward", forward);
+		j.set("strafe", strafe);
+		j.set("running", running);
+		j.set("tapped", tapped);
+		send(j.stringify(), CH_INTENT);
+	}
+
+	void turn(double degrees) {
+		json_object j;
+		j.set("action", ACT_TURN);
+		j.set("degrees", degrees);
+		send(j.stringify(), CH_INTENT);
+	}
+
+	void jump(double forward, double strafe, bool running) {
+		json_object j;
+		j.set("action", ACT_JUMP);
+		j.set("forward", forward);
+		j.set("strafe", strafe);
+		j.set("running", running);
+		send(j.stringify(), CH_CONTROL);
+	}
+
+	/* Up or down whatever you are standing on: a staircase, a ladder, a slope.
+	 *
+	 * Reliable, unlike a step. Walking is a stream and a dropped step in the
+	 * middle of one is a step you take a moment later; a climb is four presses
+	 * a second at most, and losing one leaves you on a stair you thought you
+	 * had left. The channel is cheap at this rate.
+	 */
+	void climb(bool up, bool tapped) {
+		json_object j;
+		j.set("action", ACT_CLIMB);
+		j.set("up", up);
+		j.set("tapped", tapped);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void look() { send(packet(ACT_LOOK), CH_INTENT); }
+	void where_am_i() { json_object j;j.set("action",ACT_LOOK);j.set("describe",true);send(j.stringify(),CH_CONTROL); }
+	void sweep_ahead() { send(packet(ACT_SPIRE_FORWARD),CH_CONTROL); }
+
+	// Take from the ground. The server checks the hands; nothing is claimed.
+	void gather() { send(packet(ACT_GATHER), CH_EVENT); }
+
+	void ask_inventory() { send(packet(ACT_INVENTORY), CH_EVENT); }
+
+	// hand 0 is left, 1 is right. An empty `what` puts away or describes.
+	void use_hand(int hand, const string&in what = "") {
+		json_object j;
+		j.set("action", ACT_HAND);
+		j.set("hand", hand);
+		j.set("what", what);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void pick_up(int hand) {
+		json_object j;
+		j.set("action", ACT_PICKUP);
+		j.set("hand", hand);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void throw_it(int hand) {
+		json_object j;
+		j.set("action", ACT_THROW);
+		j.set("hand", hand);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void take_out(int hand, const string&in what = "") {
+		json_object j;
+		j.set("action", ACT_TAKEOUT);
+		j.set("hand", hand);
+		j.set("what", what);
+		send(j.stringify(), CH_EVENT);
+	}
+
+
+	void talk(const string&in topic = "default") {
+		json_object j;
+		j.set("action", ACT_TALK);
+		j.set("topic", topic);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void ask_trade() {
+		trader_name = ""; trader_npc=""; trader_sells = ""; trader_buys = "";
+		send(packet(ACT_TRADE), CH_EVENT);
+	}
+
+	void buy(const string&in item,const string&in npc="") {
+		json_object j;
+		j.set("action", ACT_BUY);
+		if(!npc.empty())j.set("npc",npc);
+		j.set("item", item);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void sell(const string&in item,const string&in npc="") {
+		json_object j;
+		j.set("action", ACT_SELL);
+		if(!npc.empty())j.set("npc",npc);
+		j.set("item", item);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void ask_health() { send(packet(ACT_HEALTH), CH_EVENT); }
+	void ask_weather() { send(packet(ACT_WEATHER_ASK),CH_EVENT); }
+	void balance_tap(uint64 token,const string&in arrow) {
+		json_object j;j.set("action",ACT_BALANCE_TAP);j.set("id",double(token));j.set("arrow",arrow);send(j.stringify(),CH_CONTROL);
+	}
+	void ask_server_stats() { @server_stats=null;send(packet(ACT_SERVER_STATS),CH_CONTROL); }
+	void ask_round_trip() {
+		ping_request=ping_request>=2147483646?1:ping_request+1;
+		ping_fresh=false;ping_pending=true;ping_timer.restart();
+		json_object j;j.set("action",ACT_PING);j.set("id",ping_request);send(j.stringify(),CH_CONTROL);
+	}
+	void social_list() {
+		social_fresh=false;json_object j;j.set("action",ACT_SOCIAL);j.set("op","list");send(j.stringify(),CH_EVENT);
+	}
+	void social_message(const string&in id,const string&in text) {
+		json_object j;j.set("action",ACT_SOCIAL);j.set("op","message");j.set("name",id);j.set("text",text);send(j.stringify(),CH_EVENT);
+	}
+	void social_save(const string&in id,int revision,bool mute,bool block) {
+		json_object j;j.set("action",ACT_SOCIAL);j.set("op","save");j.set("name",id);j.set("revision",revision);
+		j.set("mute",mute?"1":"0");j.set("block",block?"1":"0");send(j.stringify(),CH_EVENT);
+	}
+	void landmark(const string&in op,const string&in name="") {
+		json_object j;j.set("action",ACT_LANDMARK);j.set("op",op);if(!name.empty())j.set("name",name);
+		send(j.stringify(),CH_EVENT);
+	}
+	void sit() { send(packet(ACT_SIT), CH_EVENT); }
+	void drag() { send(packet(ACT_DRAG), CH_EVENT); }
+
+	// --- Riding. Get on what a hand holds, get off, and the controls. ---
+	void mount(int hand = -1) {
+		json_object j;
+		j.set("action", ACT_MOUNT);
+		j.set("hand", hand);
+		send(j.stringify(), CH_EVENT);
+	}
+	void dismount() { send(packet(ACT_DISMOUNT), CH_EVENT); }
+	/* A pedal is a tap and must arrive, so it goes reliably; held controls
+	 * are superseded constantly and go on the intent channel.
+	 */
+	void ride(bool pedal, bool brake, bool left, bool right) {
+		json_object j;
+		j.set("action", ACT_RIDE);
+		j.set("pedal", pedal);
+		j.set("brake", brake);
+		j.set("left", left);
+		j.set("right", right);
+		send(j.stringify(), pedal ? CH_EVENT : CH_INTENT);
+	}
+	// Enter: pick up what is in reach, or work the door. The server decides which.
+	void use_here() { send(packet(ACT_USE), CH_EVENT); }
+	/* What is at a point. The camera and the spire ask the same question and
+	 * differ only in what they do with the answer, so the purpose rides along
+	 * and comes back with it.
+	 */
+	void peek(int x, int y, int z, const string&in purpose = "camera") {
+		json_object j;
+		j.set("action", ACT_PEEK);
+		j.set("x", x); j.set("y", y); j.set("z", z);
+		j.set("purpose", purpose);
+		send(j.stringify(), CH_EVENT);
+	}
+	void work() { send(packet(ACT_JOB), CH_EVENT); }
+
+	/* Follow something. "item" and "place" step through their own lists;
+	 * "query" asks where whatever we are on has got to.
+	 */
+	void track(const string&in mode) {
+		json_object j;
+		j.set("action", ACT_TRACK);
+		j.set("mode", mode);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// Follow the thing that was chosen from the menu.
+	void pets() {
+		json_object j;
+		j.set("action",ACT_PET); j.set("op","menu");
+		send(j.stringify(),CH_EVENT);
+	}
+
+	void animals(const string&in op) {
+		json_object j;
+		j.set("action",ACT_ANIMAL); j.set("op",op);
+		send(j.stringify(),CH_EVENT);
+	}
+
+	void track_start(const string&in kind, const string&in id, const string&in name,
+	                 int x, int y, int z) {
+		json_object j;
+		j.set("action", ACT_TRACK);
+		j.set("mode", "start");
+		j.set("kind", kind);
+		j.set("id", id);
+		j.set("name", name);
+		j.set("x", x); j.set("y", y); j.set("z", z);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	/* T: do something with what is in both hands.
+	 *
+	 * No hands are sent. The server reads its own copy of what is held, the
+	 * same reason gathering checks the server's hands rather than a flag.
+	 */
+	void interact() { send(packet(ACT_INTERACT), CH_EVENT); }
+
+	// The spire: sweep one line and tell me everything on it.
+	void look_along(double dx, double dy, double dz) {
+		json_object j;
+		j.set("action", ACT_SPIRE);
+		j.set("dx", dx); j.set("dy", dy); j.set("dz", dz);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// What I chose from a menu the server built.
+	void pick_menu(const string&in which, const string&in res) {
+		json_object j;
+		j.set("action", ACT_MENU_PICK);
+		j.set("menu", which);
+		j.set("res", res);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// Hand something to whoever is in front of me.
+	void give_item(const string&in item,const string&in npc="") {
+		json_object j;
+		j.set("action", ACT_GIVE);
+		if(!npc.empty())j.set("npc",npc);
+		j.set("item", item);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// Offer something in exchange and hear what they would give back.
+	void barter_item(const string&in item,const string&in npc="") {
+		json_object j;
+		j.set("action", ACT_BARTER);
+		if(!npc.empty())j.set("npc",npc);
+		j.set("item", item);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// Ask the server for a menu it owns the contents of.
+	void ask_menu(const string&in which) {
+		json_object j;
+		j.set("action", ACT_MENU_ASK);
+		j.set("menu", which);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	/* Space: use what the selected hand holds, or what is underfoot.
+	 *
+	 * Only the hand goes with it. Which hand is selected is a cursor the
+	 * client owns; what that hand holds, and what using it means, is the
+	 * server's and is never sent.
+	 */
+	void use_selected(int hand,bool context=false,bool hand_only=false) {
+		json_object j;
+		j.set("action", ACT_SPACE);
+		j.set("hand", hand);
+		if(context)j.set("context",true);
+		if(hand_only)j.set("hand_only",true);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	// Who is close by.
+	void ask_nearby() { send(packet(ACT_NEARBY), CH_EVENT); }
+
+	void activities() { send(packet(ACT_ACTIVITY),CH_EVENT); }
+	void work_journal() { send(packet(ACT_WORK_JOURNAL),CH_EVENT); }
+	void submit_workshop(json_object@ fields,const string&in op) {
+		fields.set("action",ACT_WORKSHOP);fields.set("op",op);
+		send(fields.stringify(),CH_EVENT);
+	}
+
+	void help_desk(const string&in op="menu",int id=0,int revision=0,int page=0,const string&in topic="",const string&in text="",
+		const string&in name="",const string&in rank="") {
+		json_object j;
+		j.set("action",ACT_TICKET); j.set("op",op); j.set("id",id); j.set("revision",revision); j.set("page",page);
+		j.set("topic",topic); j.set("text",text); j.set("name",name); j.set("rank",rank);
+		send(j.stringify(),CH_EVENT);
+	}
+
+	void edit_content(const string&in op,const string&in kind="",const string&in id="",const string&in first="",
+		const string&in second="",const string&in number="",const string&in token="") {
+		content_request++; content_ready=false; content_token="";
+		json_object j;
+		j.set("action",ACT_CONTENT); j.set("request",content_request); j.set("op",op);
+		j.set("kind",kind); j.set("id",id); j.set("first",first); j.set("second",second);
+		j.set("number",number); j.set("token",token);
+		send(j.stringify(),CH_EVENT);
+	}
+
+	// Preview one statement. The matching reply is displayed before apply.
+	void preview_build(const string&in statement) {
+		build_preview_request++;
+		build_preview_ready=false; build_preview_token=""; build_preview_problem="";
+		json_object j;
+		j.set("action",ACT_BUILD); j.set("op","preview"); j.set("request",build_preview_request);
+		j.set("statement",statement);
+		send(j.stringify(),CH_EVENT);
+	}
+	void confirm_build(const string&in token) {
+		json_object j;
+		j.set("action",ACT_BUILD); j.set("op","apply"); j.set("token",token);
+		send(j.stringify(),CH_EVENT);
+	}
+	void discard_build() {
+		json_object j;
+		j.set("action",ACT_BUILD); j.set("op","discard");
+		send(j.stringify(),CH_EVENT);
+	}
+
+	// Take the last built line back out of the map. The server knows which one
+	// it was, so there is nothing to name here.
+	void unbuild() { send(packet(ACT_UNBUILD), CH_EVENT); }
+
+	void drop(const string&in item, bool fill_mug = false) {
+		json_object j;
+		j.set("action", ACT_DROP);
+		j.set("item", item);
+		if (fill_mug) j.set("fill_mug", true);
+		send(j.stringify(), CH_EVENT);
+	}
+
+	void describe(const string&in item) {
+		json_object j;
+		j.set("action", ACT_DESCRIBE);
+		j.set("item", item);
+		send(j.stringify(), CH_EVENT);
+	}
+	void ask_time() { send(packet(ACT_TIME), CH_EVENT); }
+	void ask_thirst() { send(packet(ACT_THIRST), CH_EVENT); }
+	void ask_hunger() { send(packet(ACT_HUNGER), CH_EVENT); }
+	void ask_dirty() { send(packet(ACT_DIRTY), CH_EVENT); }
+}

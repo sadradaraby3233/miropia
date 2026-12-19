@@ -1,0 +1,125 @@
+/* Free-living animals. The map and occupied tiles, not the client, decide
+ * whether each step is valid. This route helper is shared by later pet work. */
+const int ANIMAL_REACH = 3, ANIMAL_SURVEY_RANGE = 28, ANIMAL_CALL_RANGE = 32;
+const int ANIMAL_SEARCH_RANGE = 48, ANIMAL_ROUTE_NODES = 3300;
+const double ANIMAL_SEEK_WATER = 58.0, ANIMAL_SEEK_FOOD = 64.0;
+
+mixin class gs_animals {
+    private bool animal_water(int x, int y, int z) {
+        return w.is_water(w.surface_at(x,y,z)) and !w.try_move(x,y,z,0,0).blocked;
+    }
+    private bool animal_grazes(npc@ n) {
+        string s = w.surface_at(n.x,n.y,n.z);
+        return s == "grass" or s == "lawn" or s == "shortgrass" or s == "leaves" or s == "thickforrest";
+    }
+    private bool animal_tile_free(npc@ n, int x, int y) {
+        if (w.floor_under(x,y,n.z) != n.z) return false;
+        npc@ other = npcs.npc_at(x,y);
+        if (@other != null and @other != @n) return false;
+        for (uint i=0;i<players.length();i++) {
+            connected_player@ p = players[i];
+            if (p.playing and p.x == x and p.y == y and p.z == n.z) return false;
+        }
+        return true;
+    }
+    private bool animal_step_open(npc@ n, int x, int y, int dx, int dy) {
+        if (w.try_move(x,y,n.z,dx,dy).blocked) return false;
+        if (dx != 0 and dy != 0 and (w.try_move(x,y,n.z,dx,0).blocked or w.try_move(x,y,n.z,0,dy).blocked)) return false;
+        return animal_tile_free(n,x+dx,y+dy);
+    }
+    private bool plan_animal_route(npc@ n, int goal_x, int goal_y, bool water) {
+        animal_state@ a = n.animal;
+        a.clear_route();
+        a.target_x = goal_x; a.target_y = goal_y; a.water_route = water;
+        int[] xs = {n.x}, ys = {n.y}, parent = {-1};
+        dictionary seen;
+        seen.set(n.x + ":" + n.y, true);
+        const int[] dx = {0,1,0,-1,1,1,-1,-1}, dy = {1,0,-1,0,1,-1,1,-1};
+        for (uint i=0;i<xs.length() and i<uint(ANIMAL_ROUTE_NODES);i++) {
+            int x=xs[i], y=ys[i];
+            if ((!water and x==goal_x and y==goal_y) or (water and animal_water(x,y,n.z))) {
+                if (i == 0) return false;
+                for (int node=int(i);parent[node]>=0;node=parent[node]) {
+                    a.route_x.insert_at(0,xs[node]); a.route_y.insert_at(0,ys[node]);
+                }
+                return true;
+            }
+            for (uint d=0;d<dx.length();d++) {
+                int nx=x+dx[d], ny=y+dy[d];
+                if (abs(nx-n.x)>ANIMAL_SEARCH_RANGE or abs(ny-n.y)>ANIMAL_SEARCH_RANGE) continue;
+                string coord=nx+":"+ny;
+                if (seen.exists(coord) or xs.length()>=uint(ANIMAL_ROUTE_NODES)) continue;
+                if (!animal_step_open(n,x,y,dx[d],dy[d])) continue;
+                seen.set(coord,true);
+                xs.insert_last(nx); ys.insert_last(ny); parent.insert_last(int(i));
+            }
+        }
+        return false;
+    }
+    private bool move_animal(npc@ n, int goal_x, int goal_y, bool water = false) {
+        animal_state@ a = n.animal;
+        if (a.water_route != water or (!water and (goal_x != a.target_x or goal_y != a.target_y))) {
+            a.clear_route(); a.next_route_search = 0;
+        }
+        if (a.route_at >= a.route_x.length()) {
+            if (clock.tick_count < a.next_route_search) return false;
+            a.next_route_search = clock.tick_count + (water ? 4 * TICK_RATE : TICK_RATE);
+            if (!plan_animal_route(n,goal_x,goal_y,water)) return false;
+        }
+        int x=a.route_x[a.route_at], y=a.route_y[a.route_at];
+        if (!animal_step_open(n,n.x,n.y,x-n.x,y-n.y)) { a.clear_route(); return false; }
+        n.x=x; n.y=y; a.route_at++;
+        return true;
+    }
+    private void advance_animal_needs(npc@ n) {
+        animal_state@ a=n.animal;
+        uint64 now=clock.tick_count;
+        if (a.health==0) {
+            if (a.recover_at==0 or now<a.recover_at) return;
+            a.health=30; a.recover_at=0;
+            if (a.hunger>85) a.hunger=85;
+            if (a.thirst>85) a.thirst=85;
+        }
+        a.hunger+=a.species=="rabbit" ? 0.48 : 0.36; if (a.hunger>100) a.hunger=100;
+        a.thirst+=a.thirst_rate; if (a.thirst>100) a.thirst=100;
+        if (!a.threatened and a.thirst>=18 and animal_water(n.x,n.y,n.z)) {
+            a.thirst=a.thirst>34 ? a.thirst-34 : 0;
+            if (a.thirst>=18) a.drink_until=now+75;
+        }
+        if (!a.threatened and a.hunger>=ANIMAL_SEEK_FOOD and
+            (a.species=="dog" ? (n.x==a.home_x and n.y==a.home_y) : animal_grazes(n))) a.hunger-=19;
+        if (a.thirst>=94 or a.hunger>=97) {
+            a.health=a.health>2 ? a.health-2 : 0;
+            if (a.health==0) { a.recover_at=now+35*TICK_RATE; a.activity="recovering"; a.threatened=false; a.called=false; }
+        } else if (a.thirst<68 and a.hunger<76 and a.health<100) a.health++;
+    }
+    private void step_animals() {
+        const int[] dx={5,2,-4,-5,1,0}, dy={1,5,3,-1,-4,0};
+        const uint64 now=clock.tick_count;
+        for (uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i]; animal_state@ a=n.animal;
+            if (n.policy_hidden or @a==null or step_adopted_dog(n)) continue;
+            if (now>=a.next_need) { a.next_need=now+TICK_RATE; advance_animal_needs(n); }
+            if (a.health==0 or now<a.next_step) continue;
+            a.next_step=now+a.step_ticks;
+            if (step_animal_threat(n)) continue;
+            if (now<a.drink_until and animal_water(n.x,n.y,n.z)) { a.activity="drinking"; continue; }
+            if (a.thirst>=ANIMAL_SEEK_WATER) {
+                if (animal_water(n.x,n.y,n.z)) { a.drink_until=now+120; a.activity="drinking"; continue; }
+                if ((a.water_route and a.route_at<a.route_x.length()) or now>=a.next_water_search) {
+                    if (move_animal(n,0,0,true)) { a.activity="looking for water"; continue; }
+                    a.next_water_search=now+4*TICK_RATE;
+                }
+            }
+            if (step_animal_call(n)) continue;
+            if (a.hunger>=ANIMAL_SEEK_FOOD) {
+                a.activity="foraging";
+                if ((a.species=="dog" and n.x==a.home_x and n.y==a.home_y) or
+                     (a.species!="dog" and animal_grazes(n))) continue;
+                if (move_animal(n,a.home_x,a.home_y)) continue;
+            }
+            a.activity=a.thirst>=ANIMAL_SEEK_WATER ? "looking for water" : "roaming";
+            if (!move_animal(n,a.home_x+dx[a.patrol],a.home_y+dy[a.patrol])) a.patrol=(a.patrol+1)%dx.length();
+        }
+    }
+}

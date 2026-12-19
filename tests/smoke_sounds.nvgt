@@ -1,0 +1,59 @@
+#include "../client/includes/sounds.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	sound_library lib;
+	lib.scan("../client/sounds/");
+	tlog("logical names discovered: " + lib.size);
+	tlog("");
+
+	tlog("-- variant counts are discovered, not assumed --");
+	check("tiles/carpet has 8", lib.variant_count("tiles/carpet") == 8, "got " + lib.variant_count("tiles/carpet"));
+	check("tiles/cement has 5", lib.variant_count("tiles/cement") == 5, "got " + lib.variant_count("tiles/cement"));
+	check("tiles/dirt has 5", lib.variant_count("tiles/dirt") == 5, "got " + lib.variant_count("tiles/dirt"));
+	tlog("");
+
+	tlog("-- digits-only matching, not prefix globbing --");
+	// Walls are the exception to variant grouping: every file is its own
+	// material, so metal2 is a different wall from metal, not a second take.
+	check("walls/metal is one wall", lib.variant_count("walls/metal") == 1, "got " + lib.variant_count("walls/metal"));
+	check("walls/metal14 is another", lib.variant_count("walls/metal14") == 1, "got " + lib.variant_count("walls/metal14"));
+	check("walls/metal_box is separate (1)", lib.variant_count("walls/metal_box") == 1, "got " + lib.variant_count("walls/metal_box"));
+	check("walls/wood and walls/wood2 are two walls", lib.variant_count("walls/wood") == 1 and lib.variant_count("walls/wood2") == 1);
+	check("walls/wooden_gate separate (1)", lib.variant_count("walls/wooden_gate") == 1, "got " + lib.variant_count("walls/wooden_gate"));
+	check("walls/wood_and_metal separate (1)", lib.variant_count("walls/wood_and_metal") == 1, "got " + lib.variant_count("walls/wood_and_metal"));
+	check("walls/door3 is its own door", lib.variant_count("walls/door3") == 1, "got " + lib.variant_count("walls/door3"));
+	check("walls/door_crash separate (1)", lib.variant_count("walls/door_crash") == 1, "got " + lib.variant_count("walls/door_crash"));
+	check("ambiences/cave has 2", lib.variant_count("ambiences/cave") == 2, "got " + lib.variant_count("ambiences/cave"));
+	check("ambiences/cavern separate (1)", lib.variant_count("ambiences/cavern") == 1, "got " + lib.variant_count("ambiences/cavern"));
+	tlog("");
+
+	tlog("-- land/fall are named, not step variants --");
+	check("tiles/carpet/land exists", lib.variant_count("tiles/carpet/land") == 1);
+	check("tiles/carpet/fall exists", lib.variant_count("tiles/carpet/fall") == 1);
+	tlog("");
+
+	tlog("-- no immediate repeats --");
+	string prev = "";
+	int repeats = 0;
+	for (uint i = 0; i < 200; i++) {
+		string s = lib.resolve("tiles/carpet");
+		if (s == prev) repeats++;
+		prev = s;
+	}
+	check("200 carpet steps, 0 back-to-back repeats", repeats == 0, "got " + repeats);
+	tlog("");
+
+	tlog("-- missing set returns empty, not silence-by-accident --");
+	check("unknown name resolves empty", lib.resolve("tiles/lava") == "");
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

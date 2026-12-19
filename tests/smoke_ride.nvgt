@@ -1,0 +1,394 @@
+// Riding is a server-side activity: the bike in your hand becomes the thing
+// under you, the server ticks it against the world, and a hard crash puts you
+// on the ground and the bike beside you.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37512;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+/* Pump until the server has advanced n ticks.
+ *
+ * Riding is physics, and physics is ticks: how many iterations a tick takes
+ * depends on the machine and the moment. A first version counted iterations
+ * and failed whenever wait(5) stretched to twelve milliseconds, because the
+ * bike coasted down between pedals.
+ */
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);   // let the last state packet arrive
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle) >= 0) return true;
+	return false;
+}
+// Pedal once and let the cooldown pass, in ticks: a pedal inside the
+// cooldown is silently dropped, and a long gap coasts the speed away.
+void pedal(session@ a) { a.ride(true, false, false, false); pump_ticks(@a, 24); }
+
+// rotation.nvgt is the client's, and this test only talks to the server.
+// How far apart two places are, in whole units, as the world measures it.
+int flat_distance(int ax, int ay, int bx, int by) {
+	return distance_between(ax, ay, bx, by);
+}
+
+void main() {
+	string acct = "../server/players/rider.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	stored_account fixture;
+	string salt=string_base64_encode(random_bytes(16));
+	validation made=srv.accounts.register("rider","r@e.com",salt,string_hash_sha256(salt+"Hunter2!x"),1990,1,1,fixture);
+	fixture.rank="developer";
+	check("operator fixture saved explicitly",made.ok and srv.accounts.save(fixture));
+	a.sign_in("127.0.0.1",PORT,"rider","Hunter2!x");
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	// The starting tile now faces the physical crafting book, not an empty fixture space.
+	srv.teleport("rider", 40, 16, 0.0);
+	pump(@a, 10);
+	tlog("");
+
+	tlog("== GETTING ON ==");
+	a.notices.resize(0);
+	a.mount();
+	pump(@a);
+	check("nothing to ride with empty hands", any_notice(@a, "not holding anything you can ride"), last_notice(@a));
+	// Picking up puts it in the bag now, so it takes a second step to get it
+	// into a hand -- which is where mounting looks.
+	srv.drop_in_front("rider", "mug");
+	a.pick_up(0); pump(@a, 12);
+	a.use_hand(0, "mug"); pump(@a, 12);
+	a.notices.resize(0);
+	a.mount(0); pump(@a);
+	check("a mug is not a bike", any_notice(@a, "cannot ride"), last_notice(@a));
+	a.use_hand(0, ""); pump(@a, 12);            // mug away
+	srv.drop_in_front("rider", "bike");
+	a.pick_up(0); pump(@a, 12);
+	// Straight into a hand: a bicycle never enters a bag.
+	check("the bike went to a hand, not the bag", a.carrying.find("bike") < 0,
+		a.carrying);
+	check("bike in the left hand", a.left_hand == "bike", a.left_hand);
+	a.notices.resize(0);
+	srv.teleport("rider", 40, 16, 0.0);         // open ground, facing north
+	pump(@a, 6);
+	a.mount(0); pump(@a);
+	check("standing, you are told to sit first", any_notice(@a, "sit down first") and !a.riding, last_notice(@a));
+	a.notices.resize(0);
+	a.sit(); pump(@a);
+	check("you sit", a.sitting, last_notice(@a));
+	a.mount(0); pump(@a);
+	check("seated, space gets on the bike in your hand", a.riding);
+	check("and you are no longer sitting", !a.sitting);
+	check("the hand is free again", a.left_hand.empty(), a.left_hand);
+	check("told how to ride", any_notice(@a, "up pedals"), last_notice(@a));
+	tlog("");
+
+	tlog("-- the radar knows what is ahead --");
+	/* The client never works this out for itself: it holds no copy of the
+	 * map's walls, so the distance rides along with the rest of the ride
+	 * state. Out on the open ground there is nothing to warn about.
+	 */
+	double was_x = a.x, was_y = a.y;
+	pump_ticks(@a, 8);
+	check("open ground ahead is nothing to report", a.bike_clear == -1.0, "" + a.bike_clear);
+	/* Into the bedroom, still pointed north, with the closed bedroom door ten
+	 * tiles off -- five metres, as it was, counted the way the world counts.
+	 */
+	srv.teleport("rider", 4, 2);
+	pump_ticks(@a, 8);
+	check("a wall ahead is reported", a.bike_clear > 0 and a.bike_clear <= RADAR_RANGE,
+		"" + a.bike_clear);
+	check("at about the distance to it", a.bike_clear > 4 and a.bike_clear < 6,
+		"" + a.bike_clear);
+	srv.teleport("rider", was_x, was_y);
+	pump_ticks(@a, 8);
+	tlog("");
+
+	tlog("== PEDALLING ==");
+	double start_y = a.y;
+	a.move(1.0, 0.0, false); pump(@a, 20);
+	check("walking is refused from the saddle", a.y == start_y, "" + a.y);
+	a.bike_events = 0;
+	pedal(@a);
+	check("a pedal is heard", (a.bike_events & VEHICLE_EVENT_DRIVE) != 0, "" + a.bike_events);
+	check("and we are moving", a.bike_speed > 0.0, "" + a.bike_speed);
+	check("northward", a.y > start_y, start_y + " -> " + a.y);
+	pedal(@a); pedal(@a);
+	double fast = a.bike_speed;
+	check("more pedals, more speed", fast > 3.0, "" + fast);
+	tlog("");
+
+	tlog("-- braking --");
+	a.bike_events = 0;
+	a.ride(false, true, false, false);
+	pump_ticks(@a, 8);
+	check("the brake is heard", (a.bike_events & VEHICLE_EVENT_BRAKE) != 0, "" + a.bike_events);
+	a.ride(false, true, false, false);
+	pump_ticks(@a, 90);
+	check("and stops the bike", a.bike_speed < 0.1, "" + a.bike_speed);
+	a.ride(false, false, false, false);
+	tlog("");
+
+	tlog("-- steering, even stopped --");
+	a.ride(false, false, false, true);
+	pump_ticks(@a, 25);
+	a.ride(false, false, false, false);
+	pump_ticks(@a, 25);
+	check("facing changed", a.facing != 0.0, "" + a.facing);
+	check("and settled on a walking heading", nearest_multiple(a.facing, 45.0) == a.facing, "" + a.facing);
+	tlog("");
+
+	tlog("== GETTING OFF ==");
+	a.notices.resize(0);
+	a.dismount(); pump(@a);
+	check("off the bike", !a.riding);
+	check("the bike is back in a hand", a.left_hand == "bike" or a.right_hand == "bike",
+		"[" + a.left_hand + "] [" + a.right_hand + "]");
+	// On foot there is no radar, so it must not be left reading the last wall
+	// the bike saw.
+	check("and the radar is quiet", a.bike_clear == -1.0, "" + a.bike_clear);
+	tlog("");
+
+	tlog("== A SLOW CRASH ==");
+	// Facing the south wall of the house from three tiles off: one pedal,
+	// 2 m/s, hits it well under the throw speed. The wall is at y -1.
+	srv.teleport("rider", 4, -4, 0.0);
+	pump(@a, 6);
+	a.sit(); pump(@a); a.mount(); pump(@a);
+	check("riding again", a.riding);
+	a.bike_events = 0; a.notices.resize(0);
+	pedal(@a); pump_ticks(@a, 60);
+	check("the wall is a crash", (a.bike_events & VEHICLE_EVENT_CRASH) != 0, "" + a.bike_events);
+	check("but you stay on", a.riding);
+	check("stopped at the wall", a.y < -1, "" + a.y);
+	tlog("");
+
+	tlog("== A FAST CRASH ==");
+	a.dismount(); pump(@a);
+	// Nineteen metres of run-up at the same wall -- thirty-eight tiles; five
+	// pedals get past the throw speed before it arrives.
+	srv.teleport("rider", 4, -38, 0.0);
+	pump(@a, 6);
+	a.sit(); pump(@a); a.mount(); pump(@a);
+	a.bike_events = 0; a.notices.resize(0);
+	for (uint i = 0; i < 5; i++) pedal(@a);
+	check("fast enough to be thrown", a.bike_speed >= BIKE_THROW_SPEED or !a.riding, "" + a.bike_speed);
+	pump_ticks(@a, 150);
+	check("thrown off", (a.bike_events & VEHICLE_EVENT_THROWN) != 0, "" + a.bike_events);
+	check("no longer riding", !a.riding);
+	check("told what happened", any_notice(@a, "come off"), last_notice(@a));
+	world_item@ fallen = srv.items.nearest_within(a.x, a.y, a.z, 8);
+	check("the bike is on the ground beside you", @fallen != null and fallen.kind == "bike");
+	check("hands still empty", a.left_hand.empty() and a.right_hand.empty());
+	check("and it hurt", a.health < HEALTH_MAX, "" + a.health);
+	check("hard crash can fracture ribs", a.ribs_fractured and any_notice(@a, "ribs are fractured"));
+	tlog("");
+
+	tlog("-- down, then up --");
+	int down_x = a.x, down_y = a.y;
+	a.notices.resize(0);
+	a.move(-1.0, 0.0, false); pump(@a, 20);
+	check("cannot walk while down", a.x == down_x and a.y == down_y);
+	check("and told why, once", any_notice(@a, "on the ground"), last_notice(@a));
+	pump_ticks(@a, 260);                    // past the longest down time
+	check("you get up", any_notice(@a, "get up"), last_notice(@a));
+	a.move(-1.0, 0.0, false); pump(@a, 20);
+	check("and can walk again", a.y != down_y, down_y + " -> " + a.y);
+	// The rider lands offset from the bike; walk back to it.
+	if (@fallen == null) { srv.shutdown(); tlog(failures + " FAILURES"); tlog_close(); return; }
+	srv.teleport("rider", fallen.x, fallen.y); pump(@a, 6);
+	a.pick_up(0); pump(@a, 12);
+	check("the bike can be picked up again, into a hand", a.left_hand == "bike",
+		"[" + a.left_hand + "] " + a.carrying);
+	check("and still never into the bag", a.carrying.find("bike") < 0, a.carrying);
+	tlog("");
+
+	tlog("== A BICYCLE NEVER ENTERS A BAG, BY ANY ROUTE ==");
+	/* It is a thing in the world for the whole of its life. Every way something
+	 * normally reaches the bag is tried here, because "never" is only worth
+	 * asserting if it is asserted against all of them.
+	 */
+	srv.teleport("rider", 52, 52, 0.0);
+	pump(@a, 12);
+	a.use_hand(0, ""); pump(@a, 12);
+	a.use_hand(1, ""); pump(@a, 12);
+
+	// 1. Picking one up off the ground. Clear whatever is already lying about
+	// first: two bicycles on one tile is a test about tidying up, not about
+	// bags.
+	{
+		world_item@[]@ litter = srv.items.within(52, 52, 0, 16);
+		for (uint i = 0; i < litter.length(); i++) srv.items.remove(litter[i].id);
+	}
+	srv.drop_in_front("rider", "bike");
+	a.pick_up(0); pump(@a, 20);
+	check("picked up: in a hand, not the bag",
+		a.left_hand == "bike" and a.carrying.find("bike") < 0,
+		"[" + a.left_hand + "] " + a.carrying);
+
+	// 2. A double tap on the hand key, which is how anything is put away.
+	a.use_hand(0, ""); pump(@a, 20);
+	check("set down: still not in the bag", a.carrying.find("bike") < 0, a.carrying);
+	check("and standing in the world again",
+		@srv.items.nearest_within(52, 52, 0, 8) != null, "gone");
+
+	// 3. Riding empties both hands; getting off with them full sets it down.
+	a.pick_up(0); pump(@a, 20);                       // bike back in a hand
+	a.sit(); pump(@a, 12);
+	a.mount(0); pump(@a, 20);
+	check("riding, and both hands empty", a.riding and a.hands_empty,
+		"[" + a.left_hand + "][" + a.right_hand + "] riding=" + a.riding);
+	// Fill both hands while riding, so getting off has nowhere to put it.
+	srv.give("rider", "mug", 1);
+	srv.give("rider", "stone", 1);
+	a.ask_inventory(); pump(@a, 20);
+	a.use_hand(0, "mug"); pump(@a, 20);
+	a.use_hand(1, "stone"); pump(@a, 20);
+	a.dismount(); pump(@a, 20);
+	check("got off with no hand free: set down, never bagged",
+		a.carrying.find("bike") < 0, a.carrying);
+
+	// 4. And staff cannot conjure one into somebody's pocket either.
+	a.notices.resize(0);
+	a.say_to_world("/give bike");
+	pump(@a, 20);
+	check("staff give refuses it, and says why", any_notice(@a, "too big for a bag"),
+		last_notice(@a));
+	check("still nothing in the bag", a.carrying.find("bike") < 0, a.carrying);
+	tlog("");
+
+	tlog("== COMING OFF ONE THAT IS STILL MOVING ==");
+	/* Stepping off a moving bicycle is not refused. You leave carrying the
+	 * speed you had and the ground takes it back off you over a distance, and
+	 * the bicycle goes on without you.
+	 *
+	 * The distances are checked against the physics rather than against a
+	 * remembered number: a body sheds speed at about 0.6 g on dry asphalt and a
+	 * two-wheeler on its side at about 0.5, so v squared over 2a is how far
+	 * each of them should travel, and the bike should outrun the rider.
+	 */
+	srv.teleport("rider", 40, 8, 0.0);
+	pump(@a, 20);
+	a.use_hand(0, ""); pump(@a, 20);
+	a.use_hand(1, ""); pump(@a, 20);
+	{
+		world_item@[]@ litter = srv.items.within(20.0, 4.0, 0.0, 10.0);
+		for (uint i = 0; i < litter.length(); i++) srv.items.remove(litter[i].id);
+	}
+	srv.drop_in_front("rider", "bike");
+	a.pick_up(0); pump(@a, 20);
+	a.sit(); pump(@a, 12);
+	a.mount(0); pump(@a, 20);
+	check("on the bike again", a.riding, "riding=" + a.riding);
+
+	// Up to a decent speed, then step off it.
+	for (uint i = 0; i < 6; i++) { a.ride(true, false, false, false); pump_ticks(@a, 22); }
+	double came_off_at = a.bike_speed;
+	int from_x = a.x, from_y = a.y;
+	check("moving when we let go", came_off_at > 3.0, "" + came_off_at);
+	a.notices.resize(0);
+	a.dismount();
+	pump(@a, 20);
+	check("stepping off at speed does not simply stop you", !a.riding and a.health < HEALTH_MAX,
+		"riding=" + a.riding + " health=" + a.health);
+
+	// Let both of them come to rest.
+	pump_ticks(@a, 240);
+	int slid = flat_distance(from_x, from_y, a.x, a.y);
+	world_item@ bike = null;
+	world_item@[]@ around = srv.items.within(from_x, from_y, 0, 400);
+	for (uint i = 0; i < around.length(); i++)
+		if (around[i].kind == "bike") @bike = @around[i];
+	check("the bicycle is a thing in the world again", @bike != null, "(gone)");
+	int rolled = @bike == null ? 0
+		: flat_distance(from_x, from_y, bike.x, bike.y);
+
+	/* v squared over 2a, with room either side for the tick grid.
+	 *
+	 * The prediction is in metres because friction is; what was measured is in
+	 * whole units because the world is. So the prediction is converted, rather
+	 * than the measurement -- a distance the world actually travelled should
+	 * not be turned back into a fraction to be checked.
+	 */
+	int expect_slide = to_units((came_off_at * came_off_at) / (2.0 * body_slide_decay()));
+	int expect_roll = to_units((came_off_at * came_off_at) / (2.0 * bike_slide_decay()));
+	check("you slid about as far as friction says you should",
+		slid > expect_slide * 0.5 and slid < expect_slide * 1.6,
+		slid + " units, physics says about " + expect_slide);
+	check("the bike went further, because it slides more easily",
+		rolled > slid, rolled + " vs " + slid);
+	check("and about as far as its own friction says",
+		rolled > expect_roll * 0.5 and rolled < expect_roll * 1.6,
+		rolled + " units, physics says about " + expect_roll);
+	check("both of them have stopped", a.bike_speed <= 0.05
+		and (@bike == null or bike.roll_speed <= 0.0),
+		"rider " + a.bike_speed + ", bike "
+		+ (@bike == null ? 0.0 : bike.roll_speed));
+	check("and it never went into the bag", a.carrying.find("bike") < 0, a.carrying);
+
+	// Down until it is over, then up again.
+	pump_ticks(@a, 200);
+	a.notices.resize(0);
+	a.move(1.0, 0.0, false); pump_ticks(@a, 30);
+	check("and you can walk once you are up", a.y != from_y or a.x != from_x,
+		"never moved after getting up");
+	tlog("");
+
+	tlog("== SITTING ==");
+	a.use_hand(0, ""); pump(@a, 12);            // bike set down, hands free
+	srv.teleport("rider", 40, 16, 0.0);
+	pump(@a, 6);
+	a.sit(); pump(@a);
+	double sy = a.y;
+	a.move(1.0, 0.0, false); pump(@a, 20);
+	check("no walking while seated", a.y == sy and a.sitting, "" + a.y);
+	a.notices.resize(0);
+	a.jump(0.0, 0.0, false); pump(@a, 30);
+	check("no jumping while seated", any_notice(@a, "stand up first") and a.z == 0, last_notice(@a));
+	a.notices.resize(0);
+	a.sit(); pump(@a);
+	check("s again stands you up", !a.sitting, last_notice(@a));
+	tlog("");
+
+	tlog("== DRAGGING ==");
+	a.notices.resize(0);
+	a.drag(); pump(@a);
+	check("nothing in front of you, nothing to drag", any_notice(@a, "nothing in front of you"), last_notice(@a));
+	srv.drop_in_front("rider", "box");
+	srv.items.drop("mug", a.x + 1.5, a.y, a.z, 1);   // near, but not under you
+	a.notices.resize(0);
+	a.drag(); pump(@a);
+	check("you take hold of what you face", any_notice(@a, "take hold of box"), last_notice(@a));
+	check("the state says so", a.dragging == "box", a.dragging);
+	double bx = a.x, by = a.y;
+	a.move(1.0, 0.0, false); pump(@a, 50);
+	a.move(1.0, 0.0, false); pump(@a, 50);
+	world_item@ box = srv.items.nearest_within(bx, by + STEP_LENGTH, 0.0, 0.1);
+	check("the box follows one step behind", @box != null and box.kind == "box",
+		@box == null ? "not there" : box.kind);
+	check("the mug stayed put", @srv.items.nearest_within(bx + 1.5, by, 0.0, 0.1) != null);
+	a.notices.resize(0);
+	a.drag(); pump(@a);
+	check("and you let go", any_notice(@a, "let go") and a.dragging.empty(), last_notice(@a));
+	tlog("");
+
+	a.leave(); srv.shutdown();
+	if (file_exists(acct)) file_delete(acct);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

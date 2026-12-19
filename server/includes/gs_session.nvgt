@@ -1,0 +1,391 @@
+/* gs_session.nvgt - who is connected, and proving who they are.
+ *
+ * hello -> challenge -> auth, registration, admission into the world, and
+ * what happens when a peer drops. Also the bootstrap admin list, because
+ * rank is decided at admission. Part of game_server; see game_server.nvgt.
+ */
+
+string read_motd() {
+	string path = server_file("motd.txt");
+	if (path.empty()) return "";
+	file f;
+	if (!f.open(path, "rb")) return "";
+	string text = f.read();
+	f.close();
+	return text;
+}
+
+// Collapse to prose: the file is hand-edited, so its blank lines and hard
+// wrapping become nothing and mid-sentence pauses when read aloud.
+string motd_for_speech(const string&in raw) {
+	string spoken, word;
+	for (uint i = 0; i < raw.length(); i++) {
+		string c = raw.substr(i, 1);
+		if (c < " ") {
+			if (!word.empty()) {
+				if (!spoken.empty()) spoken += " ";
+				spoken += word;
+				word = "";
+			}
+			continue;
+		}
+		word += c;
+	}
+	if (!word.empty()) {
+		if (!spoken.empty()) spoken += " ";
+		spoken += word;
+	}
+	return spoken;
+}
+
+mixin class gs_session {
+	private void load_bootstrap_admins() {
+		string path = server_file("admins.txt");
+		file f;
+		if (!path.empty() and f.open(path, "rb")) {
+			string raw = f.read();
+			f.close();
+			/* One name per line; a hash starts a comment that runs to the end of
+			 * that line.
+			 *
+			 * Comments are tracked to the line, not the word. Skipping only words
+			 * that begin with a hash would have made every other word of a comment
+			 * an admin name -- so anyone who registered "line" would have been
+			 * staff. No newline literal is used here: one has been mangled by
+			 * tooling three times, and control characters are what ends a line
+			 * anyway.
+			 */
+			string word;
+			bool in_comment = false;
+			for (uint i = 0; i <= raw.length(); i++) {
+				bool at_end = i == raw.length();
+				string ch = at_end ? "" : raw.substr(i, 1);
+				bool ends_line = at_end or ch < " ";
+				bool separates = ends_line or ch == " " or ch == "	";
+				if (separates) {
+					if (!in_comment and !word.empty())
+						bootstrap_admins.insert_last(word.lower());
+					word = "";
+					if (ends_line) in_comment = false;
+					continue;
+				}
+				if (in_comment) continue;
+				if (ch == "#" and word.empty()) { in_comment = true; continue; }
+				word += ch;
+			}
+			if (bootstrap_admins.length() > 0)
+				log(bootstrap_admins.length() + " bootstrap admin(s) configured");
+		}
+	}
+
+	bool is_bootstrap_admin(const string&in name) {
+		return bootstrap_admins.find(name.lower()) >= 0;
+	}
+
+	// Beside motd.txt, wherever that turned out to be.
+	private string players_dir() {
+		string motd = server_file("motd.txt");
+		return motd.empty() ? "../server/players/" : motd.substr(0, motd.length() - 8) + "players/";
+	}
+
+	private void on_connect(uint64 peer_id) {
+		connected_player p;
+		p.peer_id = peer_id;
+		p.connected_tick = clock.tick_count;
+		players.insert_last(@p);
+		log("peer " + peer_id + " connected");
+	}
+
+	/* Drop peers that connected and never proved who they are.
+	 *
+	 * Taken from Vengeance of the Mocking Jay's server, whose run loop sweeps
+	 * an `unauth_peers` deadline map for exactly this: without it a peer that
+	 * opens a socket and then says nothing holds one of the host's connection
+	 * slots for ever, and it costs one packet to do. Thirty seconds is far
+	 * longer than a handshake, which is three messages with no human in the
+	 * middle -- the password is typed before the socket is opened.
+	 */
+	private void drop_silent_peers() {
+		for (int i = int(players.length()) - 1; i >= 0; i--) {
+			connected_player@ p = players[uint(i)];
+			if (p.playing) continue;
+			if (clock.tick_count - p.connected_tick < AUTH_TIMEOUT_TICKS) continue;
+			log("peer " + p.peer_id + " never signed in; dropping");
+			net.disconnect_peer(p.peer_id);
+			players.remove_at(uint(i));
+		}
+	}
+
+	/* Write a player's world back onto their account.
+	 *
+	 * Shared by signing out and by the server stopping, so neither can save
+	 * less than the other. It has to be shared: the disconnect handler was the
+	 * only thing that ever saved a character, and network::destroy() tears the
+	 * socket down without dispatching disconnect events back to us -- so a
+	 * server stopped rather than emptied wrote nobody out.
+	 */
+	bool persist(connected_player@ p) {
+		if (!p.playing) return false;
+		// Remember where they stood, so signing back in resumes.
+		p.account.x = p.x; p.account.y = p.y;
+		p.account.z = p.z; p.account.facing = p.facing;
+		p.account.inventory = p.carrying.serialise();
+		p.account.hands_data = save_hands(p);
+		if (@p.activity!=null) p.account.activity_data=save_activity_record(p.activity);
+		if (@p.journal!=null) p.account.work_data=write_work_journal(p.journal);
+		if (@p.care!=null) p.account.care_data=write_care_record(p.care);
+		p.account.npc_memory_data=p.npc_memories.serialise();
+		if(!p.landmarks_unreadable)p.account.landmark_data=save_landmark_record(p);
+		if(@p.social!=null)p.account.social_data=write_social(p.social);
+		p.account.money = p.money;
+		p.account.job = p.job_npc + "," + p.job_resource + "," + p.job_count + "," + p.job_pay;
+		p.account.health = p.health;
+		p.account.bone_ticks = p.leg_broken and p.bone_mend_at > clock.tick_count
+			? int(p.bone_mend_at - clock.tick_count) : 0;
+		p.account.arm_ticks = mend_remaining(p.arm_mend_at);
+		p.account.rib_ticks = mend_remaining(p.rib_mend_at);
+		p.account.skull_ticks = mend_remaining(p.skull_mend_at);
+		p.account.thirst = p.thirst;
+		p.account.hunger = p.hunger;
+		p.account.dirtiness = p.dirtiness;
+		p.account.wetness = p.wetness;
+		string old_pet_data = p.account.pet_data;
+		p.account.pet_data = pet_save(pet_for(p.name));
+		if (accounts.save(p.account)) return true;
+		p.account.pet_data = old_pet_data;
+		return false;
+	}
+
+	// Mark a player as needing save at the end of this tick.
+	// Non-blocking: the action handler sets a flag and moves on.
+	void mark_dirty(connected_player@ p) {
+		p.needs_save = true;
+	}
+
+	// Write all changed players to disk. Called once per tick from poll().
+	private void flush_dirty() {
+		for (uint i = 0; i < players.length(); i++) {
+			if (!players[i].needs_save) continue;
+			players[i].needs_save = false;
+			try { persist(players[i]); }
+			catch { log("could not save " + players[i].name + ": " + last_exception_call_stack); }
+		}
+	}
+
+	// Everyone still in the world, written out. Called when the server stops.
+	/* Every player, one at a time, and one bad one does not stop the rest.
+	 *
+	 * The reference server learned this the hard way: a single account with an
+	 * unwritable directory aborted the whole save, so every player after it in
+	 * the list went unsaved -- every minute, silently.
+	 */
+	void persist_all() {
+		for (uint i = 0; i < players.length(); i++) {
+			try { persist(players[i]); }
+			// last_exception_call_stack is the only exception detail NVGT
+			// registers; its first line is where it happened.
+			catch { log("could not save " + players[i].name + ": " + last_exception_call_stack); }
+		}
+	}
+
+	private void on_disconnect(uint64 peer_id) {
+		for (uint i = 0; i < players.length(); i++) {
+			if (players[i].peer_id != peer_id) continue;
+			connected_player@ p = players[i];
+			if (p.playing) {
+				settle_departing_flights(p);
+				// A bike is left where they got off it; it was never in a hand.
+				put_down_vehicle(p);
+				release_npc_patient(p,true);
+				let_go(p);
+				pet_owner_left(p);
+				persist(p);
+				items.clear_held_container(p.peer_id, 0);
+				items.clear_held_container(p.peer_id, 1);
+				json_object n;
+				n.set("action", ACT_NOTICE);
+				n.set("text", p.account.display_name + " has left.");
+				/* Heard as well as said, so a room emptying is something you
+				 * notice while you are busy. The reference does the same and
+				 * it is the right call: who is around is the sort of thing you
+				 * want in the background rather than read out at you.
+				 */
+				n.set("sound", "ui/offline");
+				string msg = n.stringify();
+				players.remove_at(i);
+				if(player_count==0)flush_weather_clock();
+				broadcast(msg, CH_EVENT);
+				log(p.name + " left (" + player_count + " online)");
+				return;
+			}
+			players.remove_at(i);
+			return;
+		}
+	}
+
+	private void deny(uint64 peer_id, const string&in reason) {
+		json_object j;
+		j.set("action", ACT_DENIED);
+		j.set("reason", reason);
+		send_to(peer_id, j.stringify());
+	}
+
+	private void do_hello(connected_player@ p, json_object@ j) {
+		string name = field_string(j, "name");
+		p.pending_name = name;
+		p.nonce = string_base64_encode(random_bytes(24));
+		p.state = PEER_CHALLENGED;
+		json_object c;
+		c.set("action", ACT_CHALLENGE);
+		c.set("nonce", p.nonce);
+		// Unknown names get a stable derived salt, so a prober cannot tell a
+		// real account from an imaginary one by watching this reply.
+		c.set("salt", accounts.challenge_salt(name));
+		send_to(p.peer_id, c.stringify());
+	}
+
+	/* Is there an account by this name? Asked before creating one, so the
+	 * form can say "taken" instead of the whole registration failing. Names
+	 * are public in the world anyway -- you hear them arrive -- so this hides
+	 * nothing the challenge path is careful to hide.
+	 */
+	private void do_exists(connected_player@ p, json_object@ j) {
+		string name = field_string(j, "name");
+		stored_account probe;
+		json_object r;
+		r.set("action", ACT_EXISTS_REPLY);
+		r.set("name", name);
+		r.set("exists", accounts.load(name, probe));
+		send_to(p.peer_id, r.stringify());
+	}
+
+	private void do_register(connected_player@ p, json_object@ j) {
+		if (is_bootstrap_admin(field_string(j,"name"))) { deny(p.peer_id,"That name cannot be registered."); return; }
+		stored_account made;
+		validation v = accounts.register(
+			field_string(j, "name"), field_string(j, "email"),
+			field_string(j, "salt"), field_string(j, "hash"),
+			field_int(j, "birth_year"), field_int(j, "birth_month"),
+			field_int(j, "birth_day"), made);
+		if (!v.ok) { deny(p.peer_id, v.problem); return; }
+		/* A new player starts where the map says, not where a struct default
+		 * says.
+		 *
+		 * stored_account defaults its position to 2, 1 -- a sensible guess
+		 * once, and a lie ever since, because the map has a `spawn` statement
+		 * and it was only ever read by blacking out. So moving the spawn in
+		 * the map file moved where you woke up after passing out and not where
+		 * you began, and a first step could land you in whatever had been
+		 * built over the old corner since.
+		 */
+		made.x = spawn_x; made.y = spawn_y; made.z = spawn_z;
+		made.facing = spawn_facing;
+		accounts.save(made);
+		log("registered " + made.name);
+		admit(p, made);
+	}
+
+	private void do_auth(connected_player@ p, json_object@ j) {
+		if (p.state != PEER_CHALLENGED) { deny(p.peer_id, "Say hello first."); return; }
+		stored_account acc;
+		if (!accounts.verify(p.pending_name, p.nonce, field_string(j, "proof"), acc)) {
+			// Failed sign-ins are logged: a run of them against one name is the
+			// shape of somebody guessing.
+			log("AUTH failed for [" + p.pending_name + "] from peer " + p.peer_id);
+			// One message for both wrong-name and wrong-password, so this
+			// cannot be used to find out who has an account.
+			deny(p.peer_id, "That name and password do not match.");
+			p.state = PEER_NEW;
+			return;
+		}
+		if (@find_name(acc.name) != null) {
+			deny(p.peer_id, "That account is already signed in.");
+			return;
+		}
+		admit(p, acc);
+	}
+
+	private void admit(connected_player@ p, const stored_account&in acc) {
+		p.account = acc;
+		p.state = PEER_PLAYING;
+		// A new one each sign-in, so a room full of people is a room full of
+		// distinguishable beacons.
+		p.beacon_pitch = BEACON_PITCH_MIDDLE
+			+ random(-BEACON_PITCH_SPREAD, BEACON_PITCH_SPREAD);
+		p.kind = "player";
+		p.display_name = acc.display_name;
+		p.x = acc.x; p.y = acc.y; p.z = acc.z; p.facing = acc.facing;
+		p.airborne = false;
+		p.carrying.deserialise(acc.inventory);
+		restore_hands(p, acc.hands_data);
+		@p.activity=read_activity_record(acc.activity_data);
+		@p.journal=read_work_journal(acc.work_data);
+		@p.care=read_care_record(acc.care_data);
+		p.npc_memories.load(acc.npc_memory_data);
+		p.landmarks_unreadable=!restore_landmarks(p,acc.landmark_data);
+		@p.social=read_social(acc.social_data);
+		if (p.channel.empty()) p.channel = DEFAULT_CHANNEL;
+		p.money = acc.money;
+		p.health = acc.health <= 0 ? RESPAWN_HEALTH : (acc.health > HEALTH_MAX ? HEALTH_MAX : acc.health);
+		p.bone_mend_at = acc.bone_ticks > 0 ? clock.tick_count + uint64(acc.bone_ticks) : 0;
+		p.arm_mend_at = acc.arm_ticks > 0 ? clock.tick_count + uint64(acc.arm_ticks) : 0;
+		p.rib_mend_at = acc.rib_ticks > 0 ? clock.tick_count + uint64(acc.rib_ticks) : 0;
+		p.skull_mend_at = acc.skull_ticks > 0 ? clock.tick_count + uint64(acc.skull_ticks) : 0;
+		p.thirst = acc.thirst;
+		p.hunger = acc.hunger;
+		p.dirtiness = acc.dirtiness;
+		p.wetness = acc.wetness;
+		string[]@ jf = acc.job.split(",");
+		if (jf.length() >= 4 and !jf[0].empty()) {
+			p.job_npc = jf[0]; p.job_resource = jf[1];
+			p.job_count = parse_int(jf[2]); p.job_pay = parse_int(jf[3]);
+		}
+
+		json_object j;
+		j.set("action", ACT_JOINED);
+		j.set("motd", motd_for_speech(read_motd()));
+		j.set("name", acc.display_name);
+		j.set("x", p.x); j.set("y", p.y); j.set("z", p.z); j.set("facing", p.facing);
+		j.set("surface", weather_surface(p.x,p.y,p.z));
+		j.set("weather_walk",weather_walk_factor(p));
+		j.set("wetness",p.wetness);j.set("shower",showering_at(p));
+		p.last_heal_tick=clock.tick_count;
+		j.set("place", w.describe(p.x, p.y, p.z));
+		j.set("online", int(player_count));
+		j.set("carrying", p.carrying.serialise());
+		j.set("money", p.money);
+		j.set("hands_kg",hands_weight(p));
+		j.set("health", p.health);
+		j.set("leg", p.leg_broken);
+		j.set("ribs", p.rib_mend_at != 0);
+		j.set("disabled_keys",encode_switches(disabled_keys));
+		j.set("disabled_systems",encode_switches(disabled_systems));
+		send_to(p.peer_id, j.stringify());
+		string right=work_supply(p);if(right.empty())right=p.right_hand;
+		if (!p.left_hand.empty() or !right.empty()) {
+			string hands = "Your hands: " + (p.left_hand.empty() ? "left empty" : "left holds " + items.display_of(p.left_hand))
+				+ ", " + (right.empty() ? "right empty" : "right holds " + items.display_of(right)) + ".";
+			send_hands(p, hands);
+		}
+
+		pet_owner_arrived(p);
+		announce_ticket_inbox(p);
+		publish_weather(p);
+		if (feature_on("activities") and @p.activity!=null) reconcile_activity(p);
+
+		// The world's doors, ambiences and music, so the client can hear a
+		// door where it is, play the right room tone, and put the right track
+		// under it all. Sent once, on join, on the reliable channel --
+		// aidocks/05's bulk transfer.
+		send_to(p.peer_id, world_packet(), CH_EVENT);
+		// Any fire already burning, so somebody joining a lit camp hears it.
+		send_fires();
+
+		json_object n;
+		n.set("action", ACT_NOTICE);
+		n.set("text", acc.display_name + " has arrived.");
+		n.set("sound", "ui/online");
+		broadcast(n.stringify(), CH_EVENT, 0, 0, 0, p.peer_id);
+		log(acc.name + " signed in (" + player_count + " online)");
+	}
+}

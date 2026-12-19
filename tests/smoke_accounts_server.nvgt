@@ -1,0 +1,126 @@
+#include "../server/includes/accounts.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+bool write_fixture(const string&in path,const string&in data) {
+	file f;
+	if(!f.open(path,"wb"))return false;
+	uint wrote=f.write(data);f.close();return wrote==data.length();
+}
+
+void main() {
+	account_registry reg;
+	reg.init("0123456789abcdef0123456789abcdef", "../server/players/");
+
+	// Clean slate.
+	string p = reg.path_for("nettest");
+	string[] files={p,p+".bak",p+".tmp",p+".fixture-hold"};
+	for(uint i=0;i<files.length();i++)if(file_exists(files[i]))file_delete(files[i]);
+
+	tlog("-- registering --");
+	string salt = string_base64_encode(random_bytes(16));
+	string hash = string_hash_sha256(salt + "Hunter2!x");
+	stored_account made;
+	validation v = reg.register("nettest", "n@example.com", salt, hash, 1995, 6, 6, made);
+	check("accepted", v.ok, v.problem);
+	check("file written", reg.exists("nettest"));
+	check("name normalised", made.name == "nettest", made.name);
+	check("defaults to normal rank", !made.is_admin);
+	tlog("");
+
+	tlog("-- the file gives nothing away --");
+	file f; f.open(p, "rb");
+	string raw = f.read(); f.close();
+	check("no email in the file", raw.find("n@example.com") < 0);
+	check("no name in the file", raw.find("nettest") < 0);
+	check("no hash in the file", raw.find(hash) < 0);
+	tlog("");
+
+	tlog("-- duplicate and invalid registrations --");
+	stored_account dupe;
+	check("same name refused", !reg.register("nettest", "x@y.com", salt, hash, 1995, 6, 6, dupe).ok);
+	check("bad name refused", !reg.register("../../etc", "x@y.com", salt, hash, 1995, 6, 6, dupe).ok);
+	check("bad email refused", !reg.register("nettest2", "nope", salt, hash, 1995, 6, 6, dupe).ok);
+	check("underage refused", !reg.register("nettest3", "x@y.com", salt, hash, 2025, 1, 1, dupe).ok);
+	tlog("");
+
+	tlog("-- challenge and response --");
+	string nonce = string_base64_encode(random_bytes(16));
+	string got_salt = reg.challenge_salt("nettest");
+	check("challenge returns the stored salt", got_salt == salt);
+	string proof = reg.expected_proof(string_hash_sha256(got_salt + "Hunter2!x"), nonce);
+	stored_account signed_in;
+	check("correct proof verifies", reg.verify("nettest", nonce, proof, signed_in));
+	check("brought the account back", signed_in.email == "n@example.com", signed_in.email);
+	tlog("");
+
+	tlog("-- a captured proof cannot be replayed --");
+	string other_nonce = string_base64_encode(random_bytes(16));
+	check("same proof against a new nonce fails",
+		!reg.verify("nettest", other_nonce, proof, signed_in));
+	tlog("");
+
+	tlog("-- wrong password --");
+	string bad = reg.expected_proof(string_hash_sha256(got_salt + "WrongPass1!"), nonce);
+	check("wrong proof refused", !reg.verify("nettest", nonce, bad, signed_in));
+	tlog("");
+
+	tlog("-- unknown accounts are not distinguishable --");
+	string s1 = reg.challenge_salt("doesnotexist");
+	string s2 = reg.challenge_salt("doesnotexist");
+	check("unknown name still gets a salt", !s1.empty());
+	check("and the same one each time", s1 == s2);
+	check("which is not a real account's salt", s1 != salt);
+	check("verify still fails for it", !reg.verify("doesnotexist", nonce, proof, signed_in));
+	tlog("");
+
+	tlog("-- position persists across sessions --");
+	made.x = 12.5; made.y = 7.25; made.facing = 135.0;
+	check("saved with a position", reg.save(made));
+	stored_account back;
+	reg.load("nettest", back);
+	check("position came back", back.x == 12.5 and back.y == 7.25 and back.facing == 135.0,
+		back.x + "," + back.y + " facing " + back.facing);
+	tlog("");
+
+	tlog("-- interrupted save and player identity --");
+	string key="0123456789abcdef0123456789abcdef";
+	stored_account unrelated;
+	unrelated.display_name="OtherFixture";unrelated.name="otherfixture";
+	unrelated.email="other@example.invalid";unrelated.salt=salt;unrelated.password_hash=hash;
+	string unrelated_blob=secure_encode(unrelated.serialise(),key);
+	check("fixture can stage a prior on-disk copy",file_move(p,p+".bak"));
+	check("a restorable backup reserves the name",reg.exists("nettest") and
+	      !reg.register("nettest","x@y.com",salt,hash,1995,6,6,dupe).ok);
+	account_registry wrong;wrong.init("different-fixture-key", "../server/players/");
+	check("wrong key does not move or replace a backup",!wrong.load("nettest",back) and
+	      !file_exists(p) and file_exists(p+".bak"));
+	check("fixture can isolate the staged copy",file_move(p+".bak",p+".fixture-hold") and
+	      write_fixture(p+".tmp",secure_encode(made.serialise(),key)));
+	check("a staged copy alone reserves the name",reg.exists("nettest") and
+	      !reg.register("nettest","x@y.com",salt,hash,1995,6,6,dupe).ok);
+	check("fixture can put the backup back and stage an unrelated record",
+	      file_move(p+".fixture-hold",p+".bak") and write_fixture(p+".tmp",unrelated_blob));
+	check("a staged record from another player is not installed; good backup is recovered",
+	      reg.load("nettest",back) and back.name=="nettest" and back.y==7.25 and
+	      file_exists(p) and file_exists(p+".tmp"));
+	check("fixture can move the good primary aside",file_move(p,p+".bak"));
+	check("an installed record from another player is rejected without rolling back",
+	      write_fixture(p,unrelated_blob) and !reg.load("nettest",back) and
+	      file_exists(p+".bak") and file_exists(p+".tmp"));
+	check("an unreadable installed copy and stage cannot replace the good backup",
+	      write_fixture(p,"incomplete fixture") and !reg.load("nettest",back) and file_exists(p+".bak"));
+	check("fixture can remove the broken primary",file_delete(p));
+	check("a good replacement stage wins over the prior backup",
+	      write_fixture(p+".tmp",secure_encode(made.serialise(),key)) and reg.load("nettest",back)
+	      and back.name=="nettest" and back.x==12.5 and !file_exists(p+".tmp") and file_exists(p+".bak"));
+
+	for(uint i=0;i<files.length();i++)if(file_exists(files[i]))file_delete(files[i]);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

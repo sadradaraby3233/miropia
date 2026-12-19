@@ -1,0 +1,222 @@
+/* Live switches only advertise systems and direct controls this port can
+ * actually stop. Recovery, login, Escape and Alt+D are outside the policy. */
+const string[] POLICY_SYSTEMS={"animals","pets","npcs","tracking","cooking","chat","jump","tickets","activities","work","injuries","study","npc_life","weather","balance","trade","craft","fire","survival","riding","bag"};
+const string[] POLICY_LABELS={"Animals","Adopted dogs","People and their routines","Tracking and locators","Cooking","Chat and private messages","Jumping and climbing","Help Desk","Activity board","Work journal","New NPC injuries","University and doctor cases","Paired strolls and nearby chatter","Weather and seasons","Football balance","Trade and gifts","Crafting and recipe book","Fires","Hunger, thirst, wetness and dirt","Bicycles","Inventory actions"};
+const string[] POLICY_KEYS={"A","Shift+A","F7","Alt+P","H","J","R","X","Slash","Ctrl+Space","PageUp","PageDown","F1","F2","F3","F5","F6","F10","F11","F12","B", "Up","Down","Left","Right","Q","E","C","G","I","K","L","M","N","P","S","T","U","W","Z","Enter","Space","F4","Shift+R"};
+
+mixin class gs_policy {
+    private bool feature_on(const string&in id) { return disabled_systems.find(id)<0; }
+    private bool key_on(const string&in id) { return disabled_keys.find(id)<0; }
+    private void decode_switches(json_object@ j,const string&in field,const string[]&in known,string[]&out into) {
+        string[]@ saved=field_string(j,field).split(",");
+        into.resize(0);
+        for (uint i=0;i<known.length();i++) if (saved.find(known[i])>=0) into.insert_last(known[i]);
+    }
+    private string encode_switches(const string[]&in ids) {
+        string text;
+        for (uint i=0;i<ids.length();i++) { if (!text.empty()) text+=","; text+=ids[i]; }
+        return text;
+    }
+    private void load_policy() {
+        policy_path=players_dir()+"developer-policy.json";
+        policy_revision=0; disabled_systems.resize(0); disabled_keys.resize(0);
+        if (!file_exists(policy_path) and file_exists(policy_path+".bak")) file_move(policy_path+".bak",policy_path);
+        if (file_exists(policy_path)) {
+            try {
+                json_object@ j=parse_json(read_whole(policy_path));
+                if (@j==null) log("DEVELOPER policy could not be read. Using defaults.");
+                else {
+                    decode_switches(j,"disabled_systems",POLICY_SYSTEMS,disabled_systems);
+                    decode_switches(j,"disabled_keys",POLICY_KEYS,disabled_keys);
+                    int revision=field_int(j,"revision"); if (revision>0) policy_revision=revision;
+                }
+            } catch { log("DEVELOPER policy could not be read. Using defaults."); }
+        }
+        apply_policy_entities();
+    }
+    private bool save_policy(const string[]&in systems,const string[]&in keys) {
+        json_object j;
+        j.set("revision",policy_revision+1);
+        j.set("disabled_systems",encode_switches(systems)); j.set("disabled_keys",encode_switches(keys));
+        string next=j.stringify(), staged=policy_path+".tmp", backup=policy_path+".bak";
+        file f;
+        if (!f.open(staged,"wb")) return false;
+        uint size=f.write(next); f.close();
+        if (size!=next.length() or read_whole(staged)!=next) { file_delete(staged); return false; }
+        if (file_exists(policy_path)) {
+            if ((file_exists(backup) and !file_delete(backup)) or !file_move(policy_path,backup)) { file_delete(staged); return false; }
+        }
+        if (!file_move(staged,policy_path)) {
+            file_delete(staged); if (!file_exists(policy_path) and file_exists(backup)) file_move(backup,policy_path);
+            return false;
+        }
+        if (file_exists(backup)) file_delete(backup);
+        return true;
+    }
+    private void apply_policy_entities() {
+        for (uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i]; animal_state@ a=n.animal;
+            bool hidden=@a==null ? !feature_on("npcs") : (!feature_on("animals") or (!feature_on("pets") and @pet_of(n)!=null));
+            if (n.system_hidden==hidden) continue;
+            n.system_hidden=hidden;
+            if (@a!=null) { a.clear_route(); a.called=false; a.threatened=false; }
+        }
+    }
+    private void send_control_flags(connected_player@ p) {
+        json_object j;
+        j.set("action",ACT_CONTROL_FLAGS); j.set("keys",encode_switches(disabled_keys));
+        j.set("systems",encode_switches(disabled_systems));
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private void list_policy(connected_player@ p,bool keys) {
+        string[] ids=keys?POLICY_KEYS:POLICY_SYSTEMS;
+        string lines;
+        for (uint i=0;i<ids.length();i++) {
+            string label=keys?ids[i]:POLICY_LABELS[i];
+            bool enabled=keys?key_on(ids[i]):feature_on(ids[i]);
+            if (!lines.empty()) lines+="\n";
+            lines+=label+(enabled?", on. Turn off|off:":", off. Turn on|on:")+ids[i];
+        }
+        animal_menu(p,"policy:"+(keys?"keys":"systems")+":"+policy_revision,keys?"Live world keys":"Live gameplay systems",lines);
+    }
+    private bool handle_policy_menu(connected_player@ p,const string&in menu,const string&in op) {
+        bool listing=menu=="developer" and (op=="systems" or op=="keys");
+        if (!listing and !menu.starts_with("policy:")) return false;
+        if (!is_staff(p)) { notify(p.peer_id,"Live switches require Developer or Keystone rank."); return true; }
+        if (listing) { list_policy(p,op=="keys"); return true; }
+        bool keys=menu=="policy:keys:"+policy_revision;
+        if (!keys and menu!="policy:systems:"+policy_revision) { notify(p.peer_id,"Reopen the control list before changing a setting."); return true; }
+        bool enable=op.starts_with("on:");
+        if (!enable and !op.starts_with("off:")) return true;
+        string id=op.substr(enable?3:4);
+        if ((keys?POLICY_KEYS.find(id):POLICY_SYSTEMS.find(id))<0) { notify(p.peer_id,"That switch is not available. Alt+D and session recovery cannot be disabled."); return true; }
+        string[] next_systems=disabled_systems,next_keys=disabled_keys;
+        string[]@ changed=keys?@next_keys:@next_systems;
+        int ix=changed.find(id);
+        if ((ix<0)==enable) { notify(p.peer_id,"That setting is already in effect."); return true; }
+        if (enable) changed.remove_at(ix); else changed.insert_last(id);
+        if (!save_policy(next_systems,next_keys)) { notify(p.peer_id,"The policy could not be saved. Nothing changed."); return true; }
+        disabled_systems=next_systems; disabled_keys=next_keys; policy_revision++;
+        apply_policy_entities();
+        if(!keys and id=="fire"){
+            if(enable)fires.restore_world_heat(@w);else fires.pause_heat();
+            send_fires();
+        }
+        for (uint i=0;i<players.length();i++) {
+            connected_player@ ear=players[i]; if (!ear.playing) continue;
+            if (!keys and !enable and (id=="tracking" or id=="animals" or id=="pets" or id=="npcs")) {
+                if (id=="tracking" or ((id=="animals" or id=="pets") and ear.track_kind=="animal") or (id=="npcs" and ear.track_kind=="person")) stop_track(ear);
+                if (id=="tracking" or id=="animals") ear.animal_survey=false;
+            }
+            if (!keys and !enable and (id=="animals" or id=="pets")) {
+                pet_state@ pet=pet_for(ear.name);
+                if (@pet!=null and pet.fetch_escrow) return_fetch_ball(ear,pet,false);
+            }
+            if(keys and !enable){
+                if(id=="Up" or id=="Down" or id=="Left" or id=="Right"){
+                    cancel_pending_step(ear);
+                    if(!balance_keys_enough())finish_balance(ear,"canceled");
+                }
+                if(ear.riding){
+                    if(id=="Up")ear.controls.drive=false;
+                    if(id=="Down")ear.controls.brake=false;
+                    if(!key_on("Left") and !key_on("Q"))ear.controls.turn_left=false;
+                    if(!key_on("Right") and !key_on("E"))ear.controls.turn_right=false;
+                }
+            }
+            if(!keys){
+                if(!enable and (id=="npcs" or id=="npc_life"))stop_npc_speech(ear);
+                if(!enable and id=="npcs")release_npc_patient(ear,true);
+                if(!enable and id=="balance")finish_balance(ear,"canceled");
+                if(id=="weather"){ear.last_weather="";publish_weather(ear);}
+                if(!enable and id=="riding" and ear.riding)pause_rider(ear);
+                if(!enable and id=="survival" and ear.shower_last){ear.shower_last=false;send_state(ear,"");}
+            }
+            send_control_flags(ear);
+        }
+        log("DEVELOPER "+p.name+" "+(enable?"enabled ":"disabled ")+id);
+        notify(p.peer_id,id+(enable?": enabled in the running world.":": disabled in the running world."));
+        return true;
+    }
+    private bool balance_keys_enough(){
+        uint count=0;string[] arrows={"Up","Down","Left","Right"};
+        for(uint i=0;i<arrows.length();i++)if(key_on(arrows[i]))count++;
+        return count>=3;
+    }
+    private bool movement_keys_allow(json_object@ j){
+        double forward=field_double(j,"forward"),strafe=field_double(j,"strafe");
+        return (forward==0 or key_on(forward>0?"Up":"Down")) and (strafe==0 or key_on(strafe>0?"Right":"Left"));
+    }
+    private bool policy_allows(connected_player@ p,const string&in action,json_object@ j) {
+        string menu=action==ACT_MENU_PICK?field_string(j,"menu"):"";
+        if (action==ACT_PET or menu.starts_with("pet:")) return feature_on("animals") and feature_on("pets") and key_on("Alt+P");
+        if (action==ACT_ANIMAL or menu.starts_with("animal:")) {
+            if (!feature_on("animals")) return false;
+            string op=field_string(j,"op");
+            if (op=="survey") return feature_on("tracking") and key_on("A");
+            if (op=="track_list" or menu=="animal:track") return feature_on("tracking") and key_on("Shift+A");
+            if (menu.starts_with("animal:actions:") and field_string(j,"res")=="track" and !feature_on("tracking")) return false;
+            return key_on("F7");
+        }
+        if (action==ACT_ACTIVITY or menu.starts_with("activity:")) return feature_on("activities") and key_on("F12");
+        if (action==ACT_TICKET or menu.starts_with("ticket:")) return feature_on("tickets") and key_on("F11");
+        if(action==ACT_TRACK){
+            string mode=field_string(j,"mode");if(mode=="stop")return true;
+            if(!feature_on("tracking"))return false;
+            if(mode=="items")return key_on("M");if(mode=="places")return key_on("K");if(mode=="npcs")return key_on("Y");
+            if(mode=="start"){
+                string kind=field_string(j,"kind");if(kind=="item")return key_on("M");
+                if(kind=="place")return key_on("K");if(kind=="person")return key_on("Y");
+                return true;
+            }
+            return key_on("N");
+        }
+        if (action==ACT_CHAT) return feature_on("chat") and key_on("Slash");
+        if (action==ACT_CHANNEL) return feature_on("chat") and key_on("F5");
+        if(action==ACT_MOVE)return movement_keys_allow(j);
+        if(action==ACT_TURN){double degrees=field_double(j,"degrees");return degrees==0 or key_on(degrees>0?"E":"Q");}
+        if(action==ACT_JUMP)return feature_on("jump") and key_on("Ctrl+Space") and movement_keys_allow(j);
+        if(action==ACT_MOUNT)return feature_on("riding") and key_on("B");
+        if(action==ACT_RIDE)return feature_on("riding") and (!field_bool(j,"pedal") or key_on("Up"))
+            and (!field_bool(j,"brake") or key_on("Down"))
+            and (!field_bool(j,"left") or key_on("Left") or key_on("Q"))
+            and (!field_bool(j,"right") or key_on("Right") or key_on("E"));
+        if (action==ACT_CLIMB) return feature_on("jump") and key_on(field_bool(j,"up")?"PageUp":"PageDown");
+        if (action==ACT_HEALTH) return key_on("H");
+        if (action==ACT_WEATHER_ASK) return feature_on("weather") and key_on("F10");
+        if (action==ACT_LANDMARK) return feature_on("tracking") and key_on("F6");
+        if (action==ACT_SOCIAL) return key_on("F1");
+        if (action==ACT_SERVER_STATS) return key_on("F2");
+        if (action==ACT_PING) return key_on("F3");
+        if (action==ACT_JOB) return feature_on("npcs") and feature_on("work") and key_on("J");
+        if (action==ACT_WORK_JOURNAL or menu.starts_with("work:")) return feature_on("work") and key_on("J");
+        if(action==ACT_TALK)return feature_on("npcs") and key_on("Enter");
+        if(menu.starts_with("person:")) {
+            string chose=field_string(j,"res");
+            if(chose=="trade" or chose=="give" or chose=="barter")return feature_on("npcs") and feature_on("trade") and key_on("X");
+            if(chose=="work")return feature_on("npcs") and feature_on("work") and key_on("J");
+            return feature_on("npcs");
+        }
+        if (action==ACT_SIT) return p.sitting or key_on("R");
+        if (action==ACT_TRADE or action==ACT_BUY or action==ACT_SELL or action==ACT_BARTER or action==ACT_GIVE)
+            return feature_on("npcs") and feature_on("trade") and key_on("X");
+        if(action==ACT_GATHER or action==ACT_PICKUP)return feature_on("bag") and key_on("G");
+        if(action==ACT_INVENTORY or action==ACT_DROP or action==ACT_HAND or action==ACT_TAKEOUT or action==ACT_THROW)return feature_on("bag");
+        if(action==ACT_USE)return key_on("Enter");
+        if(action==ACT_SPACE)return key_on("Space");
+        if(action==ACT_INTERACT)return key_on("T");
+        if(action==ACT_TIME)return key_on("C");
+        if(action==ACT_NEARBY)return key_on("P");
+        if(action==ACT_LOOK)return key_on("L");
+        if(action==ACT_THIRST)return key_on("S");
+        if(action==ACT_HUNGER)return key_on("U");
+        if(action==ACT_DIRTY)return key_on("W");
+        if(action==ACT_SPIRE_FORWARD)return key_on("Shift+R");
+        if(action==ACT_BALANCE_TAP){
+            string arrow=field_string(j,"arrow");
+            string key=arrow=="up"?"Up":(arrow=="down"?"Down":(arrow=="left"?"Left":(arrow=="right"?"Right":"")));
+            return !key.empty() and balance_keys_enough() and key_on(key);
+        }
+        return true;
+    }
+}

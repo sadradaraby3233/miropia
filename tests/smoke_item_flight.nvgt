@@ -1,0 +1,61 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37615;
+const string A="flightalpha",B="flightbravo",PASS="Fixture7!x";
+game_server srv;session a,b,ar;
+int failures=0;
+void check(const string&in label,bool pass) {tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump() {srv.poll();srv.broadcast_snapshots();a.poll();b.poll();ar.poll();wait(4);}
+void ticks(uint64 count) {uint64 until=srv.tick+count;while(srv.tick<until)pump();}
+string path(const string&in name) {return "../server/players/"+name+".plinfo";}
+void clean() {string[] names={A,B};for(uint i=0;i<names.length();i++){string saved_path=path(names[i]);if(file_exists(saved_path))file_delete(saved_path);if(file_exists(saved_path+".npc-care"))file_delete(saved_path+".npc-care");}}
+bool said(session@ c,const string&in clue) {for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(clue)>=0)return true;return false;}
+bool heard(session@ c,const string&in clue) {for(uint i=0;i<c.heard.length();i++)if(c.heard[i].starts_with(clue+","))return true;return false;}
+void equip(session@ c,const string&in kind) {srv.give(A,kind);c.use_hand(1,kind);ticks(8);}
+world_item@ kind_at_area(const string&in kind,int x,int y,int z) {
+    world_item@[]@ around=srv.items.within(x,y,z,32);
+    for(uint i=0;i<around.length();i++)if(around[i].kind==kind)return around[i];return null;
+}
+void erase(world_item@ obj) {if(@obj!=null)srv.items.remove(obj.id);}
+void main() {
+    clean();check("server starts",srv.start(PORT,"projectile-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two peers enter",a.in_world and b.in_world);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,62,53,90,0);ticks(10);
+    equip(@a,"stone");a.throw_it(1);ticks(11);world_item@ stone=kind_at_area("stone",62,52,0);
+    int heavy_x=@stone!=null?stone.x:0;
+    check("a normal throw clears the hand and moves through the air, before landing",@stone!=null and stone.x>62 and stone.z>=2 and a.right_hand.empty());
+    erase(stone);equip(@a,"cap");a.throw_it(1);ticks(11);world_item@ cap=kind_at_area("cap",62,52,0);
+    check("the lighter object travels farther in the same number of ticks",@cap!=null and cap.x>heavy_x and cap.z>=2);erase(cap);
+    srv.w.add_solid_ref("flight practice wall",65,65,51,53,0,7,"brick");
+    equip(@a,"stone");a.heard.resize(0);b.heard.resize(0);a.throw_it(1);ticks(14);@stone=kind_at_area("stone",62,52,0);int wall_x=@stone==null?-1:stone.x;
+    check("an obstacle clips the flight and both listeners hear an actual wall contact",@stone!=null and wall_x<65 and heard(@a,"walls/brick") and heard(@b,"walls/brick"));
+    ticks(125);
+    check("the bounced item finishes as one real object on the ground",@stone!=null and stone.z==0 and srv.items.by_id(stone.id) is stone);erase(stone);
+    srv.teleport(A,69,50,90,0);srv.teleport(B,70,50,90,0);ticks(10);equip(@a,"cap");a.throw_it(1);ticks(22);b.ask_health();ticks(8);
+    check("a player struck by a lightweight object is notified, not injured",said(@a,"It hits "+b.display_name) and said(@b,"cap hits you") and b.health==HEALTH_MAX);
+    erase(kind_at_area("cap",69,50,0));
+    srv.teleport(B,69,48,0,0);npc@ deer=srv.npcs.by_id("park_deer");
+    if(@deer!=null) {deer.x=70;deer.y=50;deer.z=1;deer.animal.next_step=srv.tick+130;deer.animal.next_need=srv.tick+130;}
+    equip(@a,"stone");a.throw_it(1);ticks(23);
+    check("a creature in the actual path reacts through the animal model, not medical billing",@deer!=null and deer.animal.health<100 and deer.animal.activity=="fleeing" and deer.care_owner.empty() and said(@a,"tries to flee"));
+    if(@deer!=null){deer.x=76;deer.y=58;}
+    erase(kind_at_area("stone",69,50,0));
+    a.leave();ticks(25);stored_account injury;
+    bool saved=srv.accounts.load(A,injury);injury.arm_ticks=int(BONE_MEND_TICKS);saved=saved and srv.accounts.save(injury);
+    ar.sign_in("127.0.0.1",PORT,A,PASS);for(uint i=0;i<400 and !ar.in_world;i++)pump();
+    srv.teleport(A,62,52,90,0);ticks(10);equip(@ar,"stone");ar.throw_it(1);ticks(11);@stone=kind_at_area("stone",62,52,0);
+    check("a persisted arm fracture reduces the same item's launch speed",saved and ar.in_world and @stone!=null and stone.x<heavy_x and stone.z>=2);erase(stone);
+    npc@ nurse=srv.npcs.by_id("nurse_roya");
+    srv.w.add_platform("flight care fixture step",69,69,54,54,1,1,"wood");
+    if(@nurse!=null){nurse.schedule.resize(0);nurse.x=69;nurse.y=54;nurse.z=1;}
+    // Launch with the target in the path, then leave after one tick, before
+    // the known ten-plus-tick travel to the patient.
+    srv.teleport(A,67,54,90,0);ticks(10);equip(@ar,"stone");ar.throw_it(1);for(uint i=0;i<20 and !ar.right_hand.empty();i++)pump();
+    check("disconnect fixture accepted the cast before physical impact",ar.right_hand.empty() and @nurse!=null and nurse.care_owner.empty());
+    ar.leave();ticks(34);
+    stored_account record;
+    check("leaving after launch cannot evade the durable care case",@nurse!=null and nurse.care_owner==A and srv.accounts.load(A,record) and !record.care_data.empty() and record.money==20);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,129 @@
+/* sounds.nvgt - logical sound names, variant discovery, playback.
+ *
+ * Call sites never name a file, an extension, or a variant number. They ask for
+ * "tiles/carpet" and get one of however many carpet footsteps exist.
+ *
+ * See aidocks/01-audio-output.md.
+ */
+
+// Tried in order when a logical name has no extension.
+const string[] SOUND_EXTENSIONS = {".ogg", ".wav", ".mp3", ".flac"};
+
+/* A set of interchangeable variants sharing one logical name.
+ *
+ * Variants are files whose stem is the base name followed by digits and
+ * nothing else: metal, metal2 .. metal14 are one set; metal_box is a
+ * different set of one. Matching on prefix instead would silently swallow
+ * metal_box into metal -- see aidocks/01, "Match on digits only".
+ */
+class variant_set {
+	string[] paths;
+	private int last = -1;
+
+	uint get_count() const property { return paths.length(); }
+
+	// Random variant, never the same one twice running. With eight carpet
+	// steps, uniform random still repeats about one step in eight, and a
+	// doubled footstep is audible as a stumble.
+	string pick() {
+		if (paths.length() == 0) return "";
+		if (paths.length() == 1) return paths[0];
+		int index = random(0, paths.length() - 1);
+		if (index == last) index = (index + 1) % paths.length();
+		last = index;
+		return paths[index];
+	}
+}
+
+class sound_library {
+	private dictionary sets;      // logical name -> variant_set@
+	private string root;
+	private string[] problems;
+
+	// Walk the asset tree once at startup and record what actually exists.
+	// Counts are never assumed: carpet has eight steps, cement has five, and
+	// the next surface added will have its own number.
+	void scan(const string&in sounds_root) {
+		root = sounds_root;
+		if (!root.ends_with("/")) root += "/";
+		sets.delete_all();
+		problems.resize(0);
+		scan_directory("");
+	}
+
+	private void scan_directory(const string&in relative) {
+		string[]@ files = find_files(root + relative + "*");
+		if (@files != null) {
+			for (uint i = 0; i < files.length(); i++) add_file(relative, files[i]);
+		}
+		string[]@ dirs = find_directories(root + relative + "*");
+		if (@dirs == null) return;
+		for (uint i = 0; i < dirs.length(); i++) {
+			scan_directory(relative + dirs[i] + "/");
+		}
+	}
+
+	private void add_file(const string&in relative, const string&in filename) {
+		int dot = filename.find_last(".");
+		if (dot < 1) return;
+		string stem = filename.substr(0, dot);
+		string extension = filename.substr(dot);
+		if (SOUND_EXTENSIONS.find(extension.lower()) < 0) return;
+
+		// Strip trailing digits to find the base name. A stem that is entirely
+		// digits (tiles/carpet/1.ogg) yields an empty base, so the logical name
+		// is the directory itself -- pick("tiles/carpet") gives a footstep.
+		uint end = stem.length();
+		while (end > 0 and is_digit(stem[end - 1])) end--;
+		string base = stem.substr(0, end);
+		// Walls and doors are the exception: broken_glass2 is a different wall
+		// from broken_glass, and dooropen2 a different door from dooropen1,
+		// not second takes. Each file is its own, named in the map exactly as
+		// the file is named.
+		if (relative == "walls/" or relative == "doors/") base = stem;
+
+		string logical = relative + base;
+		if (logical.ends_with("/")) logical = logical.substr(0, logical.length() - 1);
+
+		variant_set@ set = get_set(logical);
+		if (@set == null) {
+			variant_set fresh;
+			sets.set(logical, @fresh);
+			@set = @fresh;
+		}
+		set.paths.insert_last(root + relative + filename);
+	}
+
+	private bool is_digit(const string&in c) const {
+		return c >= "0" and c <= "9";
+	}
+
+	variant_set@ get_set(const string&in logical) {
+		variant_set@ set = null;
+		if (sets.get(logical, @set)) return set;
+		return null;
+	}
+
+	bool has(const string&in logical) { return @get_set(logical) != null; }
+
+	uint variant_count(const string&in logical) {
+		variant_set@ set = get_set(logical);
+		return @set == null ? 0 : set.count;
+	}
+
+	// Resolve a logical name to a concrete file, choosing a variant.
+	// Returns an empty string if nothing matches, which callers must treat as
+	// an error rather than silence -- an unheard footstep is indistinguishable
+	// from not having moved.
+	string resolve(const string&in logical) {
+		variant_set@ set = get_set(logical);
+		if (@set == null) return "";
+		return set.pick();
+	}
+
+	string[]@ names() {
+		return sets.get_keys();
+	}
+
+	uint get_size() const property { return sets.get_size(); }
+}

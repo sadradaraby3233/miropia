@@ -1,0 +1,150 @@
+// The buffers: what the game said, sorted so it can be found again.
+//
+// Client-side only, so this drives the manager directly rather than over a
+// socket. The sound library is never loaded, so world_audio resolves every
+// logical name to nothing and plays silence -- which is what makes this
+// runnable headlessly.
+#include "../client/includes/buffers.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	output.test_mode = true;
+	buffers_start();
+
+	tlog("== THE BUFFERS EXIST, IN ORDER ==");
+	check("five of them", buffers.count == 5, "" + buffers.count);
+	// The order is what the bracket keys walk, so it is pinned: a buffer that
+	// moved between sessions would put a different one under the same key.
+	check("all is first", buffers.index_of(BUFFER_ALL) == 0, "" + buffers.index_of(BUFFER_ALL));
+	check("chats is second", buffers.index_of(BUFFER_CHAT) == 1);
+	check("private messages is third", buffers.index_of(BUFFER_PM) == 2);
+	check("deaths is fourth", buffers.index_of(BUFFER_DEATHS) == 3);
+	check("server messages is fifth", buffers.index_of(BUFFER_SERVER) == 4);
+	tlog("");
+
+	tlog("== A LINE GOES TO ITS OWN BUFFER AND TO ALL ==");
+	output.spoken.resize(0);
+	buffers.add(BUFFER_CHAT, "sam says, hello");
+	check("in chats", buffers.get(BUFFER_CHAT).count == 1);
+	check("and in all", buffers.get(BUFFER_ALL).count == 1);
+	check("not in private messages", buffers.get(BUFFER_PM).count == 0);
+	check("and it was spoken", output.spoken.length() == 1, "" + output.spoken.length());
+	tlog("");
+
+	tlog("== MUTING SILENCES, BUT STILL COLLECTS ==");
+	buffers.get(BUFFER_CHAT).muted = true;
+	output.spoken.resize(0);
+	buffers.add(BUFFER_CHAT, "sam says, still here");
+	check("not spoken while muted", output.spoken.length() == 0, "" + output.spoken.length());
+	// The record is the whole point: muting is about not being talked at, not
+	// about throwing the line away.
+	check("but still collected", buffers.get(BUFFER_CHAT).count == 2,
+		"" + buffers.get(BUFFER_CHAT).count);
+	check("and still reached all", buffers.get(BUFFER_ALL).count == 2,
+		"" + buffers.get(BUFFER_ALL).count);
+	buffers.get(BUFFER_CHAT).muted = false;
+	tlog("");
+
+	tlog("== ALL CANNOT BE MUTED ==");
+	check("all refuses to mute", !buffers.get(BUFFER_ALL).can_mute);
+	check("every other buffer can", buffers.get(BUFFER_CHAT).can_mute
+		and buffers.get(BUFFER_PM).can_mute and buffers.get(BUFFER_DEATHS).can_mute
+		and buffers.get(BUFFER_SERVER).can_mute);
+	tlog("");
+
+	tlog("== MOVING THROUGH A BUFFER ==");
+	buffers.init();
+	buffers.record(BUFFER_PM, "one");
+	buffers.record(BUFFER_PM, "two");
+	buffers.record(BUFFER_PM, "three");
+	// Select private messages: two steps along from all.
+	buffers.next_buffer();
+	buffers.next_buffer();
+	check("private messages selected", buffers.current.name == BUFFER_PM, buffers.current.name);
+	buffers.current.pos = 0;
+	output.spoken.resize(0);
+	buffers.next_item();
+	check("next reads the second line", output.spoken[output.spoken.length() - 1] == "two",
+		output.spoken[output.spoken.length() - 1]);
+	buffers.bottom_item();
+	check("bottom reads the last", output.spoken[output.spoken.length() - 1] == "three",
+		output.spoken[output.spoken.length() - 1]);
+	buffers.top_item();
+	check("top reads the first", output.spoken[output.spoken.length() - 1] == "one",
+		output.spoken[output.spoken.length() - 1]);
+	tlog("");
+
+	tlog("== REVIEWING DOES NOT GROW THE BUFFER ==");
+	/* Reading a line back is speech at response level, which is exactly what
+	 * output files into all. Without the guard, walking to the end of a buffer
+	 * would append every line you read to the buffer you were reading it from,
+	 * and the list would grow as you moved through it.
+	 */
+	uint before = buffers.get(BUFFER_ALL).count;
+	for (uint i = 0; i < 6; i++) { buffers.next_item(); buffers.previous_item(); }
+	check("all is the same size afterwards", buffers.get(BUFFER_ALL).count == before,
+		buffers.get(BUFFER_ALL).count + " was " + before);
+	tlog("");
+
+	tlog("== WHAT THE PLAYER IS TOLD ABOUT A BUFFER ==");
+	buffers.current.pos = 1;
+	check("name, position and count", buffers.current.describe() == "private messages, 2 of 3.",
+		buffers.current.describe());
+	buffers.current.muted = true;
+	check("muted is said", buffers.current.describe() == "private messages, muted, 2 of 3.",
+		buffers.current.describe());
+	buffers.current.muted = false;
+	check("an empty one says so", buffers.get(BUFFER_DEATHS).describe() == "deaths, empty.",
+		buffers.get(BUFFER_DEATHS).describe());
+	tlog("");
+
+	tlog("== EDGES DO NOT WRAP ==");
+	buffers.init();
+	buffers.record(BUFFER_CHAT, "only line");
+	buffers.next_buffer();
+	buffers.current.pos = 0;
+	output.spoken.resize(0);
+	buffers.previous_item();
+	// One line means there is nowhere to go; an edge is heard, not spoken, so
+	// nothing new should have been said.
+	check("stepping past the first says nothing", output.spoken.length() == 0,
+		"" + output.spoken.length());
+	tlog("");
+
+	tlog("== SPEECH THE CLIENT MAKES ITSELF IS FILED ==");
+	buffers.init();
+	// Not routed to any buffer by a caller -- this is the path that catches
+	// what a key answered, which is what the old flat history was for.
+	say("north east", SPEECH_RESPONSE);
+	check("a response lands in all", buffers.get(BUFFER_ALL).count == 1,
+		"" + buffers.get(BUFFER_ALL).count);
+	// Ambient lines are filed by whoever routed them, so filing them here too
+	// would enter every one of them twice.
+	uint all_before = buffers.get(BUFFER_ALL).count;
+	say("a passing remark", SPEECH_AMBIENT);
+	check("an ambient line is not double filed",
+		buffers.get(BUFFER_ALL).count == all_before,
+		buffers.get(BUFFER_ALL).count + " was " + all_before);
+	tlog("");
+
+	tlog("== A BUFFER IS CAPPED ==");
+	buffers.init();
+	for (uint i = 0; i < BUFFER_MAX_ITEMS + 50; i++)
+		buffers.record(BUFFER_SERVER, "line " + i);
+	check("it stops growing", buffers.get(BUFFER_SERVER).count == BUFFER_MAX_ITEMS,
+		"" + buffers.get(BUFFER_SERVER).count);
+	// The oldest go, not the newest: the recent ones are the ones anyone wants.
+	check("the oldest were dropped",
+		buffers.get(BUFFER_SERVER).items[0].text == "line 50",
+		buffers.get(BUFFER_SERVER).items[0].text);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

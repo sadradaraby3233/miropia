@@ -1,0 +1,45 @@
+/* F1 opens the current roster, then the selected player's private settings.
+ * Checkboxes are local drafts until the named player's form is submitted. */
+bool social_screen_busy=false;
+void show_social_list() {
+    if(link.social_rows.length()==0) { say("You are the only one online.",SPEECH_RESPONSE);return; }
+    social_screen_busy=true;
+    string[] packed=link.social_rows;int revision=link.social_revision;
+    ui.reset("Online players");
+    for(uint i=0;i<packed.length();i++) {
+        string[]@ row=packed[i].split(",");if(row.length()!=4)continue;
+        string label=string_base64_decode(row[1]);
+        if(row[3]=="1")label+=", blocked";else if(row[2]=="1")label+=", muted";
+        ui.add(label,""+i);
+    }
+    string pick=ui.run(@clock);
+    if(!pick.empty() and link.in_world) {
+        uint i=uint(parse_int(pick));
+        if(i<packed.length()) {
+            string[]@ row=packed[i].split(",");if(row.length()==4)show_social_player(row[0],string_base64_decode(row[1]),row[2]=="1",row[3]=="1",revision);
+        }
+    }
+    social_screen_busy=false;
+}
+void show_social_player(const string&in id,const string&in display,bool muted,bool blocked,int revision) {
+    audio_form f;f.create_window("Private messages with "+display,false,true);
+    int mute=f.create_checkbox("&Mute private messages",muted,false);
+    int block=f.create_checkbox("&Block private messages",blocked,false);
+    int send=f.create_button("Send a private &message");
+    int ok=f.create_button("&OK",true),cancel=f.create_button("Cancel",false,true);
+    f.focus(0);input.push(MODE_DIALOGUE);
+    while(link.in_world) {
+        monitor_form(@f);
+        if(!link.in_world or f.is_pressed(cancel) or key_pressed(KEY_ESCAPE))break;
+        if(f.is_pressed(send)) {
+            string text=ask_text("Private message to "+display,"Message, up to 200 characters","",CHAT_MAX_LENGTH*4);
+            if(link.in_world and !text.empty())link.social_message(id,text);
+        }
+        if(f.is_pressed(ok)) {
+            bool new_mute=f.is_checked(mute),new_block=f.is_checked(block);
+            if(muted!=new_mute or blocked!=new_block)link.social_save(id,revision,new_mute,new_block);
+            break;
+        }
+    }
+    input.pop();f.reset();
+}

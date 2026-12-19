@@ -1,0 +1,93 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37577;
+const string KEY="world-care-fixture-key",PASS="Fixture7!x",A="carealpha",B="carebeta";
+game_server srv,cold,again;
+game_server@ host;
+session a,b,ar,br,ar2;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) {
+    for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();ar.poll();br.poll();ar2.poll();wait(4);}
+}
+void ticks(uint64 n) { uint64 end=host.tick+n;while(host.tick<end)pump(1);pump(8); }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() {
+    string[] names={A,B};for(uint i=0;i<names.length();i++){
+        string p=path(names[i]);if(file_exists(p))file_delete(p);if(file_exists(p+".npc-care"))file_delete(p+".npc-care");
+    }
+}
+json_object@ profile(const string&in name) {
+    stored_account r;return host.accounts.load(name,r) and !r.care_data.empty()?parse_json(string_base64_decode(r.care_data)):null;
+}
+int purse(const string&in name) { stored_account r;return host.accounts.load(name,r)?r.money:-1; }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(); }
+void place(npc@ n,int x,int y) { n.schedule.resize(0);n.x=x;n.y=y;n.z=0; }
+void toss(session@ s,const string&in kind) { host.give(A,kind);s.use_hand(1,kind);pump();s.throw_it(1);ticks(32); }
+bool peer_seen(session@ s,const string&in display) { for(uint i=0;i<s.others.length();i++)if(s.others[i].name==display)return true;return false; }
+void main() {
+    clean();@host=srv;check("starts with Eastgate General on the exact map",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two players joined",a.in_world and b.in_world);
+    npc@ whom=host.npcs.by_id("nurse_roya");
+    there(A,120,20);there(B,121,19);place(whom,121,20);pump();
+    toss(@a,"cap");
+    check("a light object hits without making a care case",whom.care_owner.empty() and profile(A) is null and said(@a,"It hits "+whom.display_name));
+    toss(@a,"stone");
+    check("a real in-game collision creates one encrypted pending patient, no instant fee",whom.care_owner==A and field_string(profile(A),"pending").starts_with("nurse_roya,") and file_exists(path(A)+".npc-care") and purse(A)==20 and said(@a,"is injured"));
+    toss(@a,"stone");
+    check("hitting the same pending patient does not duplicate the record",field_string(profile(A),"pending").find(";")==-1 and purse(A)==20);
+    b.use_here();pump();
+    check("nearby second player cannot pick up someone else's patient",!b.carrying_patient and said(@b,"waiting for the player responsible"));
+    there(A,122,20);host.give(A,"book");a.use_hand(0,"book");pump();a.use_here();pump();
+    check("the responsible player must free both hands",!a.carrying_patient and said(@a,"free both hands"));
+    a.use_hand(0);pump();a.use_here();pump();
+    check("patient is carried by the responsible player and removed from peers and blocking",a.carrying_patient and whom.care_hidden and !peer_seen(@b,whom.display_name));
+    a.use_hand(1,"book");a.jump(1,0,true);pump();
+    check("carrying refuses hand and jump actions without losing custody",a.carrying_patient and a.right_hand.empty() and said(@a,"hands are occupied carrying a patient"));
+    npc@ nearby_dog=host.npcs.by_id("plaza_dog");
+    place(nearby_dog,123,20);nearby_dog.animal.next_step=host.tick+1200;
+    nearby_dog.animal.next_need=host.tick+1200;nearby_dog.animal.hunger=50;
+    host.give(A,"bread");a.pick_menu("animal:feed:plaza_dog","bag:bread");pump();
+    check("a carried patient blocks an animal supply choice without changing its hunger",
+        a.carrying_patient and nearby_dog.animal.hunger==50 and said(@a,"Get beside the animal on foot"));
+    there(A,130,22);a.use_here();pump();
+    check("Enter outside reception sets the patient down without fees",!a.carrying_patient and !whom.care_hidden and whom.care_owner==A and purse(A)==20 and field_string(profile(A),"pending").find("130,21,0")>=0);
+    a.use_here();pump();there(A,133,22);
+    check("patient may be picked up again for transport",a.carrying_patient and whom.care_hidden);
+    host.shutdown();@host=cold;
+    check("cold server opens encrypted care index",host.start(PORT+1,KEY,true));host.set_quiet();
+    @whom=host.npcs.by_id("nurse_roya");
+    ar.sign_in("127.0.0.1",PORT+1,A,PASS);br.sign_in("127.0.0.1",PORT+1,B,PASS);
+    for(uint i=0;i<450 and (!ar.in_world or !br.in_world);i++)pump(1);
+    check("shutdown puts patient down in last area; cold boot restores responsibility",ar.in_world and br.in_world and !ar.carrying_patient and !whom.care_hidden and whom.care_owner==A and whom.x==133 and whom.y==21 and field_string(profile(A),"pending").find("133,21,0")>=0);
+    ar.use_here();pump();there(A,126,36);
+    string stage=path(A)+".tmp";bool blocked=directory_create(stage);ar.use_here();pump();
+    check("failed admission save keeps patient in arms and charges nothing",blocked and ar.carrying_patient and whom.care_owner==A and purse(A)==20 and said(@ar,"could not record the admission"));
+    if(blocked)directory_delete(stage);
+    ar.use_here();pump();ar.use_here();pump();
+    check("successful intake pays 12 once, updates purse and removes the pending case",!ar.carrying_patient and whom.care_hidden and whom.care_owner.empty() and purse(A)==8 and ar.money==8 and profile(A) is null and purse(B)==20);
+    check("care takes time instead of making the nurse immediately available",whom.care_recover_at>0);
+    ticks(NPC_RECOVERY_TIME+30);
+    check("recovered nurse is back at the authored practice bay",!whom.care_hidden and whom.care_recover_at==0 and whom.x==168 and whom.y==46);
+    npc@ whom2=host.npcs.by_id("care_mina");there(A,122,20);place(whom2,123,20);pump();toss(@ar,"stone");
+    check("second live throw records the distinct patient",whom2.care_owner==A and field_string(profile(A),"pending").starts_with("care_mina,"));
+    there(A,122,20);ar.use_here();pump();there(A,126,36);ar.use_here();pump();ar.ask_health();pump();
+    check("low balance admits anyway and creates a 12-coin bill named in H",!ar.carrying_patient and purse(A)==8 and field_int(profile(A),"bills")==12 and said(@ar,"You owe 12 coins for care"));
+    ar.use_here();pump();
+    check("unaffordable bill does not spend any coins",purse(A)==8 and field_int(profile(A),"bills")==12 and said(@ar,"need 12 coins"));
+    host.shutdown();@host=again;
+    check("second cold server opens the account with just a bill",host.start(PORT+2,KEY,true));host.set_quiet();
+    ar2.sign_in("127.0.0.1",PORT+2,A,PASS);for(uint i=0;i<450 and !ar2.in_world;i++)pump(1);
+    check("bill survives restart without a second pending patient",ar2.in_world and field_int(profile(A),"bills")==12 and field_string(profile(A),"pending").empty());
+    npc@ mara=host.npcs.by_id("mara");there(A,111,19);place(mara,111,19);ar2.work();pump();host.give(A,"dirt",5);place(mara,111,19);ar2.work();pump();
+    check("player can earn coins through the normal gathering job",ar2.money==28);
+    there(A,126,36);blocked=directory_create(stage);ar2.use_here();pump();
+    check("failed payment does not spend or erase the bill",blocked and ar2.money==28 and field_int(profile(A),"bills")==12 and said(@ar2,"not charged"));
+    if(blocked)directory_delete(stage);
+    ar2.use_here();pump();ar2.use_here();pump();
+    check("one bill payment debits 12 once and clears the care index",ar2.money==16 and purse(A)==16 and profile(A) is null and !file_exists(path(A)+".npc-care"));
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

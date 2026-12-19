@@ -1,0 +1,76 @@
+/* player.nvgt - the client's copy of the player.
+ *
+ * There are two player classes on purpose, and they are not duplicates.
+ *
+ *   connected_player  (server/includes/game_server.nvgt) -- the truth.
+ *                     Position, velocity, hands, health. Nothing else may
+ *                     change it.
+ *   client_player     (this file) -- what the client needs to make sound. A
+ *                     copy of the server's answer, plus presentation state
+ *                     the server has no reason to carry.
+ *
+ * **The server is master.** Every field here that also exists on the server is
+ * written only by drain_session(), from the session's copy of the last state
+ * packet. The client never computes its own position; it is told, and it turns
+ * being told into audio.
+ *
+ * The fields that live *only* here are the giveaway for why the split is worth
+ * having: how far you have walked since the last footstep, and what was last
+ * announced, are questions about this player's ears. They would be pure
+ * overhead in a server holding a thousand of them, and they must not be part of
+ * what a snapshot carries.
+ */
+
+class client_player {
+	// --- Mirrored from the server. Never written except by drain_session(). ---
+	string name;
+	// Whole 50 cm units, as the world is. See shared/units.nvgt.
+	int x = 0;
+	int y = 0;
+	int z = 0;
+	double facing = 0.0;
+	bool airborne = false;
+
+	// --- Client-only presentation state. The server neither knows nor cares. ---
+	int step_accumulator = 0;        // units walked since the last footstep
+	string last_announced;           // so a place is not named twice running
+	string current_surface = "carpet";
+
+	/* Accumulate distance and report whether a footstep is due.
+	 *
+	 * Client-side because it is a question about what to play, not about where
+	 * anyone is. The server tells us how far we actually moved; deciding how
+	 * much of that is a footstep is ours.
+	 *
+	 * Whole units on both sides now, so this is exact -- there is no drift to
+	 * accumulate and no fraction of a step left over at the end of a walk.
+	 */
+	bool advance_step(int travelled, int step_length) {
+		if (travelled <= 0) return false;
+		step_accumulator += travelled;
+		if (step_accumulator < step_length) return false;
+		step_accumulator -= step_length;
+		return true;
+	}
+
+	void reset_steps() { step_accumulator = 0; }
+
+	/* Whether a beacon sweep is due.
+	 *
+	 * A pure function of the tick and the last sweep, separated from the sound
+	 * so the timing can actually be asserted -- the playback itself can only be
+	 * confirmed by listening, and this is the part that can go wrong silently.
+	 */
+	private uint64 last_beacon = 0;
+	bool beacon_due(uint64 tick_now, uint64 every_ticks, bool enabled) {
+		if (!enabled) return false;
+		if (last_beacon != 0 and tick_now - last_beacon < every_ticks) return false;
+		last_beacon = tick_now == 0 ? 1 : tick_now;
+		return true;
+	}
+	void reset_beacon() { last_beacon = 0; }
+
+	vector get_position() const property {
+		return vector(float(x), float(y), float(z));
+	}
+}

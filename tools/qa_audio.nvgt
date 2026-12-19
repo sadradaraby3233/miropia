@@ -1,0 +1,10 @@
+// Included only by the Windows QA command after a native build finds no
+// output device. It never belongs in a normal client build or delivery.
+bool configure_qa_audio() {
+    try { audio_engine@ device = sound_default_engine; }
+    catch { println("Physical playback unavailable; opening the software QA engine."); }
+    audio_engine@ qa = audio_engine(AUDIO_ENGINE_NO_DEVICE | AUDIO_ENGINE_PERCENTAGE_ATTRIBUTES | AUDIO_ENGINE_NO_CLIP, 48000, 2);
+    @sound_default_engine = qa;
+    return true;
+}
+const bool qa_audio_active = configure_qa_audio();

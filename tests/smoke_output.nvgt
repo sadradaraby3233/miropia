@@ -1,0 +1,94 @@
+#include "../client/includes/output.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	output.test_mode = true;
+
+	tlog("-- ambient never talks over a response --");
+	output.test_busy = true;
+	bool said = output.say("your bedroom", SPEECH_AMBIENT);
+	check("ambient dropped while speaking", !said);
+	check("nothing recorded as spoken", output.spoken.length() == 0);
+	tlog("");
+
+	tlog("-- response and critical always get through --");
+	output.spoken.resize(0);
+	output.test_busy = true;
+	check("response speaks while busy", output.say("health 100", SPEECH_RESPONSE));
+	check("critical speaks while busy", output.say("you died", SPEECH_CRITICAL));
+	check("both recorded", output.spoken.length() == 2, "got " + output.spoken.length());
+	tlog("");
+
+	tlog("-- ambient speaks when idle --");
+	output.spoken.resize(0);
+	output.test_busy = false;
+	check("ambient speaks when quiet", output.say("the street", SPEECH_AMBIENT));
+	tlog("");
+
+	tlog("-- a key press interrupts --");
+	output.test_busy = true;
+	output.interrupt_for_input();
+	check("no longer speaking after keypress", output.say("now audible", SPEECH_AMBIENT));
+	tlog("");
+
+	tlog("-- stopping a tracked NPC cannot stop an unrelated response --");
+	check("a named ambient line starts while quiet",output.say_npc_ambient(17,"Farah says hello"));
+	output.test_busy=true;output.stop_npc_ambient(18);
+	check("unknown stop leaves speech alone",output.test_busy);
+	output.stop_npc_ambient(17);
+	check("matched stop ends the ambient line",!output.test_busy);
+	output.say_npc_ambient(19,"Darya says hello");output.say("Health 100",SPEECH_RESPONSE);
+	output.test_busy=true;output.stop_npc_ambient(19);
+	check("late stop cannot cut off a direct response",output.test_busy);
+	output.interrupt_for_input();
+
+	tlog("-- verbosity gates detail, not essentials --");
+	output.spoken.resize(0);
+	output.verbosity = VERBOSITY_NORMAL;
+	check("verbose-only detail suppressed at normal",
+		!output.say("a wide oak bed with a blue blanket", SPEECH_RESPONSE, VERBOSITY_VERBOSE));
+	check("plain name still spoken at normal",
+		output.say("your bed", SPEECH_RESPONSE));
+	output.verbosity = VERBOSITY_VERBOSE;
+	check("detail spoken at verbose",
+		output.say("a wide oak bed with a blue blanket", SPEECH_RESPONSE, VERBOSITY_VERBOSE));
+	output.verbosity = VERBOSITY_TERSE;
+	check("normal-level text suppressed at terse",
+		!output.say("you have entered", SPEECH_AMBIENT, VERBOSITY_NORMAL));
+	tlog("");
+
+	tlog("-- empty text is never spoken --");
+	check("empty string refused", !output.say("", SPEECH_CRITICAL));
+	tlog("");
+
+	tlog("-- history is newest first and capped --");
+	output.clear_history();
+	output.verbosity = VERBOSITY_NORMAL;
+	output.test_busy = false;
+	output.say("first", SPEECH_RESPONSE);
+	output.say("second", SPEECH_RESPONSE);
+	output.say("third", SPEECH_RESPONSE);
+	string[]@ h = output.get_history();
+	check("history has 3", h.length() == 3, "got " + h.length());
+	check("newest first", h[0] == "third" and h[2] == "first", h[0] + "/" + h[2]);
+	for (uint i = 0; i < 400; i++) output.say("line " + i, SPEECH_RESPONSE);
+	check("history capped at " + HISTORY_MAX, output.history_count == HISTORY_MAX, "got " + output.history_count);
+	@h = output.get_history();
+	check("cap keeps newest", h[0] == "line 399", h[0]);
+	tlog("");
+
+	tlog("-- voice config round-trips through speech.nvgt --");
+	string cfg = output.dump_voice_config();
+	check("dump is non-empty", !cfg.empty(), cfg);
+	check("reload accepts it", output.load_voice_config(cfg));
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

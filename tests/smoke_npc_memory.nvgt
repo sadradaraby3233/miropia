@@ -1,0 +1,55 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37583;
+const string KEY="npc-memory-fixture-key",PASS="Fixture7!x",A="memoryalpha",B="memorybeta";
+game_server srv,cold;
+game_server@ host;
+session a,b,ar,br;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();ar.poll();br.poll();wait(4);} }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+void place(npc@ n,int x,int y,int z=0) { n.x=x;n.y=y;n.z=z; }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(); }
+string memory(const string&in name) { stored_account r;return host.accounts.load(name,r)?string_base64_decode(r.npc_memory_data):""; }
+void main() {
+    npc_memory_book bounded;
+    for(uint i=0;i<65;i++) {
+        npc sample;sample.id="fictional_"+i;sample.say_line("returning","Hello again.");bounded.remember(sample,i%2==0);
+    }
+    npc_memory_book reloaded;reloaded.load(bounded.serialise());
+    check("the 64-slot memory round trip evicts the oldest, not the most recent",reloaded.people.length()==64 and reloaded.index_of("fictional_0")<0 and reloaded.index_of("fictional_64")==63 and reloaded.gifted[63]);
+    clean();@host=srv;check("server starts with pinned Eastgate actors",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two independent people joined",a.in_world and b.in_world);
+    npc@ mara=host.npcs.by_id("mara"),tomas=host.npcs.by_id("tomas");
+    there(A,120,20);there(B,119,20);place(mara,121,20);place(tomas,127,20);
+    a.talk();pump();check("Mara gives the original first-time line, not a remembered visit",said(@a,"Morning. Cold out, is it not.") and !said(@a,"Back again?"));
+    place(mara,121,20);a.use_here();pump();
+    check("Enter opens the named nearby person menu",a.menu_name=="person:mara" and a.menu_items.find("Talk to Mara")>=0);
+    a.pick_menu(a.menu_name,"talk");pump();
+    check("second conversation with the same NPC uses the returning line",said(@a,"Back again? It is good to have company"));
+    place(mara,121,20);b.talk();pump();
+    check("the same NPC sees the second account as a first-time visitor",said(@b,"Morning. Cold out") and !said(@b,"Back again?"));
+    place(mara,121,20);a.use_here();pump();a.pick_menu(a.menu_name,"give");pump();
+    check("gift menu binds Mara's stable ID before bag selection",a.menu_name=="give:mara");
+    host.give(A,"book");place(mara,133,20);place(tomas,121,20);a.give_item("book","mara");pump();a.ask_inventory();pump();
+    check("a stale gift selection doesn't retarget to the person who walked closer",said(@a,"That person is no longer close enough") and a.carrying.find("book,1,")>=0 and memory(A).find("tomas")==-1);
+    place(mara,121,20,2);a.give_item("book","mara");pump();
+    check("floor checks refuse interaction through a different level",a.carrying.find("book,1,")>=0 and memory(A).find("mara,1")==-1);
+    place(mara,121,20);string stage=path(A)+".tmp";bool blocked=directory_create(stage);a.give_item("book","mara");pump();a.ask_inventory();pump();
+    check("failed gift save keeps both the book and visiting-only memory",blocked and said(@a,"The gift could not be saved") and a.carrying.find("book,1,")>=0 and memory(A).find("mara,1")==-1);
+    if(blocked)directory_delete(stage);
+    place(mara,121,20);a.give_item("book","mara");pump();
+    check("giving once consumes the item and immediately saves private gift memory",a.carrying.find("book,1,")==-1 and memory(A)=="mara,1" and said(@a,"Ha. Well, I will not say no."));
+    host.shutdown();@host=cold;
+    check("cold server loads both saves",host.start(PORT+1,KEY,true));host.set_quiet();
+    ar.sign_in("127.0.0.1",PORT+1,A,PASS);br.sign_in("127.0.0.1",PORT+1,B,PASS);
+    for(uint i=0;i<450 and (!ar.in_world or !br.in_world);i++)pump(1);
+    @mara=host.npcs.by_id("mara");place(mara,121,20);ar.talk();pump();place(mara,121,20);br.talk();pump();
+    check("cold boot remembers the gift for its giver, and just the visit for the other player",ar.in_world and br.in_world and said(@ar,"I still remember what you brought me") and said(@br,"Back again?") and !said(@br,"I still remember what you brought me"));
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

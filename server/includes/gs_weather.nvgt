@@ -1,0 +1,186 @@
+/* Persistent world calendar and the authored Eastgate forecast. Weather age
+ * advances while the world is running, not while the host is offline. */
+const string[] WEATHER_KINDS={"clear","drizzle","rain","wind","flurries","snow"};
+const string[] WEATHER_BASES={"grass","lawn","shortgrass","leaves","gravel","concrete","stone","cement","marble","soil","dirt","mud","deck","wood","plank"};
+const string[] WEATHER_PAVEMENT={"concrete","stone","cement","marble","gravel"};
+const uint64 WEATHER_AGE_LIMIT=900000000000000,WEATHER_PHASES_PER_DAY=4;
+class weather_period { string name;string[] pattern; }
+class weather_region { int min_x,min_y,max_x,max_y,min_z,max_z; string roof; }
+class weather_catalog { uint64 phase_ticks,days;weather_period@[] seasons;weather_region@[] roofs,lows; }
+
+mixin class gs_weather {
+    private weather_region@ read_weather_region(json_object@ j,bool roof) {
+        weather_region b;
+        if(@j==null or !bounded_build_integer(field_string(j,"minX"),b.min_x) or !bounded_build_integer(field_string(j,"maxX"),b.max_x)
+            or !bounded_build_integer(field_string(j,"minY"),b.min_y) or !bounded_build_integer(field_string(j,"maxY"),b.max_y)
+            or !bounded_build_integer(field_string(j,"minZ","0"),b.min_z) or !bounded_build_integer(field_string(j,"maxZ","8"),b.max_z)
+            or b.min_x>b.max_x or b.min_y>b.max_y or b.min_z>b.max_z)return null;
+        b.roof=field_string(j,"roof");if(roof and b.roof!="roof" and b.roof!="metal")return null;
+        return @b;
+    }
+    private weather_catalog@ parse_weather(json_object@ j) {
+        if(@j==null or !j.is_array("seasons") or !j.is_array("roofs") or !j.is_array("lowSpots"))return null;
+        int phase,days;
+        if(!bounded_build_integer(field_string(j,"phaseTicks"),phase) or phase<120 or phase>86400
+            or !bounded_build_integer(field_string(j,"daysPerSeason"),days) or days<1 or days>31)return null;
+        weather_catalog data;data.phase_ticks=uint64(phase);data.days=uint64(days);
+        json_array@ seasons=j.get_array("seasons"),roofs=j.get_array("roofs"),lows=j.get_array("lowSpots");
+        if(seasons.length()<2 or seasons.length()>8 or roofs.length()>256 or lows.length()>256)return null;
+        for(uint i=0;i<seasons.length();i++) {
+            json_object@ row=cast<json_object@>(seasons[i]);if(@row==null or !row.is_array("pattern"))return null;
+            weather_period season;season.name=field_string(row,"name");json_array@ kinds=row.get_array("pattern");
+            if(!content_text(season.name,24) or kinds.length()<2 or kinds.length()>24)return null;
+            for(uint k=0;k<kinds.length();k++) {
+                string name=string(kinds[k]);if(WEATHER_KINDS.find(name)<0)return null;season.pattern.insert_last(name);
+            }
+            data.seasons.insert_last(@season);
+        }
+        for(uint i=0;i<roofs.length();i++) {
+            weather_region@ r=read_weather_region(cast<json_object@>(roofs[i]),true);if(@r==null)return null;data.roofs.insert_last(r);
+        }
+        for(uint i=0;i<lows.length();i++) {
+            weather_region@ r=read_weather_region(cast<json_object@>(lows[i]),false);if(@r==null)return null;data.lows.insert_last(r);
+        }
+        return @data;
+    }
+    private bool parse_weather_age(const string&in raw,uint64 &out age) {
+        age=0;if(raw.empty() or raw.length()>15)return false;
+        for(uint i=0;i<raw.length();i++) {
+            string c=raw.substr(i,1);if(c<"0" or c>"9")return false;
+            age=age*10+uint64(parse_int(c));
+        }
+        return age<WEATHER_AGE_LIMIT;
+    }
+    private void load_weather() {
+        @weather=null;weather_epoch=0;weather_start=clock.tick_count;last_weather_phase=0;
+        weather_tick_due=0;weather_send_due=0;weather_flush_due=weather_start+900;weather_wet_due=weather_start+TICK_RATE;
+        weather_surface_wet=0;weather_snow=0;weather_kind="clear";weather_save_allowed=true;
+        string text=read_whole(server_file("data/weather.json"));if(text.empty())return;
+        if(text.length()>160000) { log("WEATHER catalog exceeds its size limit.");return; }
+        try { @weather=parse_weather(parse_json(text)); } catch { @weather=null; }
+        if(@weather==null) { log("WEATHER invalid forecast catalog.");return; }
+        weather_clock_path=players_dir()+"weather-clock.dat";
+        string bak=weather_clock_path+".bak";uint64 age;
+        if(file_exists(weather_clock_path) and parse_weather_age(read_whole(weather_clock_path),age))weather_epoch=age;
+        else if(file_exists(bak) and parse_weather_age(read_whole(bak),age)) {
+            weather_epoch=age;
+            if(file_exists(weather_clock_path) and !file_delete(weather_clock_path))weather_save_allowed=false;
+            else if(!file_move(bak,weather_clock_path))weather_save_allowed=false;
+        } else if(file_exists(weather_clock_path) or file_exists(bak)) {
+            weather_save_allowed=false;log("WEATHER checkpoint unreadable, preserving the file rather than overwriting it.");
+        }
+        last_weather_phase=weather_phase();update_weather_climate();
+        log("WEATHER loaded "+weather.seasons.length()+" seasons and "+weather.roofs.length()+" local shelters.");
+    }
+    private uint64 weather_age() { return weather_epoch+(clock.tick_count-weather_start); }
+    private uint64 weather_phase() { return @weather==null?0:weather_age()/weather.phase_ticks; }
+    private uint season_number(uint64 phase) { return uint(phase/(weather.days*WEATHER_PHASES_PER_DAY)%weather.seasons.length()); }
+    private string weather_at_phase(uint64 phase) {
+        weather_period@ s=weather.seasons[season_number(phase)];return s.pattern[uint(phase%(weather.days*WEATHER_PHASES_PER_DAY)%s.pattern.length())];
+    }
+    private double weather_clamp(double value) { return value<0?0:(value>1?1:value); }
+    private void update_weather_climate() {
+        if(@weather==null)return;
+        uint64 phase=weather_phase();double wet=0,snow=0;
+        for(uint64 q=phase>14?phase-14:0;q<=phase;q++) {
+            double f=q==phase?double(weather_age()%weather.phase_ticks)/double(weather.phase_ticks):1.0;
+            string kind=weather_at_phase(q);bool winter=weather.seasons[season_number(q)].name.lower()=="winter";
+            wet=weather_clamp(wet+f*(kind=="rain"?1.25:(kind=="drizzle"?0.65:(kind=="wind"?-0.9:-0.53))));
+            snow=weather_clamp(snow+f*(kind=="snow"?0.95:(kind=="flurries"?0.48:(kind=="rain"?-1.2:(winter?-0.12:-0.85)))));
+        }
+        weather_surface_wet=wet;weather_snow=snow;weather_kind=weather_at_phase(phase);
+    }
+    private bool weather_contains(weather_region@ r,int x,int y,int z) {
+        return x>=r.min_x and x<=r.max_x and y>=r.min_y and y<=r.max_y and z>=r.min_z and z<=r.max_z;
+    }
+    private string weather_roof(int x,int y,int z) {
+        if(@weather==null)return "";
+        for(uint i=0;i<weather.roofs.length();i++)if(weather_contains(weather.roofs[i],x,y,z))return weather.roofs[i].roof;
+        return "";
+    }
+    private string weather_surface(int x,int y,int z) {
+        string base=w.surface_at(x,y,z);
+        if(!feature_on("weather") or @weather==null or (weather_snow<0.16 and weather_surface_wet<0.16)
+            or !weather_roof(x,y,z).empty() or WEATHER_BASES.find(base)<0)return base;
+        if(weather_snow>=0.16)return "snow";
+        if(weather_surface_wet>=0.36)for(uint i=0;i<weather.lows.length();i++)if(weather_contains(weather.lows[i],x,y,z))return "puddle";
+        return WEATHER_PAVEMENT.find(base)>=0?"wetconcrete":base;
+    }
+    private string weather_word(const string&in kind) {
+        if(kind=="rain")return "Rain";if(kind=="drizzle")return "Light rain";if(kind=="wind")return "Windy";
+        if(kind=="snow")return "Snowfall";if(kind=="flurries")return "Snow flurries";return "Clear skies";
+    }
+    private string weather_title() { return weather.seasons[season_number(weather_phase())].name+". "+weather_word(weather_kind)+"."; }
+    private void describe_weather(connected_player@ p) {
+        if(@weather==null) { notify(p.peer_id,"This world does not have changing weather.");return; }
+        uint64 phase=weather_phase();string roof=weather_roof(p.x,p.y,p.z),surface=weather_surface(p.x,p.y,p.z),floor_hint;
+        if(surface=="puddle")floor_hint=" You are standing in a puddle.";
+        else if(surface=="snow")floor_hint=" Snow is slowing movement here.";
+        else if(surface=="wetconcrete")floor_hint=" The pavement here is wet.";
+        notify(p.peer_id,weather_title()+" Day "+(1+phase/WEATHER_PHASES_PER_DAY%weather.days)+" of "+weather.days+" this season. You are "+(roof.empty()?"outdoors":"under cover")+"."+floor_hint
+            +" Next forecast: "+weather_word(weather_at_phase(phase+1)).lower()+".");
+    }
+    private double weather_walk_factor(connected_player@ p) {
+        return weather_snow<0.16 or weather_surface(p.x,p.y,p.z)!="snow"?1.0:floor((0.8-0.22*weather_snow)*100.0+0.5)/100.0;
+    }
+    private bool weather_bike_on_snow(connected_player@ p) {
+        return weather_snow>=0.16 and weather_surface(p.x,p.y,p.z)=="snow";
+    }
+    private void weather_step_on_ground(connected_player@ p,const string&in before,bool running,int course) {
+        if(!running or @weather==null or !feature_on("weather") or is_down(p) or p.airborne or clock.tick_count<p.weather_next_slip
+            or before=="puddle" or weather_surface(p.x,p.y,p.z)!="puddle")return;
+        double pace=to_metres(STEP_LENGTH)*TICK_RATE/double(step_cadence(p,true,false,course));
+        if(course%90!=0)pace*=sqrt(2.0);
+        if(pace<2.5)return;
+        p.weather_next_slip=clock.tick_count+150;
+        cancel_pending_step(p);release_npc_patient(p,true);let_go(p);
+        p.down_until=clock.tick_count+43;p.down_told=false;p.wetness=p.wetness+14.0>100.0?100.0:p.wetness+14.0;mark_dirty(p);
+        notify(p.peer_id,"You slip in the puddle and fall. Walk slowly through standing water.","tiles/puddle/trip");
+        heard_by_others(p,"tiles/puddle/trip");
+    }
+    private void weather_exposure() {
+        if(clock.tick_count<weather_wet_due)return;
+        uint64 seconds=1+(clock.tick_count-weather_wet_due)/TICK_RATE;weather_wet_due+=seconds*TICK_RATE;
+        if(!feature_on("weather") or (weather_kind!="rain" and weather_kind!="drizzle" and weather_kind!="snow"))return;
+        double amount=double(seconds)*(weather_kind=="rain"?1.7:0.45);
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];
+            if(p.playing and weather_roof(p.x,p.y,p.z).empty())p.wetness=p.wetness+amount>100.0?100.0:p.wetness+amount;
+        }
+    }
+    private void publish_weather(connected_player@ p,bool climate_announce=false) {
+        bool enabled=@weather!=null and feature_on("weather");
+        string season=enabled?weather.seasons[season_number(weather_phase())].name:"",kind=enabled?weather_kind:"clear",roof=enabled?weather_roof(p.x,p.y,p.z):"";
+        string surface=weather_surface(p.x,p.y,p.z);double factor=weather_walk_factor(p);
+        string climate=season+","+kind,stamp=climate+","+roof+","+surface+","+factor;
+        if(p.last_weather==stamp)return;
+        bool changed=climate!=p.last_weather_climate and !p.last_weather_climate.empty();
+        p.last_weather=stamp;p.last_weather_climate=climate;
+        json_object j;j.set("action",ACT_WEATHER_STATE);j.set("kind",kind);j.set("season",season);j.set("roof",roof);
+        j.set("surface",surface);j.set("weather_walk",factor);
+        if(enabled and climate_announce and changed)j.set("announce",weather_title());
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private void flush_weather_clock() {
+        if(@weather==null or !weather_save_allowed)return;
+        string file_path=weather_clock_path,staged=file_path+".tmp",backup=file_path+".bak",doc=""+weather_age();
+        file f;if(!f.open(staged,"wb")) { log("WEATHER clock could not stage its checkpoint.");return; }
+        uint len=f.write(doc);f.close();
+        if(len!=doc.length() or read_whole(staged)!=doc) { file_delete(staged);return; }
+        if(file_exists(file_path) and ((file_exists(backup) and !file_delete(backup)) or !file_move(file_path,backup))) { file_delete(staged);return; }
+        if(file_move(staged,file_path)) { if(file_exists(backup))file_delete(backup);return; }
+        file_delete(staged);if(!file_exists(file_path) and file_exists(backup))file_move(backup,file_path);
+        log("WEATHER clock kept its last complete checkpoint.");
+    }
+    private void step_weather() {
+        if(@weather==null)return;
+        uint64 phase=weather_phase();bool changed=phase!=last_weather_phase;
+        if(changed or clock.tick_count>=weather_tick_due) { update_weather_climate();weather_tick_due=clock.tick_count+15; }
+        if(changed or clock.tick_count>=weather_send_due) {
+            for(uint i=0;i<players.length();i++)if(players[i].playing)publish_weather(players[i],changed);
+            weather_send_due=clock.tick_count+12;
+        }
+        weather_exposure();
+        if(changed or clock.tick_count>=weather_flush_due) { last_weather_phase=phase;weather_flush_due=clock.tick_count+900;flush_weather_clock(); }
+    }
+}

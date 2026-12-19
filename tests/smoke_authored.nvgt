@@ -1,0 +1,96 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37547;
+const string KEY="authored-fixture-key",PASS="Fixture7!x", AUTHOR="filesoperator", USER="filesguest", ID="authored_fixture", RACE="authored_race";
+const string ACTIVE="../server/map/starting.map", MAP="../server/map/"+ID+".map", MAP_RACE="../server/map/"+RACE+".map", ITEM="../server/items/bread.json";
+game_server srv;
+session editor,other;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); editor.poll(); other.poll(); wait(4); } }
+void clean() {
+    string[] names={AUTHOR,USER};
+    for (uint i=0;i<names.length();i++) {
+        string path="../server/players/"+names[i]+".plinfo";
+        if(file_exists(path)) file_delete(path);
+    }
+}
+bool write_text(const string&in path,const string&in text) {
+    file f; if(!f.open(path,"wb")) return false;
+    uint n=f.write(text); f.close(); return n==text.length();
+}
+bool read_line(const string&in kind,const string&in id,int line) {
+    editor.edit_content("file_read",kind,id,""+line); pump();
+    return editor.content_ready and editor.content_phase=="line";
+}
+string draft_line(const string&in line,const string&in expected) {
+    editor.edit_content("file_preview","","",line,expected); pump();
+    return editor.content_phase=="confirm"?editor.content_token:"";
+}
+string draft_map(const string&in id,const string&in label,const string&in width,const string&in height) {
+    editor.edit_content("file_create_map","map",id,label,width,height); pump();
+    return editor.content_phase=="confirm"?editor.content_token:"";
+}
+bool apply(const string&in token) {
+    editor.edit_content("file_apply","","","","","",token); pump();
+    return editor.content_phase=="applied";
+}
+int line_count(const string&in source) {
+    int n=0;
+    for (uint i=0;i<source.length();i++) if (source.substr(i,1)=="\n") n++;
+    return n+(source.ends_with("\n")?0:1);
+}
+void main() {
+    string old_active=read_whole(ACTIVE),old_item=read_whole(ITEM);
+    if (old_active.empty() or old_item.empty() or file_exists(MAP) or file_exists(MAP_RACE) or directory_exists(MAP) or directory_exists(MAP_RACE)) {
+        check("use a disposable authored-file fixture",false); tlog("1 FAILURES"); tlog_close(); return;
+    }
+    clean();
+    check("server started",srv.start(PORT,KEY,true)); srv.set_quiet();
+    stored_account a; string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(AUTHOR,"files@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,a);
+    a.rank="developer"; check("developer fixture saved",v.ok and srv.accounts.save(a));
+    editor.sign_in("127.0.0.1",PORT,AUTHOR,PASS);
+    other.create_account("127.0.0.1",PORT,USER,PASS,"other@example.com",1994,4,4);
+    for (uint i=0;i<400 and (!editor.in_world or !other.in_world);i++) pump(1);
+    check("both real clients joined",editor.in_world and other.in_world);
+    editor.ask_menu("developer"); pump();
+    check("operator has Authored files in Alt+D",editor.menu_items.find("Authored files|authored_files")>=0);
+    other.edit_content("file_read","item","bread","1"); pump();
+    check("unprivileged player cannot read authored lines",other.content_phase=="error" and other.content_title.find("Developer or Keystone")>=0);
+    check("path traversal and non-authored sectors are rejected",!read_line("map","../players/account",1) and !read_line("data","developer-policy",1));
+    check("invalid map bounds are rejected before creating anything",draft_map(ID,"Fixture map","0","20").empty() and !file_exists(MAP));
+    string token=draft_map(ID,"Fixture map","20","15");
+    uint signs_before=srv.loader.signs.all.length();
+    check("new map preview has a token without creating it or moving the world",!token.empty() and !file_exists(MAP) and read_whole(ACTIVE)==old_active and srv.loader.signs.all.length()==signs_before);
+    check("confirmed new map is saved without loading it",apply(token) and file_exists(MAP) and srv.w.bound_x==184 and read_whole(ACTIVE)==old_active);
+    string proposed=read_whole(MAP);
+    check("existing map IDs cannot be replaced with a creation request",draft_map(ID,"Overwrite attempt","20","15").empty() and read_whole(MAP)==proposed);
+    token=draft_map(RACE,"Race test","24","24");
+    string unrelated="general concrete someone else made this\nbounds 24 24 12\nspawn 0 0 0 0\n";
+    bool competing=write_text(MAP_RACE,unrelated);
+    check("new file created by another writer after preview is left intact",competing and !token.empty() and !apply(token) and read_whole(MAP_RACE)==unrelated);
+    check("read an exact authored line before editing",read_line("map",ID,2) and editor.content_first=="bounds 20 15 12");
+    check("invalid complete map is refused, even if the line itself looked valid",draft_line("bounds 0 0 0",editor.content_first).empty() and read_whole(MAP)==proposed);
+    check("read the next line to append",read_line("map",ID,4) and editor.content_first.empty());
+    token=draft_line("sign 2 2 2 2 0 2 A new offline sign.","");
+    check("validated map line edit applies to the saved inactive map",!token.empty() and apply(token) and read_whole(MAP).find("A new offline sign")>=0 and srv.loader.signs.all.length()==signs_before);
+    string replacement=read_whole(MAP);
+    world shadow; map_loader loaded; loaded.init(@shadow); map_load_result map_result=loaded.load_text(replacement);
+    check("the saved map reopens with bounds, a walkable spawn and the new sign",map_result.ok and shadow.bound_x==20 and shadow.bound_y==15 and loaded.signs.all.length()==1 and shadow.passable(map_result.spawn_x,map_result.spawn_y,map_result.spawn_z));
+    check("live map's append line can be read without moving the world",read_line("map","starting",line_count(old_active)+1));
+    token=draft_line("sign 77 76 77 76 0 2 A next load sign.","");
+    check("a broad active map edit stays deferred until next load",!token.empty() and apply(token) and read_whole(ACTIVE).find("A next load sign")>=0 and srv.loader.signs.all.length()==signs_before);
+    check("the raw editor exposes the original item ID line",read_line("item","bread",2) and editor.content_first.find("bread")>=0);
+    check("raw edits cannot change protected identities",draft_line("  \"name\": \"fakebread\",",editor.content_first).empty() and read_whole(ITEM)==old_item);
+    check("supported item description line can be selected",read_line("item","bread",3) and editor.content_first.find("description")>=0);
+    string old=editor.content_first;
+    check("the editor refuses invalid complete JSON",draft_line("  \"description\": ,",old).empty() and read_whole(ITEM)==old_item);
+    token=draft_line("  \"description\": \"A carefully authored fixture loaf.\",",old);
+    check("valid one-line edit saves and applies without changing other fields",!token.empty() and apply(token) and srv.details.get("bread").description=="A carefully authored fixture loaf." and srv.items.display_of("bread")=="bread");
+    check("only the selected line of the item changed",read_whole(ITEM)==old_item.replace(old,"  \"description\": \"A carefully authored fixture loaf.\","));
+    srv.shutdown(); clean();
+    check("fixture file contents restored",write_text(ACTIVE,old_active) and write_text(ITEM,old_item));
+    if(file_exists(MAP)) file_delete(MAP); if(file_exists(MAP_RACE)) file_delete(MAP_RACE);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

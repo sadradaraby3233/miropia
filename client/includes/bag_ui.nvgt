@@ -1,0 +1,239 @@
+/* bag_ui.nvgt - the bag, browsed the way the reference browses it.
+ *
+ * Vengeance of the Mocking Jay's inventory screen is the model, because its
+ * key layout is the one this audience already knows:
+ *
+ *     up / down       move through what you carry
+ *     home / end      first and last
+ *     left / right    put the item in your left or right hand
+ *     delete / enter  drop it on the ground
+ *     shift+enter     set down a mug with water
+ *     space           describe it
+ *     escape          close the bag
+ *
+ * Every outcome is the server's. This screen names an item and a verb and
+ * nothing else; it does not decide what happened, and its list is refreshed
+ * from what the server says you carry.
+ */
+
+#include "session.nvgt"
+#include "output.nvgt"
+#include "input_modes.nvgt"
+#include "world_audio.nvgt"
+
+funcdef void bag_pump_callback();
+
+class bag_entry {
+	string item;       // the kind id, which is what everything else keys off
+	string display;    // and what it is called out loud
+	int count;
+	double kg = 0.0;   // always kilograms; how it is said is a setting
+}
+
+bag_entry@[]@ parse_bag(const string&in carrying) {
+	bag_entry@[] found;
+	if (carrying.empty()) return found;
+	string[]@ entries = carrying.split(";");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 2) continue;
+		bag_entry@ e = bag_entry();
+		e.item = f[0];
+		e.count = parse_int(f[1]);
+		if (f.length() > 2) e.kg = parse_double(f[2]);
+		e.display=f.length()>3?f[3]:f[0];
+		for(uint j=4;j<f.length();j++)e.display+=","+f[j];
+		e.display=track_unpack_label(e.display);
+		if (e.count > 0) found.insert_last(@e);
+	}
+	return found;
+}
+
+string bag_enter_action(const string&in kind,bool shift,bool ctrl,bool alt) {
+    if(ctrl or alt)return "";
+    if(shift)return kind=="mug"?"filled_mug":"";
+    return "drop";
+}
+
+class bag_screen {
+	private session@ link;
+	private bag_pump_callback@ pump;
+	private int pos = 0;
+	/* True while this screen owns the keyboard.
+	 *
+	 * The bag pumps the world while it waits, so anything the pump does can
+	 * reach back into the code that opened it. This is what stops a second
+	 * screen being opened on top of this one; see screen_is_open() in
+	 * game_loop.nvgt.
+	 */
+	private bool open_now = false;
+	bool choosing=false;
+	bool get_busy() const property { return open_now; }
+
+	void init(session@ s, bag_pump_callback@ p) {
+		@link = @s;
+		@pump = @p;
+	}
+
+	/* Moving the cursor is a menu click, like every other list in the game.
+	 *
+	 * It used to play ui/invposchange, which was imported on the strength of
+	 * its name and is nothing of the kind: in the library it came from it is
+	 * the sound of *reordering* -- moving an item up or down the list with alt
+	 * and shift -- which is a thing this bag does not do. Using it for the
+	 * cursor made browsing sound like rearranging, and it left the game with no
+	 * sound at all for the one action it really belongs to.
+	 */
+	private void play(const string&in logical) { audio.play_ui(logical, -6.0); }
+
+	private void announce(bag_entry@[]@ bag) {
+		if (bag.length() == 0) { say("Your bag is empty.", SPEECH_RESPONSE); return; }
+		if (pos < 0) pos = 0;
+		if (pos >= int(bag.length())) pos = int(bag.length()) - 1;
+		bag_entry@ e = bag[pos];
+		/* Name, then count, then what one of them weighs.
+		 *
+		 * Never "3 of 7" -- aidocks/01 forbids positional filler. The count is
+		 * what you actually want to know, and the weight is the thing the game
+		 * has always used and never told anybody: it is what decides whether
+		 * carrying this in your hands will slow you down.
+		 *
+		 * Said in whatever the player asked for in the Values settings. The
+		 * number that crossed the wire was kilograms, as it always is.
+		 */
+		say(e.display + ", " + e.count + ", "
+			+ say_weight(e.kg, config.weight_metric) + " each", SPEECH_RESPONSE);
+	}
+
+	/* Browse the bag until escape.
+	 *
+	 * **This does not ask for the list, and never waits for it.** The key
+	 * press asks; the game loop opens this once the answer has landed, which
+	 * is how Vengeance of the Mocking Jay does it -- its `inventory_open`
+	 * packet handler syncs the list and opens the screen, and nothing anywhere
+	 * guesses how long the server will take. The version that asked here and
+	 * spun for twenty iterations opened an empty or stale bag on any link
+	 * slower than the loopback, and froze the whole client while it waited.
+	 *
+	 * The list is re-read from the session every time it might have changed,
+	 * so a drop or a hand assignment the server confirmed is heard here
+	 * without closing and reopening.
+	 */
+	/* The bag as a chooser: pick one thing and hand its name back.
+	 *
+	 * Giving something to somebody and offering it in exchange both need one
+	 * item chosen out of what you have, and what you have is already a screen.
+	 * Returns "" if the player backed out.
+	 */
+	string choose_one(const string&in title) {
+		bag_entry@[]@ bag = parse_bag(link.carrying);
+		if (bag.length() == 0) { say("Your bag is empty.", SPEECH_RESPONSE); return ""; }
+		play("ui/invopen");
+		input.push(MODE_MENU);
+		open_now = true;choosing=true;
+		int at = 0;
+		say(title, SPEECH_RESPONSE);
+		say(bag[0].display + ", " + bag[0].count, SPEECH_RESPONSE);
+		string picked;
+		while (link.in_world) {
+			if (@pump != null) pump();
+			wait(5);
+			if(!link.in_world)break;
+			if (input.pressed(MODE_MENU, KEY_ESCAPE)) break;
+			if (input.pressed(MODE_MENU, KEY_UP)) {
+				if (at > 0) { at--; play("ui/menuclick"); say(bag[at].display + ", " + bag[at].count, SPEECH_RESPONSE); }
+				else play("ui/menuedge");
+			}
+			if (input.pressed(MODE_MENU, KEY_DOWN)) {
+				if (at < int(bag.length()) - 1) { at++; play("ui/menuclick"); say(bag[at].display + ", " + bag[at].count, SPEECH_RESPONSE); }
+				else play("ui/menuedge");
+			}
+			if(input.pressed(MODE_MENU,KEY_SPACE))say(bag[at].display+", "+bag[at].count,SPEECH_RESPONSE);
+			if (input.pressed(MODE_MENU, KEY_HOME)) { at = 0; say(bag[at].display + ", " + bag[at].count, SPEECH_RESPONSE); }
+			if (input.pressed(MODE_MENU, KEY_END)) { at = int(bag.length()) - 1; say(bag[at].display + ", " + bag[at].count, SPEECH_RESPONSE); }
+			if (input.pressed(MODE_MENU, KEY_RETURN) or input.pressed(MODE_MENU, KEY_NUMPAD_ENTER)) {
+				picked = bag[at].item;
+				break;
+			}
+		}
+		open_now = false;choosing=false;
+		play("ui/invclose");
+		input.pop();
+		return picked;
+	}
+
+	void open() {
+		bag_entry@[]@ bag = parse_bag(link.carrying);
+		if (bag.length() == 0) {
+			say("Your bag is empty.", SPEECH_RESPONSE);
+			return;
+		}
+		play("ui/invopen");
+		input.push(MODE_MENU);
+		open_now = true;
+		announce(bag);
+		string seen = link.carrying;
+
+		while (link.in_world) {
+			if (@pump != null) pump();
+			wait(5);
+			if(!link.in_world)break;
+			if (link.carrying != seen) {
+				seen = link.carrying;
+				@bag = parse_bag(seen);
+				if (bag.length() == 0) {
+					say("Your bag is empty.", SPEECH_RESPONSE);
+					break;
+				}
+				/* THE LIST CAN SHRINK UNDER THE CURSOR
+				 *
+				 * Dropping the last thing in the bag leaves the cursor past
+				 * the end of a list that is now shorter, and the next key that
+				 * reads bag[pos] -- another delete, a hand, a describe --
+				 * indexes off it and throws. That is the crash reported as
+				 * "call stack size 8": delete something, press delete again.
+				 *
+				 * Clamped here rather than at each of the four call sites,
+				 * because the moment the list changed is the moment the cursor
+				 * became wrong, and one of those four will always be the one
+				 * somebody forgets.
+				 */
+				if (pos >= int(bag.length())) pos = int(bag.length()) - 1;
+				if (pos < 0) pos = 0;
+				// And say what is under it now: the thing that was there has
+				// gone, and nothing else would tell you what took its place.
+				announce(bag);
+			}
+			if (input.pressed(MODE_MENU, KEY_ESCAPE)) break;
+			if (bag.length() == 0) continue;
+
+			if (input.pressed(MODE_MENU, KEY_UP)) {
+				if (pos > 0) { pos--; play("ui/menuclick"); announce(bag); }
+				else play("ui/menuedge");
+			}
+			if (input.pressed(MODE_MENU, KEY_DOWN)) {
+				if (pos < int(bag.length()) - 1) { pos++; play("ui/menuclick"); announce(bag); }
+				else play("ui/menuedge");
+			}
+			if (input.pressed(MODE_MENU, KEY_HOME)) { pos = 0; announce(bag); }
+			if (input.pressed(MODE_MENU, KEY_END)) { pos = int(bag.length()) - 1; announce(bag); }
+
+			// Into a hand, which becomes the hand space acts on. The server
+			// answers with what is now held.
+			if (input.pressed(MODE_MENU, KEY_LEFT)) { link.active_hand = 0; link.use_hand(0, bag[pos].item); }
+			if (input.pressed(MODE_MENU, KEY_RIGHT)) { link.active_hand = 1; link.use_hand(1, bag[pos].item); }
+			// Out of the bag, onto the ground.
+			if(input.pressed(MODE_MENU,KEY_DELETE)){link.drop(bag[pos].item);break;}
+			if(input.pressed(MODE_MENU,KEY_SPACE))link.describe(bag[pos].item);
+			if(!input.ctrl_down() and !input.alt_down() and (input.pressed(MODE_MENU,KEY_RETURN,true) or input.pressed(MODE_MENU,KEY_NUMPAD_ENTER,true))) {
+				string action=bag_enter_action(bag[pos].item,input.shift_down(),false,false);
+				if(action=="filled_mug"){link.drop("mug",true);break;}
+				if(action=="drop"){link.drop(bag[pos].item);break;}
+			}
+		}
+
+		open_now = false;
+		play("ui/invclose");
+		input.pop();
+	}
+}

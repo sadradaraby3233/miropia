@@ -1,0 +1,649 @@
+/* gs_movement.nvgt - where a body is and how it moves.
+ *
+ * Stepping, turning, jumping and gravity; posture (sitting) and dragging;
+ * doors, because they are the one thing you walk into that can change. The
+ * state packet every other subsystem sends lives here too. Part of
+ * game_server; see game_server.nvgt.
+ */
+
+const double JUMP_VELOCITY = 4.0;
+const double GRAVITY = 9.81;
+
+
+mixin class gs_movement {
+	/* Where a player is and what they are doing, as the client is told it.
+	 *
+	 * Every state packet -- a step, a bump, a landing, a flag -- starts from
+	 * this, so a field added here reaches the client from all of them.
+	 */
+	private json_object@ state_of(connected_player@ p) {
+		json_object j;
+		j.set("action", ACT_STATE);
+		j.set("x", p.x); j.set("y", p.y); j.set("z", p.z); j.set("facing", p.facing);
+		j.set("surface", weather_surface(p.x,p.y,p.z));
+		j.set("weather_walk",weather_walk_factor(p));
+		j.set("wetness",p.wetness);j.set("shower",showering_at(p));
+		j.set("place", w.describe(p.x, p.y, p.z));
+		j.set("sitting", p.sitting);
+		/* What the hands weigh, so the client asks for steps at the pace the
+		 * server will actually grant them.
+		 *
+		 * The rule itself is in shared/movement.nvgt and both halves run it;
+		 * what cannot be shared is the weight, because the item catalogue is
+		 * never sent to a client. So the number crosses and the rule does not.
+		 */
+		j.set("hands_kg", hands_weight(p));
+		j.set("carrying_patient",!p.patient.empty());
+		j.set("dragging", p.dragging == 0 ? "" : items.display_of(dragged_kind(p)));
+		if (p.riding) {
+			j.set("riding", true);
+			j.set("vehicle", p.vehicle);j.set("bike_airborne",p.airborne);
+			j.set("speed",p.ride.speed>p.ride.bounce?p.ride.speed:p.ride.bounce);
+			j.set("top_speed", weather_bike_on_snow(p)?6.0:p.ride.top_speed);
+			j.set("pedalling", p.ride.driving);
+			/* How far ahead the way is clear, for the radar. Sent only while
+			 * riding, because that is the only time it is wanted and it costs
+			 * a short probe through the map to answer.
+			 */
+			int radar_course=int(nearest_multiple(p.ride.rotation,45.0));
+			int clear=w.clear_ahead(p.x,p.y,p.z,radar_course);
+			double scale=heading_dx(radar_course)!=0 and heading_dy(radar_course)!=0?sqrt(2.0):1.0;
+			double metres=to_metres(clear)*scale;
+			j.set("clear",clear<0 or metres>RADAR_RANGE or p.ride.bounce>p.ride.speed or p.airborne?-1.0:metres);
+		}
+		return j;
+	}
+
+	/* THE PLAYER'S OWN STATE GOES RELIABLY. THE PEER SNAPSHOT DOES NOT.
+	 * -----------------------------------------------------------------
+	 * aidocks/05 puts snapshots on the unreliable channel because they are
+	 * superseded every tick, and for the peer list that is exactly right: one
+	 * goes out at 20Hz whatever happens, so a lost one is replaced before
+	 * anybody could have noticed.
+	 *
+	 * This packet is not that. It is sent when something happens -- a step, a
+	 * bump, sitting down, waking up at home -- and nothing sends another until
+	 * the next thing happens. A lost one is therefore never corrected: the
+	 * client goes on believing you are sitting after you stood up, or standing
+	 * where you were before you blacked out, for as long as you keep still.
+	 *
+	 * It showed up as a test that failed about one run in five on "s again
+	 * stands you up", with the spoken half of the answer arriving (reliable,
+	 * on the event channel) and the flag that went with it lost. Two channels
+	 * carrying two halves of one fact is how they disagree.
+	 *
+	 * The one genuinely periodic use is the ride, which does go out every
+	 * third tick and is superseded exactly as the peer list is; that one asks
+	 * for the old behaviour by name.
+	 */
+	private void send_state(connected_player@ p, const string&in message,
+	                        bool blocked = false, const string&in blocker = "",
+	                        const string&in material = "", double bx = 0.0, double by = 0.0,
+	                        double travelled = 0.0) {
+		json_object@ j = state_of(p);
+		j.set("travelled", travelled);
+		if (blocked) {
+			j.set("blocked", true);
+			j.set("blocker", blocker);
+			j.set("material", material);
+			j.set("bx", bx); j.set("by", by);
+		}
+		if (!message.empty()) j.set("message", message);
+		send_to(p.peer_id, j.stringify(), CH_EVENT);
+	}
+
+	/* The ride, twenty times a second, and superseded every time.
+	 *
+	 * The one state packet that really is a snapshot in aidocks/05's sense, so
+	 * it is the one that keeps the unreliable channel.
+	 */
+	private void send_ride_state(connected_player@ p) {
+		json_object@ j = state_of(p);
+		j.set("travelled", 0.0);
+		send_to(p.peer_id, j.stringify(), CH_SNAPSHOT);
+	}
+
+	private double clamp_axis(double v) { return v > 1.0 ? 1.0 : (v < -1.0 ? -1.0 : v); }
+
+	/* One step per intent, at walking cadence.
+	 *
+	 * A press is a step: the whole STEP_LENGTH, not a sliver of it. The
+	 * cadence is enforced here rather than trusted to the client, so a client
+	 * sending sixty intents a second still walks at four steps a second.
+	 *
+	 * A STEP THAT COMES EARLY WAITS; IT IS NOT DROPPED
+	 * ------------------------------------------------
+	 * The client repeats a held key at the same cadence, on its own clock.
+	 * The two clocks measure the same seconds but their tick boundaries are
+	 * not aligned, so every few steps an intent arrived a tick early. A first
+	 * version dropped those silently, and the next one came a full cadence
+	 * later -- which the player heard as steps, a pause, steps. Now an early
+	 * intent is kept and taken the moment its tick comes, so a held key walks
+	 * at exactly one step per cadence whatever the two clocks are doing.
+	 */
+	private void do_move(connected_player@ p, json_object@ j) {
+		// No walking in mid-air: feet off the ground means no purchase.
+		if (p.airborne) { send_state(p, ""); return; }
+		// Nor from the saddle, nor from the ground after a crash.
+		if (p.riding) return;
+		if (refuse_if_down(p) or clock.tick_count<p.prop_recover_until) return;
+		double forward = clamp_axis(field_double(j, "forward"));
+		double strafe = clamp_axis(field_double(j, "strafe"));
+		if (forward == 0.0 and strafe == 0.0) { send_state(p, ""); return; }
+		bool running = field_bool(j, "running");
+		bool tapped = field_bool(j, "tapped");
+		if (step_due(p, running, tapped, stride_heading(p.facing, forward, strafe))) { take_step(p, forward, strafe, running, tapped); return; }
+		p.step_pending = true;
+		p.pending_forward = forward; p.pending_strafe = strafe; p.pending_running = running;
+		p.pending_tapped = tapped;
+	}
+
+	// Held steps follow the chosen gait. Repeated taps reach at most the run
+	// cadence. Climbing remains a separate input with its original pace.
+	private uint64 step_cadence(connected_player@ p, bool running, bool tapped, int course) {
+		uint64 base;
+		if (tapped and course < 0) base = p.leg_broken ? TAP_MIN_TICKS * 2 : TAP_MIN_TICKS;
+		else if (p.leg_broken) base = WALK_STEP_TICKS * 2;
+		else base = step_cadence_ticks((running or tapped) and p.rib_mend_at == 0);
+		if (!p.patient.empty()) base=patient_carry_cadence(p.leg_broken?WALK_STEP_TICKS*2:WALK_STEP_TICKS);
+		base += carry_extra_ticks(hands_weight(p));
+		base=weather_step_cadence(base,weather_walk_factor(p));
+		return course < 0 ? base : stride_ticks(base, course);
+	}
+
+	private bool step_due(connected_player@ p, bool running, bool tapped, int course = -1) {
+		return p.last_step_tick == 0
+			or clock.tick_count - p.last_step_tick >= step_cadence(p, running, tapped, course);
+	}
+
+	/* Forget a step that was asked for somewhere else.
+	 *
+	 * An intent that arrives early is kept until its tick comes round, which
+	 * is what makes a held key walk evenly. But it is a request to step from
+	 * where the player was standing when they made it -- so anything that
+	 * moves a body without it walking has to throw that request away, or the
+	 * first thing you do after blacking out and waking at home is take a step
+	 * you asked for on the other side of the map.
+	 */
+	private void cancel_pending_step(connected_player@ p) {
+		p.step_pending = false;
+	}
+
+	// Every tick: take the steps that were waiting for it.
+	private void step_walkers() {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing or !p.step_pending) continue;
+			if (p.airborne or p.riding or is_down(p) or p.balance_until!=0 or clock.tick_count<p.prop_recover_until) { p.step_pending = false; continue; }
+			if (!step_due(p, p.pending_running, p.pending_tapped,
+				stride_heading(p.facing, p.pending_forward, p.pending_strafe))) continue;
+			p.step_pending = false;
+			take_step(p, p.pending_forward, p.pending_strafe, p.pending_running,p.pending_tapped);
+		}
+	}
+
+	// Tall bodies on the same tile can overlap vertically, but someone on
+	// another floor isn't an invisible wall. A downed/sitting body is low.
+	private bool body_on_walk_tile(connected_player@ mover,int x,int y,int z) {
+		for(uint i=0;i<players.length();i++) {
+			connected_player@ q=players[i];
+			if(q is mover or !q.playing or q.riding or q.x!=x or q.y!=y)continue;
+			int height=is_down(q)?1:(q.sitting?2:3);
+			if(z+3>q.z and q.z+height>z)return true;
+		}
+		for(uint i=0;i<npcs.all.length();i++) {
+			npc@ n=npcs.all[i];
+			if(n.policy_hidden or n.x!=x or n.y!=y)continue;
+			if(z+3>n.z and n.z+(@n.animal==null?3:2)>z)return true;
+		}
+		return false;
+	}
+
+	private move_result walking_tile(connected_player@ p,int dx,int dy) {
+		move_result m=w.try_move(p.x,p.y,p.z,dx,dy);
+		if(m.blocked)return m;
+		int floor=w.floor_under(m.x,m.y,p.z),z=floor>p.z?floor:p.z;
+		if(body_on_walk_tile(p,m.x,m.y,z)) {
+			m.blocked=true;m.moved=false;m.rigid=false;m.blocker_name="";m.blocker_material="person";
+			m.blocker_x=m.x;m.blocker_y=m.y;m.x=p.x;m.y=p.y;
+		}
+		return m;
+	}
+
+	/* The step itself. A blocked step costs the same time as a taken one,
+	 * which is what makes bumping a wall run at walking pace -- one bump per
+	 * step interval -- instead of the buzz of one per iteration.
+	 */
+	private void take_step(connected_player@ p, double forward, double strafe, bool running,bool tapped) {
+		p.last_step_tick = clock.tick_count == 0 ? 1 : clock.tick_count;
+		// Seated: the body shifts and goes nowhere. Heard, not said, and at
+		// the step cadence like a wall bump.
+		if (p.sitting) { send_flag(p, "seated"); heard_by_others(p, "player/bodymove"); return; }
+
+		string previous_surface=weather_surface(p.x,p.y,p.z);
+		// The client sends a direction. The distance is ours, and it is a step.
+		int course = stride_heading(p.facing, forward, strafe);
+		int dx = heading_dx(course) * STEP_LENGTH;
+		int dy = heading_dy(course) * STEP_LENGTH;
+		bool square=dx==0 or dy==0;
+		uint64 cadence=step_cadence(p,running,tapped,course);
+		double pace=UNIT_M*(square?1.0:sqrt(2.0))/(double(cadence)*TICK_SECONDS);
+		move_result m=walking_tile(p,dx,dy);
+		if(!square) {
+			move_result x=walking_tile(p,dx,0),y=walking_tile(p,0,dy);
+			// A glancing step follows the open tangent; if both sides are
+			// closed, neither the diagonal tile nor a corner can be crossed.
+			if(x.blocked)press_prop(p,x,heading_towards(dx,0),pace,pace/sqrt(2.0));
+			if(y.blocked)press_prop(p,y,heading_towards(0,dy),pace,pace/sqrt(2.0));
+			if(clock.tick_count<p.prop_recover_until)return;
+			if(x.blocked and y.blocked)m=x;
+			else if(x.blocked)m=y;
+			else if(y.blocked)m=x;
+		}
+		if(m.blocked) {
+			send_state(p,"",true,m.blocker_name,m.blocker_material,m.blocker_x,m.blocker_y,0.0);
+			heard_at(p,"walls/"+m.blocker_material,m.blocker_x,m.blocker_y,p.z);
+			if(m.rigid and square)bump_head_on(p,pace);
+			else if(square or (m.blocker_x==p.x+dx and m.blocker_y==p.y+dy))press_prop(p,m,course,pace,pace);
+			return;
+		}
+		dx=m.x-p.x;dy=m.y-p.y;course=heading_towards(dx,dy);
+		if(ball_underfoot(p,m.x,m.y,p.z,course))return;
+		// Whatever is being dragged comes along, one step behind, scraping.
+		// Through move_to, so a crate big enough to walk into takes the space
+		// it blocks along with it rather than leaving it in the last room.
+		if (p.dragging != 0) {
+			world_item@ it = items.by_id(p.dragging);
+			if (@it == null) p.dragging = 0;
+			else { items.move_to(it, p.x, p.y, p.z); heard_by_others(p, "player/drag"); }
+		}
+		p.x = m.x; p.y = m.y;
+		/* WHAT IS UNDER YOU AFTER A STEP MAY NOT BE WHAT WAS UNDER YOU BEFORE
+		 *
+		 * Walking is horizontal, but the floor is not. Step off the edge of a
+		 * landing and there is nothing under you, so you fall -- which is what
+		 * walking off a landing is, and the fall damage already knows what to
+		 * do about it. Step up onto something low, or along a staircase, and
+		 * your feet follow the surface.
+		 *
+		 * Only a platform can raise you, and only by PLATFORM_CATCH at a time
+		 * (that is what floor_under will admit to), so this cannot walk anybody
+		 * up a wall.
+		 */
+		int floor = w.floor_under(p.x, p.y, p.z);
+		if (floor < p.z) {
+			p.vz = 0.0;
+			p.fell.reset();
+			p.airborne = true;
+			send_flag(p, "falling");
+		} else p.z = floor;
+		weather_step_on_ground(p,previous_surface,running,course);
+		send_state(p, "", false, "", "", 0.0, 0.0, sqrt(double(dx * dx + dy * dy)));
+	}
+
+	/* Up or down a climbable platform: a staircase, a ladder, a slope.
+	 *
+	 * Page up and page down, and nothing else. A staircase is not a place you
+	 * walk into and hope; it is a thing you are on, and going up it is its own
+	 * action. Gated by the ordinary step cadence, because a climb is a step --
+	 * without that, a held key would run you up a storey in a fifth of a
+	 * second.
+	 */
+	private void do_climb(connected_player@ p, json_object@ j) {
+		if (p.riding or p.airborne) return;
+		if (refuse_if_down(p) or clock.tick_count<p.prop_recover_until) return;
+		if (p.sitting) { notify(p.peer_id, "Stand up first."); return; }
+		coordinate_map_area@ stair = w.climb_under(p.x, p.y, p.z);
+		if (@stair == null) {
+			/* Said, not merely refused in silence. There is no sound for the
+			 * absence of a staircase, and a key that does nothing is
+			 * indistinguishable from a key that is not bound.
+			 */
+			notify(p.peer_id, "Nothing to climb here.");
+			return;
+		}
+		/* Paced like a step, and told apart like one: a press climbs at once,
+		 * a held key climbs at the author's cadence. The same rule the arrows
+		 * follow, from the same function, because a stair is a step.
+		 */
+		if (!step_due(p, false, field_bool(j, "tapped"))) return;
+		p.last_step_tick = clock.tick_count == 0 ? 1 : clock.tick_count;
+		double bottom = 0.0, top = 0.0;
+		w.climb_range(stair, bottom, top);
+		bool up = field_bool(j, "up");
+		double was = p.z;
+		double want = up ? p.z + CLIMB_STEP : p.z - CLIMB_STEP;
+		p.z = want > top ? top : (want < bottom ? bottom : want);
+		if (p.z == was) {
+			// The end of the stairs. Heard as a bump rather than said: you are
+            // standing on the thing, so where you are is not in question.
+			send_flag(p, "climbedend");
+			return;
+		}
+		let_go(p);
+		heard_by_others(p, "tiles/" + weather_surface(p.x,p.y,p.z) + "/land");
+		// Travelled, so a footstep on the stair's own surface is heard, the
+		// same as any other step.
+		send_state(p, "", false, "", "", 0.0, 0.0, CLIMB_STEP);
+	}
+
+	private void do_turn(connected_player@ p, json_object@ j) {
+		if (p.riding) return;   // steering is a ride control
+		p.facing = normalise_angle(p.facing + field_double(j, "degrees"));
+		send_state(p, "");
+	}
+
+	private void do_jump(connected_player@ p, json_object@ j) {
+		if (p.airborne or p.riding) return;
+		if (refuse_if_down(p) or clock.tick_count<p.prop_recover_until) return;
+		if (p.sitting) { notify(p.peer_id, "Stand up first."); return; }
+		if (p.leg_broken) { notify(p.peer_id, "Not on that leg."); return; }
+		let_go(p);
+		p.vz = JUMP_VELOCITY;
+		p.fell.reset();
+		p.flew.reset();
+		p.airborne = true;
+		heard_by_others(p, "player/jump");
+		double forward = clamp_axis(field_double(j, "forward"));
+		double strafe = clamp_axis(field_double(j, "strafe"));
+		cancel_pending_step(p);
+		p.jump_speed=0.0;
+		if (forward != 0.0 or strafe != 0.0) {
+			p.jump_course=stride_heading(p.facing,forward,strafe);
+			uint64 cadence=step_cadence(p,field_bool(j,"running"),false,p.jump_course);
+			bool diagonal=heading_dx(p.jump_course)!=0 and heading_dy(p.jump_course)!=0;
+			p.jump_speed=UNIT_M*(diagonal?sqrt(2.0):1.0)/(double(cadence)*TICK_SECONDS);
+		}
+		send_state(p, "");
+	}
+
+	/* Toggle the door in reach.
+	 *
+	 * The server decides which door, whether the player is close enough, and
+	 * what state it is in now. Everyone is told, because a door one person
+	 * opened is open for all of them, and it is heard from where it is.
+	 */
+	private bool use_door(connected_player@ p) {
+		door@ d = loader.doors.reachable(p.x, p.y, p.z);
+		if (@d == null) return false;
+		set_door_state(d,!d.is_open,p.name);
+		return true;
+	}
+	private void set_door_state(door@ d,bool open,const string&in actor) {
+		if (d.is_open==open) return;
+		d.is_open=open;
+		d.apply();
+		json_object u;
+		u.set("action", ACT_DOOR_UPDATE);
+		u.set("index", d.index);
+		u.set("name", d.name);
+		u.set("open", d.is_open);
+		u.set("material", d.material);
+		u.set("x", d.cx); u.set("y", d.cy); u.set("z", d.cz);
+		/* Sent one listener at a time, because how buried the door is depends
+		 * on who is hearing it -- and a door is the one thing whose own state
+		 * changes the answer: the moment it opens, it stops being the wall it
+		 * was.
+		 */
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ ear = players[i];
+			if (!ear.playing) continue;
+			u.set("blocked", w.blockage_between(ear.x, ear.y, ear.z, d.cx, d.cy, d.cz));
+			send_to(ear.peer_id, u.stringify(), CH_EVENT);
+		}
+		log(actor + (d.is_open ? " opened " : " closed ") + d.name);
+	}
+
+	// --- Posture and dragging ---
+
+	private string dragged_kind(connected_player@ p) {
+		world_item@ it = items.by_id(p.dragging);
+		return @it == null ? "" : it.kind;
+	}
+
+	/* Let go of whatever is being dragged, silently. Called by everything
+	 * that ends a drag as a side effect -- sitting, jumping, mounting,
+	 * picking it up -- so none of them has to remember to.
+	 */
+	private void let_go(connected_player@ p) { p.dragging = 0; }
+
+	/* Sit down, or stand up. Sitting is heard as the body settling onto the
+	 * surface -- the surface's own sound -- and standing as itself.
+	 */
+	private void do_sit(connected_player@ p) {
+		if (p.riding) { notify(p.peer_id, "Get off the bike first."); return; }
+		if (refuse_if_down(p) or p.airborne) return;
+		p.sitting = !p.sitting;
+		string sound_made = p.sitting ? "tiles/" + w.surface_at(p.x, p.y, p.z) + "/fall" : "player/stand";
+		if (p.sitting) let_go(p);
+		// Heard, not said. The body settling and the posture in the state
+		// packet are what happened; a sentence on top is narration.
+		notify(p.peer_id, "", sound_made);
+		heard_by_others(p, sound_made);
+		send_state(p, "");
+	}
+
+	/* Take hold of the thing in front of you, or let go of it.
+	 *
+	 * IN FRONT, NOT UNDERFOOT
+	 * -----------------------
+	 * This used to take anything within half a metre of where you stood, on
+	 * the reasoning that you have to be on top of something to get a grip on
+	 * it. Sizes make that reasoning wrong: the things worth dragging are the
+	 * ones too big to carry, and a thing too big to carry is tall enough to
+	 * be solid -- so you were stopped a step short of it and could never be
+	 * standing on one at all. The only things you could still drag were the
+	 * small flat ones you could have picked up.
+	 *
+	 * So dragging asks the same question every other verb asks: what is in the
+	 * tile in front of me. It then follows one step behind until you let go,
+	 * sit, jump, or pick it up.
+	 */
+	private void do_drag(connected_player@ p) {
+		if (p.dragging != 0) {
+			string what = items.display_of(dragged_kind(p));
+			let_go(p);
+			notify(p.peer_id, "You let go of " + what + ".", "player/dragstop");
+			heard_by_others(p, "player/dragstop");
+			send_state(p, "");
+			return;
+		}
+		if (p.riding) { notify(p.peer_id, "Not from the saddle."); return; }
+		if (p.sitting) { notify(p.peer_id, "Stand up first."); return; }
+		if (refuse_if_down(p) or p.airborne) return;
+		world_item@ it = items.in_front_of(p.x, p.y, p.z, p.facing);
+		if (@it == null) { notify(p.peer_id, "There is nothing in front of you to drag."); return; }
+		if (!it.fetch_for.empty()) { notify(p.peer_id,"That ball is already in a game of fetch."); return; }
+		if(item_airborne(it)) { notify(p.peer_id,"Let it land before you drag it.");return; }
+		p.dragging = it.id;
+		notify(p.peer_id, "You take hold of " + items.display_of(it.kind) + ".", "player/dragstart");
+		heard_by_others(p, "player/dragstart");
+		send_state(p, "");
+	}
+
+	/* A state packet carrying one true flag, for things heard rather than said.
+	 *
+	 * Reliable for the same reason the rest are: a landing or a seated shuffle
+	 * is a one-off, and a lost one is a sound the player never hears with
+	 * nothing to say it went missing.
+	 */
+	private void send_flag(connected_player@ p, const string&in flag) {
+		json_object@ j = state_of(p);
+		j.set(flag, true);
+		send_to(p.peer_id, j.stringify(), CH_EVENT);
+	}
+
+	/* What your feet are doing to what is under them, every tick.
+	 *
+	 * Anything shorter than a foot clears is walked over rather than into, and
+	 * some of those things do not survive being walked over. A match under a
+	 * boot is the case this exists for: stand on it and it snaps, step off
+	 * quickly and it does not.
+	 *
+	 * "Quickly" is the item's own number, because it is a fact about the item
+	 * -- a match gives way in three quarters of a second and something sturdier
+	 * would not give way at all. Walking straight over one does not break it:
+	 * a step takes you off it well inside that, and the count starts again
+	 * rather than carrying on, so crossing the same match five times is five
+	 * short contacts and not one long one.
+	 *
+	 * Nothing here is a distance check. `underfoot` asks whether the thing's
+	 * footprint and the player's overlap, so a wide flat thing is trodden on
+	 * from further out than a small one, which is what having a size means.
+	 */
+	private void step_underfoot(uint ticks) {
+		if (items.loose_count == 0) return;
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			// Feet off the ground, or not on them at all.
+			if (!p.playing or p.airborne or p.riding or p.sitting or is_down(p)) continue;
+			world_item@[]@ under = items.underfoot(p.x, p.y, p.z);
+			for (uint n = 0; n < under.length(); n++) {
+				world_item@ thing = under[n];
+				item_kind@ k = items.kind_of(thing.kind);
+				if (!k.crushable or thing.last_underfoot_tick==clock.tick_count or item_airborne(thing)) continue;
+				// A gap longer than one poll's worth of ticks means the foot
+				// left and came back, which is a fresh step and not more of
+				// the last one.
+				if (clock.tick_count - thing.last_underfoot_tick > ITEM_TREAD_GAP_TICKS)
+					thing.underfoot_ticks = 0;
+				thing.last_underfoot_tick = clock.tick_count;
+				thing.underfoot_ticks += uint64(ticks);
+				if (thing.underfoot_ticks < k.crush_ticks) continue;
+
+				// Read before it changes: became() rewrites the thing in place,
+				// so its old kind and name are gone the moment it returns.
+				string was_kind = thing.kind;
+				string was = k.display_name;
+				string becomes = k.crushes_into;
+				string sound_made = k.break_sound;
+				double bx = thing.x, by = thing.y, bz = thing.z;
+				if (@items.became(thing.id, becomes, clock.tick_count) == null)
+					continue;
+				notify(p.peer_id, "You tread on " + was + ". It is "
+					+ items.display_of(becomes) + " now.", sound_made);
+				heard_at(p, sound_made, bx, by, bz);
+				log("TREAD " + p.name + " broke " + was_kind + " into " + becomes);
+			}
+		}
+	}
+
+	/* Things still crossing the ground on their own, and the sound of them.
+	 *
+	 * A bicycle somebody stepped off at speed is one. It is heard where it is
+	 * rather than where the person who let go of it is, which is the point:
+	 * you can hear it pulling away from you while you are still sliding.
+	 */
+	private void step_rolling_things(uint ticks) {
+		double fastest = 0.0;
+		if (!items.step_rolling(ticks, fastest)) return;
+		if (fastest <= VEHICLE_MIN_SPEED) return;
+		if (clock.tick_count % SCRAPE_EVERY_TICKS != 0) return;
+		world_item@[]@ moving = items.rolling();
+		for (uint i = 0; i < moving.length(); i++) {
+			world_item@ thing = moving[i];
+			for (uint k = 0; k < players.length(); k++) {
+				connected_player@ ear = players[k];
+				if (!ear.playing or !ear.within(thing.x, thing.y, HEARING_RANGE)) continue;
+				json_object h;
+				h.set("action", ACT_HEARD);
+				h.set("sound", "vehicles/bike/bikemove");
+				h.set("x", thing.x); h.set("y", thing.y); h.set("z", thing.z);
+				h.set("blocked", w.blockage_between(ear.x, ear.y, ear.z,
+					thing.x, thing.y, thing.z));
+				send_to(ear.peer_id, h.stringify(), CH_EVENT);
+			}
+		}
+	}
+
+	private void step_physics(uint ticks) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing or !p.airborne or p.riding) continue;
+			for (uint t = 0; t < ticks; t++) {
+				if (!p.airborne) break;
+				p.vz -= GRAVITY * TICK_SECONDS;
+				/* Height changes a whole tile at a time, when enough metres of
+				 * falling have added up to one. The speed stays real -- it is
+				 * what the landing is judged on -- and only the position is
+				 * whole.
+				 */
+				int ox=p.x,oy=p.y,oz=p.z;
+				int up=p.fell.advance(p.vz*TICK_SECONDS);
+				if(up>0) {
+					for(int dz=0;dz<up;dz++) {
+						if(!w.passable(p.x,p.y,p.z+1)) {
+							p.vz=0.0;p.fell.reset();
+							coordinate_map_area@ ceiling=w.solid_at(p.x,p.y,p.z+1);
+							string hit=@ceiling==null?"walls/standard":"walls/"+ceiling.data2;
+							notify(p.peer_id,"",hit);heard_at(p,hit,p.x,p.y,p.z+1);
+							break;
+						}
+						p.z++;
+					}
+				} else p.z+=up;
+				/* A jump carries you forward, a tile at a time.
+				 *
+				 * The speed is metres a second and the ground is tiles, so
+				 * `flew` holds the difference exactly as `fell` does for the
+				 * height. Hitting something in mid-air kills the forward
+				 * motion and leaves the fall to finish on its own.
+				 */
+				if(p.jump_speed>0.0) {
+					int dx=heading_dx(p.jump_course),dy=heading_dy(p.jump_course);
+					bool diagonal=dx!=0 and dy!=0;
+					int hops=p.flew.advance(p.jump_speed*TICK_SECONDS/(diagonal?sqrt(2.0):1.0));
+					for(int h=0;h<hops;h++) {
+						move_result d=w.try_move(p.x,p.y,p.z,dx,dy);
+						if(!d.blocked and diagonal) {
+							move_result side=w.try_move(p.x,p.y,p.z,dx,0);
+							if(!side.blocked)side=w.try_move(p.x,p.y,p.z,0,dy);
+							if(side.blocked)d=side;
+						}
+						if(d.blocked) {
+							p.jump_speed=0.0;p.flew.reset();
+							string hit="walls/"+d.blocker_material;
+							notify(p.peer_id,"",hit);heard_at(p,hit,d.blocker_x,d.blocker_y,p.z);
+							break;
+						}
+						p.x=d.x;p.y=d.y;
+					}
+				}
+				/* The ground is wherever the ground is. A landing three metres
+				 * up is a floor, and hitting it is a landing, not a pass
+				 * through it on the way to zero.
+				 */
+				/* YOU CANNOT LAND WHILE YOU ARE STILL GOING UP
+				 *
+				 * Height moves a whole tile at a time, so for the first eight
+				 * ticks of a jump the accumulator has not yet reached one and
+				 * your height is still exactly the floor's. Testing only
+				 * `z <= floor` therefore landed you on the tick you jumped,
+				 * every time -- the sound of a jump followed immediately by
+				 * the sound of landing, and you never left the ground.
+				 *
+				 * Rising and falling are different states and only one of them
+				 * can end in a landing. The vertical speed is the thing that
+				 * knows which you are in, and it is real, so it knows from the
+				 * first tick.
+				 */
+				int floor = w.floor_under(p.x, p.y, p.z);
+				if (p.vz <= 0.0 and p.z <= floor) {
+					double impact = -p.vz;   // downward speed at the moment of landing
+					p.z = floor; p.vz = 0.0;
+					p.fell.reset();
+					p.jump_speed=0.0;
+					p.airborne = false;
+					send_flag(p, "landed");
+					heard_by_others(p, "tiles/" + weather_surface(p.x,p.y,p.z) + "/land");
+					if (impact > SAFE_LANDING_SPEED) {
+						bool survives = p.health > int((impact - SAFE_LANDING_SPEED) * DAMAGE_PER_MS);
+						hurt(p, int((impact - SAFE_LANDING_SPEED) * DAMAGE_PER_MS),
+							"The landing", impact >= BREAK_SPEED);
+						if (survives and impact >= 10.5) fracture(p, "arm");
+					}
+				} else if(p.x!=ox or p.y!=oy or p.z!=oz)send_state(p,"");
+			}
+		}
+	}
+}

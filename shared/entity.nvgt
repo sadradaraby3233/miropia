@@ -1,0 +1,46 @@
+/* entity.nvgt - anything that has a place in the world.
+ *
+ * Players, people, loose things, and later vehicles all inherit this: a kind,
+ * a name to say, and where they are. The distance questions every system
+ * asks -- who is in earshot, what is within reach, who is nearest -- are
+ * answered here once, so no registry carries its own copy of the maths.
+ *
+ * Shared, because the client will hold entities too once it renders more
+ * than footsteps for them.
+ */
+
+#include "units.nvgt"
+
+class entity {
+	string kind;            // "player", "npc", "item" -- what sort of thing
+	string display_name;    // what is said about it
+	/* Where it is, in whole units of 50 cm. See shared/units.nvgt.
+	 *
+	 * Integer because everything that has a place in this world has an integer
+	 * place. A player, a person and a dropped bicycle are all entities, so
+	 * making this the one declaration of "where" is what keeps the rule from
+	 * having exceptions.
+	 */
+	int x = 0, y = 0, z = 0;
+
+	// How far away, in whole units, rounded to the nearest.
+	int distance_to(int ox, int oy) const {
+		return distance_between(x, y, ox, oy);
+	}
+
+	// Within range on the ground plane. Squared on purpose: no square root
+	// for a question asked for every entity every snapshot.
+	bool within(int ox, int oy, int range) const {
+		return distance_squared(x, y, ox, oy) <= range * range;
+	}
+
+	// The same in three dimensions, for things that can be above or below.
+	bool within_3d(int ox, int oy, int oz, int range) const {
+		return distance_squared_3d(x, y, z, ox, oy, oz) <= range * range;
+	}
+
+	// The very tile, and nothing near it. What reaching for something asks.
+	bool at_tile(int ox, int oy) const { return x == ox and y == oy; }
+
+	string describe() const { return display_name.empty() ? kind : display_name; }
+}

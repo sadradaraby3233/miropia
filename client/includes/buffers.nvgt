@@ -1,0 +1,373 @@
+/* buffers.nvgt - everything the game has said, sorted into buffers.
+ *
+ * Speech is transient. A player who missed a chat line, a price, or a private
+ * message has no way back to it, which aidocks/06 section 4 lists as a failure
+ * of the medium. One flat history answered that badly: the line you want is
+ * the one private message under two hundred lines of footstep chatter.
+ *
+ * So the history is split. Each kind of message goes into its own buffer, and
+ * `all` receives a copy of everything, so a player can either review one kind
+ * or scroll the lot.
+ *
+ *     all                 everything, in the order it happened
+ *     chats               what people said out loud
+ *     private messages    what was said only to you
+ *     deaths              blacking out, and injury
+ *     server messages     joins, parts, refusals, the message of the day
+ *
+ * `all` cannot be muted -- muting the buffer that exists to catch everything
+ * would lose lines with nowhere else to look for them.
+ *
+ * Keys, all in gameplay mode (aidocks/02 section 7):
+ *
+ *     , / .               previous / next line in this buffer
+ *     shift , / .         first / last line
+ *     [ / ]               previous / next buffer
+ *     shift M             mute or unmute this buffer
+ *     shift C             copy the current line
+ *     shift backslash     write this buffer to logs/ and clear it
+ *
+ * A muted buffer still collects. Muting stops it *speaking* as lines arrive,
+ * which is the thing a player actually wants to stop -- a busy chat channel
+ * talking over the game -- and it would be a poor trade to lose the record as
+ * the price of quiet.
+ */
+
+#include "output.nvgt"
+#include "input_modes.nvgt"
+#include "world_audio.nvgt"
+
+const uint BUFFER_MAX_ITEMS = 500;
+
+const string BUFFER_ALL = "all";
+const string BUFFER_CHAT = "chats";
+const string BUFFER_PM = "private messages";
+const string BUFFER_DEATHS = "deaths";
+const string BUFFER_SERVER = "server messages";
+
+class buffer_item {
+	string text;
+	buffer_item(const string&in t) { text = t; }
+}
+
+class message_buffer {
+	string name;
+	bool muted = false;
+	buffer_item@[] items;
+	int pos = 0;
+
+	message_buffer(const string&in n) { name = n; }
+
+	// all is the catch-all; muting it would lose lines with nowhere else to
+	// look for them.
+	bool get_can_mute() const property { return name != BUFFER_ALL; }
+
+	uint get_count() const property { return items.length(); }
+
+	void add(buffer_item@ item) {
+		items.insert_last(@item);
+		// Capped rather than unbounded: this runs for as long as the session
+		// does, and an unbounded log of every footstep notice is a slow leak.
+		if (items.length() > BUFFER_MAX_ITEMS) {
+			items.remove_at(0);
+			if (pos > 0) pos--;
+		}
+	}
+
+	void clear() { items.resize(0); pos = 0; }
+
+	// The line the player is on, or "" when the buffer is empty.
+	string get_current() const property {
+		if (items.length() == 0) return "";
+		int at = pos;
+		if (at < 0) at = 0;
+		if (at >= int(items.length())) at = int(items.length()) - 1;
+		return items[at].text;
+	}
+
+	/* Spoken when the buffer itself is selected.
+	 *
+	 * Position and count are spoken *here* and nowhere else. aidocks/01 forbids
+	 * volunteering "2 of 3" as filler; this is the player asking which buffer
+	 * they are on and how much is in it, which is the question the count
+	 * answers.
+	 */
+	string describe() const {
+		string state = muted ? ", muted, " : ", ";
+		if (items.length() == 0) return name + state + "empty.";
+		return name + state + (pos + 1) + " of " + items.length() + ".";
+	}
+}
+
+class buffer_manager {
+	private message_buffer@[] buffers;
+	private int at = 0;
+	/* Set while the review keys are speaking.
+	 *
+	 * Reading a line back is speech at response level, which is exactly what
+	 * output files -- so without this, every line you reviewed would be
+	 * appended to the buffer you were reviewing it from, and walking to the
+	 * end of a buffer would keep growing it.
+	 */
+	private bool reviewing = false;
+
+	// Speak a line of review, without it becoming a line of history itself.
+	private void review(const string&in text) {
+		reviewing = true;
+		say(text, SPEECH_RESPONSE);
+		reviewing = false;
+	}
+
+	bool get_is_reviewing() const property { return reviewing; }
+
+	/* Buffers are created in a fixed order, and `all` is first.
+	 *
+	 * Fixed because the bracket keys walk this list: a list whose order
+	 * depended on which kind of message happened to arrive first would put a
+	 * different buffer under the same key every session, and muscle memory is
+	 * most of what makes this usable without looking.
+	 */
+	void init() {
+		buffers.resize(0);
+		at = 0;
+		reviewing = false;
+		buffers.insert_last(message_buffer(BUFFER_ALL));
+		buffers.insert_last(message_buffer(BUFFER_CHAT));
+		buffers.insert_last(message_buffer(BUFFER_PM));
+		buffers.insert_last(message_buffer(BUFFER_DEATHS));
+		buffers.insert_last(message_buffer(BUFFER_SERVER));
+	}
+
+	uint get_count() const property { return buffers.length(); }
+
+	int index_of(const string&in name) const {
+		for (uint i = 0; i < buffers.length(); i++)
+			if (buffers[i].name == name) return int(i);
+		return -1;
+	}
+
+	message_buffer@ get(const string&in name) {
+		int i = index_of(name);
+		return i < 0 ? null : buffers[i];
+	}
+
+	message_buffer@ get_current() property {
+		if (buffers.length() == 0) return null;
+		if (at < 0) at = 0;
+		if (at >= int(buffers.length())) at = int(buffers.length()) - 1;
+		return buffers[at];
+	}
+
+	/* File a line, and speak it unless its buffer is muted.
+	 *
+	 * The copy in `all` is the same buffer_item, not a second one: two copies
+	 * of a line that is edited nowhere is waste, and sharing them means a line
+	 * reads identically whichever buffer it is reviewed from.
+	 */
+	void add(const string&in buffer_name, const string&in text,
+	         speech_priority priority = SPEECH_AMBIENT) {
+		if (text.empty()) return;
+		message_buffer@ b = get(buffer_name);
+		if (@b == null) return;
+		buffer_item@ item = buffer_item(text);
+		b.add(@item);
+		if (buffer_name != BUFFER_ALL) {
+			message_buffer@ everything = get(BUFFER_ALL);
+			if (@everything != null) everything.add(@item);
+		}
+		if (!b.muted) say(text, priority);
+	}
+
+	// File a line without speaking it: for text the caller has already said,
+	// or is about to say for itself.
+	void record(const string&in buffer_name, const string&in text) {
+		if (text.empty()) return;
+		message_buffer@ b = get(buffer_name);
+		if (@b == null) return;
+		buffer_item@ item = buffer_item(text);
+		b.add(@item);
+		if (buffer_name != BUFFER_ALL) {
+			message_buffer@ everything = get(BUFFER_ALL);
+			if (@everything != null) everything.add(@item);
+		}
+	}
+
+	/* WHICH BUFFER YOU ARE IN, WITHOUT BEING TOLD WHICH BUFFER YOU ARE IN
+	 *
+	 * Panned *and* pitched by position in the list: leftmost is hard left and
+	 * low, rightmost is hard right and high. Two cues rather than one because
+	 * panning alone is ambiguous in the middle of a short list and useless in
+	 * mono, while pitch survives both.
+	 *
+	 * Taken from Vengeance of the Mocking Jay, which does exactly this and is
+	 * right to. It is the answer to non-negotiable 7: never say "three of
+	 * seven", but do not leave the player counting either. The sound carries
+	 * the position, so the words never have to.
+	 *
+	 * The pan stays put while you move through the items *inside* a buffer,
+	 * which is the point -- it keeps telling you where you are while you read.
+	 */
+	private void tick_sound(const string&in logical) {
+		double spread = buffers.length() > 1
+			? double(at) / double(buffers.length() - 1) : 0.5;
+		audio.play_ui(logical, -8.0, spread * 2.0 - 1.0, 80.0 + spread * 40.0);
+	}
+
+	// --- Moving between buffers ---
+
+	void next_buffer() {
+		if (at >= int(buffers.length()) - 1) { edge(); return; }
+		at++;
+		tick_sound("ui/buffernav");
+		review(current.describe());
+	}
+
+	void previous_buffer() {
+		if (at <= 0) { edge(); return; }
+		at--;
+		tick_sound("ui/buffernav");
+		review(current.describe());
+	}
+
+	private void edge() { audio.play_ui("ui/menuedge", -10.0); }
+
+	// --- Moving within one ---
+
+	void next_item() { step(1); }
+	void previous_item() { step(-1); }
+
+	private void step(int direction) {
+		message_buffer@ b = current;
+		if (@b == null) return;
+		if (b.count == 0) { review("Empty."); return; }
+		int last = int(b.count) - 1;
+		int before = b.pos;
+		b.pos += direction;
+		if (b.pos < 0) b.pos = 0;
+		if (b.pos > last) b.pos = last;
+		if (b.pos == before) { edge(); return; }
+		tick_sound("ui/menuclick");
+		review(b.current);
+	}
+
+	void top_item() { jump(true); }
+	void bottom_item() { jump(false); }
+
+	private void jump(bool to_top) {
+		message_buffer@ b = current;
+		if (@b == null) return;
+		if (b.count == 0) { review("Empty."); return; }
+		b.pos = to_top ? 0 : int(b.count) - 1;
+		tick_sound("ui/menuclick");
+		review(b.current);
+	}
+
+	// --- What can be done to one ---
+
+	void toggle_mute() {
+		message_buffer@ b = current;
+		if (@b == null) return;
+		if (!b.can_mute) {
+			review("The " + b.name + " buffer cannot be muted.");
+			return;
+		}
+		b.muted = !b.muted;
+		review(b.name + (b.muted ? " muted." : " unmuted."));
+	}
+
+	void copy_item() {
+		message_buffer@ b = current;
+		if (@b == null or b.count == 0) {
+			review("There is nothing to copy in this buffer.");
+			return;
+		}
+		clipboard_set_text(b.current);
+		review("Copied.");
+	}
+
+	/* Write a buffer out and empty it.
+	 *
+	 * Appended, never overwritten, and stamped with the date: a player
+	 * exporting a conversation twice in one session wants both halves, and a
+	 * file that quietly replaced the last export would be worse than no
+	 * export at all.
+	 */
+	bool export_current() {
+		message_buffer@ b = current;
+		if (@b == null or b.count == 0) {
+			review("There is nothing to export in this buffer.");
+			return false;
+		}
+		if (!directory_exists("logs")) directory_create("logs");
+		file f;
+		// The buffer name becomes a filename, so the space in "private
+		// messages" becomes an underscore rather than being left to the
+		// filesystem to interpret.
+		string safe;
+		for (uint i = 0; i < b.name.length(); i++) {
+			string c = b.name.substr(i, 1);
+			safe += (c == " ") ? "_" : c;
+		}
+		if (!f.open("logs/" + safe + ".log", "ab")) {
+			review("That could not be written.");
+			return false;
+		}
+		string nl = ascii_to_character(10);
+		f.write("Exported " + DATE_YEAR + "-" + DATE_MONTH + "-" + DATE_DAY
+			+ " " + TIME_HOUR + ":" + TIME_MINUTE + nl + nl);
+		for (uint i = 0; i < b.items.length(); i++) f.write(b.items[i].text + nl);
+		f.write(nl);
+		f.close();
+		b.clear();
+		review(b.name + " exported and cleared.");
+		return true;
+	}
+
+	void clear_all() {
+		for (uint i = 0; i < buffers.length(); i++) buffers[i].clear();
+	}
+}
+
+buffer_manager buffers;
+
+/* Everything the game says to the player, filed under `all`.
+ *
+ * Installed into output at start-up. Chat, private messages and notices are
+ * already filed by whoever routed them to their own buffer, and arrive here
+ * at ambient priority, which output does not pass on -- so this catches the
+ * lines nothing else would: what a key answered, what the spire found, which way
+ * you turned.
+ */
+void file_spoken_line(const string&in text) {
+	if (buffers.is_reviewing) return;
+	buffers.record(BUFFER_ALL, text);
+}
+
+// Called once at start-up, after buffers.init().
+void buffers_start() {
+	buffers.init();
+	output_file_speech_into(@file_spoken_line);
+}
+
+/* The buffer keys, polled every iteration from the game loop.
+ *
+ * Only in gameplay mode: while a menu or the chat line owns the keyboard,
+ * comma and period are text, not navigation.
+ */
+void buffer_keys() {
+	if (!input.owns(MODE_GAMEPLAY)) return;
+	bool shift = input.shift_down();
+
+	if (input.pressed(MODE_GAMEPLAY, KEY_COMMA, true)) {
+		if (shift) buffers.top_item(); else buffers.previous_item();
+	}
+	if (input.pressed(MODE_GAMEPLAY, KEY_PERIOD, true)) {
+		if (shift) buffers.bottom_item(); else buffers.next_item();
+	}
+	if (input.pressed(MODE_GAMEPLAY, KEY_LEFTBRACKET, true)) buffers.previous_buffer();
+	if (input.pressed(MODE_GAMEPLAY, KEY_RIGHTBRACKET, true)) buffers.next_buffer();
+	if (!shift) return;
+	if (input.pressed(MODE_GAMEPLAY, KEY_M, true)) buffers.toggle_mute();
+	if (input.pressed(MODE_GAMEPLAY, KEY_C, true)) buffers.copy_item();
+	if (input.pressed(MODE_GAMEPLAY, KEY_BACKSLASH, true)) buffers.export_current();
+}

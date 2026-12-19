@@ -1,0 +1,24 @@
+#include "harness.nvgt"
+#include "../client/includes/weather_audio.nvgt"
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void main() {
+    sound_library lib;lib.scan("../client/sounds/");mixers.init();audio.init(@lib);audio.listener(120,20,0,90);
+    weather_audio_player bed;
+    bed.set("rain","");bed.step(100);bed.step(130);
+    check("outdoor rain uses the live exterior loop",bed.count==1 and bed.current_layer("ambiences/rain",-14.0));
+    bed.set("rain","roof");
+    check("roof inserts the localized loop without cutting off the old one",bed.count==2 and bed.current_layer("ambiences/rainroof_owlstorm",-15.0));
+    bed.step(160);
+    check("an actual fade retires the exterior loop",bed.count==1 and bed.current_layer("ambiences/rainroof_owlstorm",-15.0));
+    bed.set("rain","metal");
+    check("metal uses the same loop at the source's louder level",bed.count==1 and bed.current_layer("ambiences/rainroof_owlstorm",-9.0));
+    bed.set("drizzle","");bed.step(190);
+    check("light exterior rain takes its own quiet ambience",bed.count==1 and bed.current_layer("ambiences/lightrain",-20.0));
+    bed.set("snow","");bed.step(220);
+    check("outdoor snowfall gives way to wind ambience",bed.count==1 and bed.current_layer("ambiences/wind",-24.0));
+    bed.set("snow","roof");bed.step(250);
+    check("cover removes the snow and wind bed",bed.count==0);
+    bed.set("rain","");bed.step(280);bed.clear();check("sign-out releases all weather loops",bed.count==0);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

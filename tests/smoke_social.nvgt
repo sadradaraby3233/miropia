@@ -1,0 +1,66 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37603;
+const string KEY="social-fixture-key",PASS="Fixture7!x",A="socialalpha",B="socialbeta",C="socialgamma";
+game_server srv,cold;
+game_server@ host;
+session a,b,c,ar,br;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=25) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();c.poll();ar.poll();br.poll();wait(4);} }
+void cooldown() { uint64 end=host.tick+60;while(host.tick<end)pump(1);pump(5); }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+int private_at(session@ s,const string&in needle) { for(uint i=0;i<s.private_lines.length();i++)if(s.private_lines[i].find(needle)>=0)return int(i);return -1; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { string[] names={A,B,C};for(uint i=0;i<names.length();i++)if(file_exists(path(names[i])))file_delete(path(names[i])); }
+void joined(session@ s,const string&in name) { s.create_account("127.0.0.1",PORT,name,PASS,name+"@example.com",1994,4,4); }
+string flags(session@ s,const string&in id) {
+    for(uint i=0;i<s.social_rows.length();i++) {
+        string[]@ row=s.social_rows[i].split(",");if(row.length()==4 and row[0]==id)return row[2]+","+row[3];
+    }
+    return "missing";
+}
+json_object@ recorded(const string&in name) {
+    stored_account a;return host.accounts.load(name,a) and !a.social_data.empty()?parse_json(string_base64_decode(a.social_data)):null;
+}
+void main() {
+    clean();@host=srv;check("server starts",host.start(PORT,KEY,true));host.set_quiet();
+    joined(@a,A);joined(@b,B);joined(@c,C);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world or !c.in_world);i++)pump(1);
+    check("three separate users joined",a.in_world and b.in_world and c.in_world);
+    a.social_list();b.social_list();pump();
+    check("F1 returns only the other online accounts and their current settings",a.social_fresh and a.social_rows.length()==2 and flags(@a,A)=="missing" and flags(@a,B)=="0,0" and flags(@a,C)=="0,0");
+    a.social_save(B,a.social_revision,true,false);pump();
+    check("muting commits only on the initiating player's account",field_string(recorded(A),"muted")==B and recorded(B) is null and recorded(C) is null);
+    a.social_save(B,0,false,false);pump();
+    check("an earlier view cannot undo a newer preference",field_string(recorded(A),"muted")==B and said(@a,"Your player settings changed"));
+    c.social_message(A,"unmuted hello");pump();
+    check("an unmuted form message is private and delivered to the intended player",private_at(@a,C+",0,unmuted hello")>=0 and private_at(@b,"unmuted hello")<0 and a.chat_lines.length()==0);
+    b.say_to_world("/pm "+A+" muted using slash");pump();cooldown();b.social_message(A,"muted using F1");pump();
+    check("mute covers both message doors without exposing the mute to the sender",private_at(@a,"muted using slash")==-1 and private_at(@a,"muted using F1")==-1
+        and private_at(@b,A+",1,muted using slash")>=0 and private_at(@b,A+",1,muted using F1")>=0 and !said(@b,"muted"));
+    a.say_to_world("/r reply to the one I heard");pump();
+    check("a queued message cannot silently redirect slash reply",private_at(@c,A+",0,reply to the one I heard")>=0 and private_at(@b,"reply to the one I heard")==-1);
+    a.social_list();pump();b.social_list();pump();
+    check("mute indicators are visible only on the viewer's own roster",flags(@a,B)=="1,0" and flags(@b,A)=="0,0");
+    string temp=path(A)+".tmp";bool blocked=directory_create(temp);a.social_save(B,a.social_revision,false,false);pump();
+    check("failed settings save neither releases held text nor alters preferences",blocked and private_at(@a,"muted using F1")==-1 and field_string(recorded(A),"muted")==B and said(@a,"Nothing changed"));
+    if(blocked)directory_delete(temp);
+    a.social_save(B,a.social_revision,false,false);pump();
+    int one=private_at(@a,B+",0,muted using slash"),two=private_at(@a,B+",0,muted using F1");
+    check("unmuting releases only the waiting sender's messages in original order",one>=0 and two>one and private_at(@c,"muted using F1")==-1 and said(@a,"2 held messages"));
+    cooldown();a.say_to_world("/r reply after unmuting");pump();
+    check("the last delivered held message now owns the reply route",private_at(@b,A+",0,reply after unmuting")>=0);
+    a.social_list();pump();a.social_save(B,a.social_revision,true,false);pump();cooldown();b.social_message(A,"drop this held text");pump();
+    a.social_list();pump();a.social_save(B,a.social_revision,false,true);pump();
+    check("blocking discards existing undelivered text rather than releasing it",private_at(@a,"drop this held text")==-1 and field_string(recorded(A),"blocked")==B);
+    cooldown();b.social_message(A,"blocked via form");pump();cooldown();b.say_to_world("/pm "+A+" blocked via slash");pump();
+    check("block refuses both entry points and tells the sender without delivering",said(@b,"You have been blocked by "+A) and private_at(@a,"blocked via")==-1 and private_at(@b,"blocked via")==-1);
+    host.shutdown();@host=cold;check("cold server reads the saved account settings",host.start(PORT+1,KEY,true));host.set_quiet();
+    ar.sign_in("127.0.0.1",PORT+1,A,PASS);br.sign_in("127.0.0.1",PORT+1,B,PASS);for(uint i=0;i<450 and (!ar.in_world or !br.in_world);i++)pump(1);
+    ar.social_list();br.social_message(A,"blocked after restart");pump();
+    check("persistent block is applied before the first new message",flags(@ar,B)=="0,1" and said(@br,"You have been blocked by "+A) and private_at(@ar,"blocked after restart")==-1);
+    ar.social_save(B,ar.social_revision,false,false);pump();cooldown();br.social_message(A,"accepted after unblock");pump();
+    check("unblocking restores live delivery without replaying anything blocked",private_at(@ar,B+",0,accepted after unblock")>=0 and private_at(@ar,"drop this held text")==-1 and private_at(@ar,"blocked after restart")==-1);
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,109 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37549;
+const string KEY="tickets-isolated-fixture-key",PASS="Fixture7!x", REPORTER="deskreport", STAFF="deskguide", ALT="desksecond", OUTSIDE="deskguest";
+const string PATH="../server/players/help-desk.dat", SUBJECT="Ticket privacy fixture", BODY="This private message belongs only in the ticket thread.", REPLY="A private staff reply, with punctuation.";
+game_server srv;
+session reporter,staff,alternative,outsider;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) {
+    for(uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); reporter.poll(); staff.poll(); alternative.poll(); outsider.poll(); wait(4); }
+}
+bool said(session@ s,const string&in text) {
+    for(uint i=0;i<s.notices.length();i++) if(s.notices[i].find(text)>=0) return true;
+    return false;
+}
+bool write_text(const string&in path,const string&in text) {
+    file f; if(!f.open(path,"wb")) return false;
+    uint n=f.write(text); f.close(); return n==text.length();
+}
+void clean() {
+    string[] names={REPORTER,STAFF,ALT,OUTSIDE};
+    for(uint i=0;i<names.length();i++) {
+        string path="../server/players/"+names[i]+".plinfo";
+        if(file_exists(path)) file_delete(path);
+    }
+}
+bool seed_staff(const string&in name) {
+    stored_account a;string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(name,name+"@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,a);
+    a.rank="wayfinder";
+    return v.ok and srv.accounts.save(a);
+}
+void main() {
+    if(file_exists(PATH) or directory_exists(PATH) or file_exists(PATH+".editor-bak") or file_exists(PATH+".editor-tmp") or directory_exists(PATH+".editor-tmp")) {
+        check("use only disposable Help Desk state",false); tlog("1 FAILURES"); tlog_close(); return;
+    }
+    clean();
+    string rfc_key;
+    for(uint i=0;i<20;i++) rfc_key+=ascii_to_character(11);
+    check("HMAC matches published SHA-256 test vector",help_hmac_sha256(rfc_key,"Hi There")=="b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    check("server starts with a new private ticket store",srv.start(PORT,KEY,true)); srv.set_quiet();
+    check("two real Wayfinder accounts saved explicitly",seed_staff(STAFF) and seed_staff(ALT));
+    staff.sign_in("127.0.0.1",PORT,STAFF,PASS); alternative.sign_in("127.0.0.1",PORT,ALT,PASS);
+    reporter.create_account("127.0.0.1",PORT,REPORTER,PASS,"report@example.com",1994,4,4);
+    outsider.create_account("127.0.0.1",PORT,OUTSIDE,PASS,"visitor@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!staff.in_world or !alternative.in_world or !reporter.in_world or !outsider.in_world);i++) pump(1);
+    check("four independent clients joined",staff.in_world and alternative.in_world and reporter.in_world and outsider.in_world);
+    reporter.help_desk(); staff.help_desk(); pump();
+    check("F11 menu separates staff inbox from the player view",reporter.menu_name=="ticket:home" and reporter.menu_items.find("Open staff")<0 and staff.menu_items.find("Open staff ticket inbox")>=0);
+    outsider.help_desk("inbox");pump();
+    check("a direct inbox request by an outsider is refused",said(@outsider,"not available to your rank"));
+    bool blocked=directory_create(PATH+".editor-tmp");
+    reporter.help_desk("create",0,0,0,SUBJECT,BODY); pump();
+    check("real file write failure does not file or announce a new ticket",blocked and said(@reporter,"could not save") and !file_exists(PATH) and !said(@staff,"New help ticket"));
+    if(blocked) directory_delete(PATH+".editor-tmp");
+    reporter.help_desk("create",0,0,0,SUBJECT,BODY); pump();
+    string encrypted=read_whole(PATH);
+    check("filed ticket is encrypted and authenticated on disk",said(@reporter,"Ticket 1 was filed") and encrypted.starts_with("NVD1|") and encrypted.find(BODY)<0 and encrypted.find(SUBJECT)<0 and encrypted.find(REPORTER)<0);
+    check("only staff get a private generic new-ticket notice",said(@staff,"New help ticket 1") and said(@alternative,"New help ticket 1") and !said(@outsider,"New help ticket") and !said(@staff,SUBJECT));
+    reporter.help_desk("create",0,0,0,"Spam fixture",BODY); pump();
+    check("duplicate filing inside 30 seconds is blocked",said(@reporter,"wait before filing") and read_whole(PATH)==encrypted);
+    reporter.help_desk("mine"); staff.help_desk("inbox"); outsider.help_desk("read",1); pump();
+    check("only the reporter and staff can list or open their ticket",reporter.menu_items.find(SUBJECT)>=0 and staff.menu_items.find(SUBJECT)>=0 and said(@outsider,"No ticket available"));
+    reporter.pick_menu("ticket:thread","message:1:0:0"); outsider.pick_menu("ticket:thread","message:1:0:0"); pump();
+    check("message text is sent only in the private ticket packet",reporter.ticket_text_ready and reporter.ticket_text.find(BODY)>=0 and !outsider.ticket_text_ready and reporter.chat_lines.length()==0 and reporter.private_lines.length()==0);
+    staff.help_desk("claim",1,1); pump();
+    string claimed=read_whole(PATH);
+    check("Wayfinder can claim an open unassigned ticket",claimed!=encrypted and said(@staff,"Ticket 1 updated"));
+    alternative.help_desk("close",1,2); pump();
+    check("another Wayfinder may read but cannot write the claimed thread",said(@alternative,"assigned to someone else") and read_whole(PATH)==claimed);
+    reporter.help_desk("close",1,1); pump();
+    check("a stale revision cannot be applied even by the reporter",said(@reporter,"ticket changed") and read_whole(PATH)==claimed);
+    staff.help_desk("reply",1,2,0,"",REPLY); pump();
+    reporter.pick_menu("ticket:thread","message:1:1:0"); pump();
+    check("reporter can read the staff reply and no outsider received it",reporter.ticket_text.find(REPLY)>=0 and !outsider.ticket_text_ready and !said(@outsider,REPLY));
+    blocked=directory_create(PATH+".editor-tmp"); encrypted=read_whole(PATH);
+    reporter.help_desk("close",1,3); pump();
+    check("a write failure preserves the open ticket and prior encrypted bytes",blocked and read_whole(PATH)==encrypted);
+    if(blocked) directory_delete(PATH+".editor-tmp");
+    reporter.help_desk("close",1,3); pump(); staff.help_desk("archive"); pump();
+    check("reporter closes the thread and staff can see it in the closed queue",staff.menu_items.find(SUBJECT)>=0 and staff.menu_items.find("closed")>=0);
+    reporter.help_desk("reopen",1,4); pump(); alternative.help_desk("read",1); pump();
+    check("reopening clears assignment and puts the thread back in the queue",alternative.menu_intro.find("Unclaimed")>=0 and alternative.menu_items.find("Assign to me")>=0);
+    check("ticket text never appears in the server operation log",read_whole("../server/logs/"+DATE_YEAR+"-"+(DATE_MONTH<10?"0":"")+DATE_MONTH+"-"+(DATE_DAY<10?"0":"")+DATE_DAY+".log").find(BODY)<0);
+    srv.shutdown();
+    bool interrupted=file_move(PATH,PATH+".editor-bak");
+    game_server cold;
+    check("a cold restart recovers only the authenticated last good store",interrupted and cold.start(PORT+1,KEY,true) and file_exists(PATH)); cold.set_quiet();
+    session back;
+    back.sign_in("127.0.0.1",PORT+1,REPORTER,PASS);
+    for(uint i=0;i<450 and !back.in_world;i++) { cold.poll(); back.poll(); wait(4); }
+    back.help_desk("read",1);
+    for(uint i=0;i<50;i++) { cold.poll(); back.poll(); wait(4); }
+    check("the saved thread, revision, messages and login inbox survive restarting",back.in_world and back.menu_intro.find(SUBJECT)>=0 and back.menu_items.find("reply_form:1:5")>=0 and back.menu_items.find("Read message 2")>=0 and said(@back,"1 open help ticket"));
+    cold.shutdown();
+    string correct=read_whole(PATH),tampered=correct.substr(0,correct.length()-1)+(correct[correct.length()-1]=="A"?"B":"A");
+    bool spoiled=write_text(PATH,tampered);
+    game_server broken;
+    check("world can start with a corrupted Help Desk without replacing the file",spoiled and broken.start(PORT+2,KEY,true) and read_whole(PATH)==tampered); broken.set_quiet();
+    session guarded;
+    guarded.sign_in("127.0.0.1",PORT+2,REPORTER,PASS);
+    for(uint i=0;i<450 and !guarded.in_world;i++) { broken.poll(); guarded.poll(); wait(4); }
+    guarded.help_desk("create",0,0,0,"Cannot overwrite",BODY);
+    for(uint i=0;i<35;i++) { broken.poll(); guarded.poll(); wait(4); }
+    check("bad authentication tag disables ticket reads and writes without exposing text",said(@guarded,"unavailable") and !guarded.ticket_text_ready and read_whole(PATH)==tampered);
+    broken.shutdown(); clean(); if(file_exists(PATH)) file_delete(PATH);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

@@ -1,0 +1,239 @@
+/* net_protocol.nvgt - what goes over the wire.
+ *
+ * JSON with an "action" field, which is the shape Vengeance of the Mocking Jay
+ * uses and it is a good one: readable in a packet dump, self-describing, and
+ * trivially extended without a version bump. The dispatch here is an explicit
+ * table rather than that project's reflection lookup -- one fewer moving part,
+ * and an unknown action is a visible dead end rather than a silent no-op.
+ *
+ * Shared by both halves so the two cannot disagree about a field name. A
+ * mismatch there is a desync, and desyncs are the expensive kind of bug.
+ *
+ * See aidocks/05-networking.md.
+ */
+
+// --- Channels. Independent ordered streams; a stall on one does not block
+// another. Matches the table in aidocks/05 section 3. ---
+const uint8 CH_CONTROL  = 0;   // handshake, auth, session control -- reliable
+const uint8 CH_INTENT   = 1;   // client intent -- unreliable, superseded fast
+const uint8 CH_SNAPSHOT = 2;   // world state -- unreliable, same reason
+const uint8 CH_EVENT    = 3;   // chat, transactions -- reliable
+
+const uint16 DEFAULT_PORT = 37337;
+
+/* How far a beacon can be pitched away from its middle.
+ *
+ * A beacon is a repeating tone at somebody's position, and with more than two
+ * people about, every one of them sounding identical tells you where bodies
+ * are without telling you whose. Giving each a pitch of their own makes the
+ * field readable: you learn that the low one is the shopkeeper and the high
+ * one is whoever you came with.
+ *
+ * Kept narrow on purpose. Wide enough to tell two people apart, narrow enough
+ * that nobody's beacon is shrill or subsonic -- it still has to sit under
+ * everything else without being hunted for.
+ */
+const int BEACON_PITCH_MIDDLE = 100;
+const int BEACON_PITCH_SPREAD = 5;    // so 95 at the bottom, 105 at the top
+
+// --- Client to server ---
+const string ACT_HELLO    = "hello";     // {name} -- begins auth
+const string ACT_AUTH     = "auth";      // {proof}
+const string ACT_REGISTER = "register";  // {name, email, salt, hash, birth*}
+const string ACT_EXISTS   = "exists";    // {name} -- is there an account by this name
+const string ACT_MOVE     = "move";      // {forward, strafe, running}
+const string ACT_TURN     = "turn";      // {degrees}
+const string ACT_JUMP     = "jump";      // {forward, strafe, running}
+const string ACT_CLIMB    = "climb";     // {up} -- up or down a platform
+const string ACT_SPIRE_FORWARD="spire_forward",ACT_SPIRE_REPLY="spire_reply";
+const string ACT_LOOK     = "look";      // {} -- "where am I"
+const string ACT_CHAT     = "chat";      // {text}
+const string ACT_CHANNEL  = "channel";   // {language}
+const string ACT_GATHER   = "gather";    // {} -- take from the ground
+const string ACT_INVENTORY = "inventory"; // {} -- ask what we are carrying
+const string ACT_HAND     = "hand";      // {hand, what} -- take/put/describe
+const string ACT_PICKUP   = "pickup";    // {hand} -- from the ground
+const string ACT_THROW    = "throw";     // {hand}
+const string ACT_TAKEOUT  = "takeout";   // {hand, what}
+const string ACT_TIME     = "time";      // {} -- what time is it
+const string ACT_TALK     = "talk";      // {topic} -- to whoever is nearest
+const string ACT_TRADE    = "trade";     // {} -- what will they deal in
+const string ACT_BUY      = "buy";       // {item}
+const string ACT_SELL     = "sell";      // {item}
+const string ACT_HEALTH   = "health";    // {} -- how am I
+const string ACT_SIT      = "sit";       // {} -- sit down, or stand up
+const string ACT_DRAG     = "drag";      // {} -- take hold of what is under you, or let go
+const string ACT_USE      = "use";       // {} -- pick up what is in reach, or work the door
+const string ACT_PEEK     = "peek";      // {x, y, z, purpose} -- what is at this point
+const string ACT_SPIRE    = "spire";     // {dx, dy, dz} -- sweep a line and say what is on it
+const string ACT_MENU_ASK = "menu_ask";  // {menu} -- send me that menu's choices
+const string ACT_MENU_PICK = "menu_pick"; // {menu, res} -- what I chose from it
+const string ACT_GIVE     = "give";      // {item} -- hand it to whoever is here
+const string ACT_BARTER   = "barter";    // {item} -- what would you give me for this
+const string ACT_PET      = "pet";     // {op: menu} -- show adoption/owner actions
+const string ACT_ANIMAL   = "animal";  // {op: survey|list|track_list}
+const string ACT_TRACK    = "track";     // {mode: items|places|start|stop|query}
+const string ACT_INTERACT = "interact";  // {} -- combine what is in both hands
+const string ACT_SPACE    = "space";     // {hand} -- use what that hand holds
+const string ACT_NEARBY   = "nearby";    // {} -- who is close by
+const string ACT_BUILD    = "build";     // staff: preview / apply / discard
+const string ACT_BUILD_PREVIEW = "build_preview"; // server: token, statement, problem
+const string ACT_CONTENT = "content";
+const string ACT_CONTENT_REPLY = "content_reply";
+const string ACT_TICKET = "ticket";
+const string ACT_TICKET_TEXT = "ticket_text";
+const string ACT_ACTIVITY = "activity";
+const string ACT_WORKSHOP = "activity_workshop";
+const string ACT_WORKSHOP_FORM = "activity_workshop_form";
+const string ACT_WORK_JOURNAL = "work_journal";
+const string ACT_NPC_AMBIENT = "npc_ambient";
+const string ACT_WEATHER_ASK = "weather_ask", ACT_WEATHER_STATE = "weather_state";
+const string ACT_LANDMARK="landmark", ACT_LANDMARK_LIST="landmark_list", ACT_LANDMARK_GUIDE="landmark_guide";
+const string ACT_SOCIAL="social", ACT_SOCIAL_LIST="social_list";
+const string ACT_BALANCE_CUE="balance_cue", ACT_BALANCE_TAP="balance_tap";
+const string ACT_SERVER_STATS="stats", ACT_SERVER_STATS_REPLY="stats_reply", ACT_PING="ping", ACT_PONG="pong";
+const string ACT_UNBUILD  = "unbuild";   // {} -- take back the last line built, staff only
+const string ACT_DROP     = "drop";      // {item} -- from the bag to the ground
+const string ACT_DESCRIBE = "describe";  // {item}
+const string ACT_JOB      = "job";       // {} -- ask for, accept, or hand in work
+const string ACT_MOUNT    = "mount";     // {hand} -- get on what that hand holds
+const string ACT_DISMOUNT = "dismount";  // {}
+const string ACT_RIDE     = "ride";      // {pedal, brake, left, right} -- a tap and what is held
+const string ACT_BYE      = "bye";
+const string ACT_THIRST   = "thirst";   // {} -- how thirsty am I
+const string ACT_HUNGER   = "hunger";   // {} -- how hungry am I
+const string ACT_DIRTY    = "dirty";    // {} -- how dirty/wet am I
+
+// --- Server to client ---
+const string ACT_CHALLENGE = "challenge"; // {nonce, salt}
+const string ACT_JOINED    = "joined";    // {motd, x, y, z, facing, surface, place}
+const string ACT_DENIED    = "denied";    // {reason}
+const string ACT_STATE     = "state";     // {x, y, z, facing, surface, place, blocked...}
+const string ACT_PEERS     = "peers";     // {list:[{name,x,y,z}]}
+const string ACT_SAID      = "said";      // {who, text}
+const string ACT_NOTICE    = "notice";    // {text} -- joins, parts, refusals
+const string ACT_CARRYING  = "carrying";  // {list} -- "item,count;item,count"
+const string ACT_HANDS     = "hands";     // {left, right, text}
+const string ACT_SPOKE     = "spoke";     // {who, text}
+const string ACT_TOLD      = "told";      // {who, text, outgoing} -- a private message
+const string ACT_OFFER     = "offer";     // {who, sells, buys} -- "item,price;..."
+const string ACT_WORLD     = "world";     // {doors, states, ambiences, music, music_zones} -- sent on join
+const string ACT_FIRES     = "fires";     // {list} -- "id,x,y,z,state;..." every fire alight
+const string ACT_DOOR_UPDATE = "door_update"; // {index, name, open, x, y, z, material}
+const string ACT_PEEKED    = "peeked";    // {x, y, z, kind, name, sound, purpose}
+const string ACT_LOOKED    = "looked";    // {list} -- "name,kind,metres,x,y,z;..." along the line
+
+/* A menu the server built, because the server is the half that knows what the
+ * choices are.
+ *
+ * Vengeance of the Mocking Jay's `server_menu`, and its good idea is that it
+ * is *generic*: one packet carries an intro, the items as `label|id` lines,
+ * and the name of the menu it belongs to. A client asks for a menu by name
+ * (ACT_MENU_ASK) and shows whatever comes back, so a new server-driven menu
+ * costs no new packet on either side.
+ *
+ * The builder is the first user. Which map statements exist is the server's
+ * knowledge -- it owns the parser and the map format -- and a client with its
+ * own copy of that list is a second definition waiting to drift.
+ */
+const string ACT_CONTROL_FLAGS = "control_flags"; // server-owned disabled world keys and systems
+const string ACT_MENU      = "menu";      // {menu, intro, items} -- one "label|id" per line
+const string ACT_TRACKED   = "tracked";   // {tracking, mode, name, kind, x, y, z}
+const string ACT_TRACKABLES = "trackables"; // {kind, list} -- what could be followed
+string track_pack_label(const string&in label) {
+    return label.find(";")>=0 or label.starts_with("~")?"~"+string_base64_encode(label):label;
+}
+string track_unpack_label(const string&in label) {
+    if(!label.starts_with("~"))return label;
+    try{return string_base64_decode(label.substr(1));}catch{return "";}
+}
+const string ACT_NEARBY_REPLY = "nearby_reply"; // {list} -- "name,x,y,z;..."
+const string ACT_BUILT     = "built";     // {ok, statement, problem}
+const string ACT_HEARD     = "heard";     // {sound, x, y, z} -- somebody else did something audible
+const string ACT_EXISTS_REPLY = "exists_reply"; // {name, exists}
+const string ACT_RIDING    = "riding";    // {on, events, speed} -- got on, got off, what the bike did
+
+string packet(const string&in action) {
+	json_object j;
+	j.set("action", action);
+	return j.stringify();
+}
+
+/* Read a field with a default.
+ *
+ * Every accessor here tolerates the field being absent or the wrong type,
+ * because the other end of a socket is not something to take on trust -- and
+ * because a malformed packet must be a shrug rather than a crash.
+ */
+string field_string(json_object@ j, const string&in key, const string&in fallback = "") {
+	if (@j == null or !j.exists(key)) return fallback;
+	return string(j[key]);
+}
+
+/* Read a number.
+ *
+ * Goes via the string form rather than casting the variant straight to double.
+ * A JSON value that happens to be whole -- a turn of exactly -90, say -- is
+ * stored as an integer, and converting that to double throws "Lost precision"
+ * and takes the server down with it. Every angle a player turns is a whole
+ * number, so this crashed on the first turn rather than rarely.
+ */
+double field_double(json_object@ j, const string&in key, double fallback = 0.0) {
+	if (@j == null or !j.exists(key)) return fallback;
+	string raw = string(j[key]);
+	if (raw.empty()) return fallback;
+	return parse_double(raw);
+}
+
+bool field_bool(json_object@ j, const string&in key, bool fallback = false) {
+	if (@j == null or !j.exists(key)) return fallback;
+	return bool(j[key]);
+}
+
+int field_int(json_object@ j, const string&in key, int fallback = 0) {
+	return int(field_double(j, key, double(fallback)));
+}
+
+json_object@ decode(const string&in message) {
+	if (message.empty()) return null;
+	return parse_json(message);
+}
+
+string action_of(json_object@ j) { return field_string(j, "action"); }
+
+/* Chat is spoken aloud to everyone in range, which makes it the one message a
+ * hostile client can use to make the game unusable for other people. Capped
+ * here so both halves agree, and enforced server-side where it counts.
+ */
+#include "chat_text.nvgt"
+
+/* Chat channels, by language.
+ *
+ * A shared world with one channel means everyone hears every language and most
+ * of it is noise they cannot read -- and in a game where chat is *spoken*, that
+ * is worse than clutter on a screen. Splitting by language is what lets people
+ * talk without talking over each other.
+ *
+ * The list is deliberately short and covers where audiogame players actually
+ * are. Adding one is a line here and nothing else; the server does not
+ * validate against this list beyond requiring a known id, so a client sending
+ * something invented is put back on English rather than given a private room.
+ */
+const string[] CHAT_CHANNELS = {
+	"english", "spanish", "portuguese", "french", "german",
+	"italian", "russian", "turkish", "arabic", "polish", "persian"
+};
+
+const string[] CHANNEL_NAMES = {
+	"English", "Spanish", "Portuguese", "French", "German",
+	"Italian", "Russian", "Turkish", "Arabic", "Polish", "Persian"
+};
+
+const string DEFAULT_CHANNEL = "english";
+
+bool channel_is_known(const string&in id) { return CHAT_CHANNELS.find(id.lower()) >= 0; }
+
+string channel_display_name(const string&in id) {
+	int i = CHAT_CHANNELS.find(id.lower());
+	return i < 0 ? "English" : CHANNEL_NAMES[i];
+}

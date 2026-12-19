@@ -1,0 +1,90 @@
+/* build_pack.nvgt - bundle client/sounds into sounds.opw.
+ *
+ * Run through tools/build_pack.py, which resolves NVGT for you.
+ *
+ * Paths are relative to this file, not to the shell: NVGT sets the working
+ * directory to the script * Run through tools/build_pack.py, which resolves NVGT for you.apos;s own location.
+ *
+ * The key is read from packkey.txt and ships in the repo on purpose so any
+ * contributor can rebuild the pack. This is obfuscation, not security -- see
+ * aidocks/01, "What this means". Nothing may be built on the assumption that a
+ * player cannot read it.
+ */
+
+string[] collected;
+
+void collect(const string&in root, const string&in relative) {
+	string[]@ files = find_files(root + relative + "*");
+	if (@files != null) {
+		for (uint i = 0; i < files.length(); i++) collected.insert_last(relative + files[i]);
+	}
+	string[]@ dirs = find_directories(root + relative + "*");
+	if (@dirs == null) return;
+	for (uint i = 0; i < dirs.length(); i++) collect(root, relative + dirs[i] + "/");
+}
+
+void main() {
+	string root = "../client/sounds/";
+	string out_path = "../dist/sounds.opw";
+	string key = "";
+
+	file kf;
+	if (kf.open("../packkey.txt", "rb")) {
+		key = kf.read();
+		kf.close();
+		while (key.length() > 0 and key[key.length() - 1] <= " ")
+			key = key.substr(0, key.length() - 1);
+	}
+	if (key.empty()) {
+		println("error: packkey.txt is missing or empty.");
+		exit(1);
+	}
+
+	collect(root, "");
+	if (collected.length() == 0) {
+		println("error: no files found under " + root);
+		exit(1);
+	}
+
+	pack_file pack;
+	if (!pack.create(out_path, key)) {
+		println("error: could not create " + out_path);
+		exit(1);
+	}
+
+	uint added = 0;
+	uint skipped = 0;
+	for (uint i = 0; i < collected.length(); i++) {
+		string name = collected[i];
+		// README files are for contributors, not for the shipped pack.
+		if (name.ends_with(".md")) { skipped++; continue; }
+		if (!pack.add_file(root + name, name)) {
+			println("  failed to add " + name);
+			continue;
+		}
+		added++;
+	}
+	pack.close();
+
+	println("packed " + added + " files into " + out_path + " (" + skipped + " skipped)");
+
+	// Prove it round-trips rather than trusting that create() succeeded.
+	pack_file check;
+	if (!check.open(out_path, key)) {
+		println("error: the pack could not be reopened with the same key.");
+		exit(1);
+	}
+	println("verify: " + check.file_count + " files readable from the pack");
+	string[]@ listing = check.list_files();
+	if (listing.length() > 0) println("verify: first entry is " + listing[0]);
+	check.close();
+
+	// And prove the key is doing something.
+	pack_file wrong;
+	if (wrong.open(out_path, key + "x")) {
+		println("warning: the pack opened with the WRONG key");
+		wrong.close();
+	} else {
+		println("verify: a wrong key is rejected");
+	}
+}

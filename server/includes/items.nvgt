@@ -1,0 +1,638 @@
+/* items.nvgt - what things are, and where the loose ones lie.
+ *
+ * The catalogue and the things lying on the ground. What fills the catalogue
+ * is itemfiles.nvgt, which reads one JSON file per kind out of server/items.
+ *
+ * An unknown id still works, described by its own name -- gathering a resource
+ * no file has ever heard of should give you the resource, not an error. The
+ * files add detail; they do not gate existence.
+ *
+ * AFFORDANCES, NOT TYPES
+ * ----------------------
+ * aidocks/03 section 8: an item is what it *supports*, not what it *is*. A
+ * cooking system needs `heatable` and `containing`, not a list of every pan
+ * that has ever existed. Flags here are those affordances, and the ones that
+ * exist are the ones something already asks about.
+ */
+
+#include "inventory.nvgt"
+#include "world.nvgt"
+#include "../../shared/entity.nvgt"
+#include "../../shared/mathutil.nvgt"
+#include "../../shared/movement.nvgt"
+
+const string ITEM_THROWABLE = "throwable";
+const string ITEM_HEAVY = "heavy";           // cannot be thrown far
+const string ITEM_CONTAINING = "containing"; // other things can go inside it
+const string ITEM_HEATABLE = "heatable";     // cooking will want this
+const string ITEM_RIDEABLE = "rideable";     // can be got on and ridden
+
+/* HOW BIG A THING IS, AND WHAT THAT DECIDES
+ * -----------------------------------------
+ * A thing lying about used to be a point with a name. That made every
+ * question about it a question about distance -- near enough to pick up, near
+ * enough to bump -- and distance is the wrong question. A bicycle and a match
+ * are not the same thing a metre away.
+ *
+ * So a kind carries its size: how far across it is on the ground, and how tall
+ * it stands. Those two numbers answer both questions on their own.
+ *
+ *   height of a unit or more   your foot cannot land on it, so it is solid
+ *                              and you walk into it
+ *   height of zero             your foot lands on it, so you walk over it,
+ *                              and it may not survive that
+ *
+ * Both are whole units of 50 cm, like every other dimension in the world. A
+ * thing under half a metre tall is something you step over, and a thing half a
+ * metre or more is something you walk into -- which is close to where the old
+ * 0.2 m threshold fell, and is now a consequence of the grid rather than a
+ * number somebody picked.
+ *
+ * There is no list of which items are solid and no flag saying so. A bicycle
+ * is solid because a bicycle is a metre tall, and if somebody adds a wheelie
+ * bin it will be solid for the same reason and with no code change.
+ */
+
+// What a kind that says nothing about its size is: something small, on the
+// ground, that you would step over without noticing.
+const int ITEM_DEFAULT_ACROSS = 1;   // one tile
+const int ITEM_DEFAULT_HEIGHT = 0;   // flat enough to tread on
+const uint64 ITEM_DEFAULT_CRUSH_TICKS = 45;   // three quarters of a second
+const string ITEM_DEFAULT_MATERIAL = "wood";
+
+/* The tile in front of you, and how far a hand reaches up or down.
+ *
+ * Interaction is not a radius: a thing has to be in the tile one step ahead of
+ * where you stand, in the direction you face. On the grid that is an equality
+ * rather than a distance -- the tile in front either holds the thing or it does
+ * not -- so the old business of choosing a radius small enough to mean
+ * something and large enough to be usable has no counterpart here.
+
+/* HOW HIGH AND HOW LOW A HAND GOES
+ * --------------------------------
+ * Direction is exact and height is generous, and they are different questions
+ * on purpose. A thing has to be in the tile one step ahead -- that part is what
+ * makes reaching mean something. How far up or down it is from your feet is
+ * not a reason to refuse, because an arm goes up.
+ *
+ * This was symmetrical, a metre either way, with a taller band while airborne
+ * so a towel hung two metres up needed a jump. That worked and was still the
+ * wrong shape: it reached from 79 different spot-and-heading pairs and from
+ * none of them unless you also pressed enter inside the four fifths of a second
+ * you were off the ground. A thing you can only take by timing a jump is a
+ * thing nobody takes, and the game had to tell you to jump for it to be found
+ * at all -- which is a solution announced rather than discovered.
+ *
+ * So a raised arm is the reach, and jumping simply raises your feet, which
+ * raises the band with them. Nothing special-cases being airborne any more.
+ */
+const int ITEM_REACH_ABOVE = 5;   // units; a hand above the head
+const int ITEM_REACH_BELOW = 2;   // and down into a dip at your feet
+
+// Longer than one poll's worth of ticks, so a foot that stayed put reads as
+// continuous and one that came back reads as a fresh step.
+const uint64 ITEM_TREAD_GAP_TICKS = 8;
+
+class item_kind {
+	string id;
+	string display_name;
+	string[] flags;
+
+	// --- What it is, physically ---
+	int across = ITEM_DEFAULT_ACROSS;   // units across, on the ground
+	int height = ITEM_DEFAULT_HEIGHT;   // units tall, standing
+	string material = ITEM_DEFAULT_MATERIAL;   // which walls/<x> a bump plays
+	// What it becomes when it is stood on, and how long that takes. Empty
+	// means treading on it does nothing to it.
+	string crushes_into;
+	uint64 crush_ticks = ITEM_DEFAULT_CRUSH_TICKS;
+	string crush_sound;
+
+	bool has(const string&in flag) const { return flags.find(flag) >= 0; }
+	bool get_throwable() const property { return has(ITEM_THROWABLE); }
+	bool get_containing() const property { return has(ITEM_CONTAINING); }
+	bool get_rideable() const property { return has(ITEM_RIDEABLE); }
+
+	// Tall enough that a foot cannot land on it, so it is walked into.
+	bool get_solid() const property { return height >= 1; }
+	/* And a thing you walk into is a thing you carry in your hands.
+	 *
+	 * There is no flag for this and there should not be one: a bicycle does
+	 * not go in a rucksack because a bicycle is a metre tall, and the same
+	 * sentence covers a crate and anything else anybody adds. It is the size
+	 * answering a third question, not a special case for the bike.
+	 *
+	 * A `bulky` flag once did this and was removed for making one rule into
+	 * two, with no way to tell which applied until it happened. Size is not
+	 * that: it is one number, it already decides two other things, and a
+	 * player who has walked into a thing has been told it is that sort of
+	 * thing.
+	 */
+	bool get_pocketable() const property { return !solid; }
+	bool get_crushable() const property { return !crushes_into.empty(); }
+	/* The tiles this thing covers, relative to the tile it lies on.
+	 *
+	 * A thing one tile across sits on its own tile. Three tiles across is one
+	 * either side. There is no radius, because a radius is a way of talking
+	 * about a circle and this is a count of squares.
+	 */
+	int get_span_back() const property { return (across - 1) / 2; }
+	int get_span_forward() const property { return across - 1 - span_back; }
+	string get_break_sound() const property {
+		return crush_sound.empty() ? "walls/" + material : crush_sound;
+	}
+}
+
+/* Something lying on the ground.
+ *
+ * Dropped things are real and stay where they were left, rather than
+ * evaporating. A world where putting something down destroys it is one nobody
+ * puts anything down in.
+ */
+class world_item : entity {
+	uint64 id = 0;
+	uint64 dropped_tick = 0;
+	// One serving in a loose vessel, attributed to the account that set it down.
+	string offered_by, water_kind, fetch_for;
+	int water_servings;
+
+	/* Its solidity, while it has any.
+	 *
+	 * A thing tall enough to walk into is in the coordinate map like a wall,
+	 * because the coordinate map is already the only truth about what is
+	 * solid and a second one would be the one thing this project refuses to
+	 * have. Picking it up unframes the area; that is the doors' mechanism.
+	 */
+	coordinate_map_area@ area;
+	// How long a foot has been on it, and when it was last stood on, so
+	// stepping off and back on starts again rather than carrying on.
+	uint64 underfoot_ticks = 0;
+	uint64 last_underfoot_tick = 0;
+
+	/* Still moving, and shedding speed to the ground.
+	 *
+	 * A bicycle somebody stepped off at speed does not stop because they did.
+	 * It carries on, down on its side, until friction has taken the speed off
+	 * it -- which is a distance, not an instant.
+	 */
+	double roll_speed = 0.0;
+	int roll_dir = 0;           // degrees, 0 = north, always a multiple of 45
+	double roll_decay = 0.0;    // m/s^2 the ground takes off it
+	/* How far through the current tile it has got.
+	 *
+	 * Speed is a rate and stays real; where the thing is is a tile and stays
+	 * whole. This holds the difference between them, and it never names a
+	 * place. See `travel` in shared/units.nvgt.
+	 */
+	travel rolled;
+
+	/* What is inside, if this is a container.
+	 *
+	 * Counted, like a player's own bag -- a box with forty pieces of dirt in
+	 * it is a number, not forty things to read out. A container carried in a
+	 * hand keeps its contents, which is the whole reason to have one.
+	 */
+	inventory contents;
+	// Raw cooking and cooked-food burning each pause independently off heat.
+	uint64 heat_ticks = 0;
+	uint64 burn_ticks = 0;
+
+	string describe_contents(item_catalogue@ cat) const {
+		if (contents.kinds == 0) return "It is empty.";
+		return contents.describe(@cat);
+	}
+}
+
+/* How something cooks.
+ *
+ * aidocks/04, M7: not a recipe menu -- heat, time, and state. Raw becomes cooked
+ * after `cook_ticks` over heat, and cooked becomes burnt after `burn_ticks`
+ * more. The player hears it happen before it is ruined, because there is
+ * nothing to look at.
+ */
+class recipe {
+	string raw;
+	string cooked;
+	string burnt;
+	uint64 cook_ticks = 600;
+	uint64 burn_ticks = 600;
+}
+
+class item_catalogue {
+	private dictionary recipes;   // raw -> recipe@
+	private dictionary kinds;
+	private uint64 next_id = 1;
+	private world_item@[] loose;
+
+	/* Where the loose things lie, so they can be solid.
+	 *
+	 * Handed over at start-up rather than held from construction, because the
+	 * catalogue is also built on its own in tests that have no world at all --
+	 * and a thing dropped without one is simply not solid, which is the right
+	 * answer for a test about names and counts.
+	 */
+	private world@ ground;
+	void init(world@ w) { @ground = @w; }
+
+	void define(const string&in id, const string&in flag_list, const string&in display) {
+		item_kind@ k = item_kind();
+		k.id = id.lower();
+		k.display_name = display.empty() ? id : display;
+		if (flag_list != "-" and !flag_list.empty()) {
+			string[]@ parts = flag_list.split(",");
+			for (uint i = 0; i < parts.length(); i++)
+				if (!parts[i].empty()) k.flags.insert_last(parts[i].lower());
+		}
+		kinds.set(k.id, @k);
+	}
+
+	/* How big a kind is, and what treading on it does.
+	 *
+	 * Separate from define() because size comes from a different part of the
+	 * item file and a kind defined without one is still a kind -- it is just
+	 * small, which is the default and the common case.
+	 */
+	void define_size(const string&in id, double across, double height,
+	                 const string&in material, const string&in crushes_into,
+	                 uint64 crush_ticks, const string&in crush_sound) {
+		item_kind@ k = null;
+		if (!kinds.get(id.lower(), @k) or @k == null) return;
+		// Small items still occupy one ground tile for reach. Truncating
+		// a 0.22 m football to a zero-tile footprint made it unpickable.
+		if (across > 0.0) k.across = across < 1.0 ? 1 : int(across);
+		if (height > 0.0) k.height = height;
+		if (!material.empty()) k.material = material.lower();
+		k.crushes_into = crushes_into.lower();
+		if (crush_ticks > 0) k.crush_ticks = crush_ticks;
+		k.crush_sound = crush_sound;
+	}
+
+	// Always answers. An id the file never mentioned describes itself.
+	item_kind@ kind_of(const string&in id) {
+		item_kind@ k = null;
+		if (kinds.get(id.lower(), @k)) return k;
+		item_kind@ fallback = item_kind();
+		fallback.id = id.lower();
+		fallback.display_name = id;
+		return fallback;
+	}
+
+	string display_of(const string&in id) { return kind_of(id).display_name; }
+	void rename_live(const string&in id,const string&in label) {
+		kind_of(id).display_name=label;
+		for (uint i=0;i<loose.length();i++) {
+			world_item@ thing=loose[i]; if (thing.kind!=id) continue;
+			thing.display_name=label;
+			if (@thing.area!=null) { unframe(thing); frame(thing); }
+		}
+	}
+	bool has(const string&in id) { return kinds.exists(id.lower()); }
+
+	void define_recipe(const string&in raw, const string&in cooked, const string&in burnt,
+	                   uint64 cook_ticks, uint64 burn_ticks) {
+		recipe@ r = recipe();
+		r.raw = raw.lower(); r.cooked = cooked.lower(); r.burnt = burnt.lower();
+		r.cook_ticks = cook_ticks; r.burn_ticks = burn_ticks;
+		recipes.set(r.raw, @r);
+	}
+
+	recipe@ recipe_for_raw(const string&in raw) {
+		recipe@ r = null;
+		if (recipes.get(raw.lower(), @r)) return r;
+		return null;
+	}
+
+	// The recipe whose cooked form this is, for the burning stage.
+	recipe@ recipe_for_cooked(const string&in cooked) {
+		string[]@ keys = recipes.get_keys();
+		for (uint i = 0; i < keys.length(); i++) {
+			recipe@ r = null;
+			if (recipes.get(keys[i], @r) and @r != null and r.cooked == cooked.lower()) return r;
+		}
+		return null;
+	}
+
+	uint get_recipe_count() const property { return recipes.get_size(); }
+	bool is_throwable(const string&in id) { return kind_of(id).throwable; }
+
+	uint get_kind_count() const property { return kinds.get_size(); }
+
+	// --- Loose items on the ground ---
+
+	uint64 drop(const string&in kind, int x, int y, int z, uint64 tick_now) {
+		world_item@ thing = world_item();
+		thing.id = next_id++;
+		thing.kind = kind.lower();
+		thing.display_name = display_of(kind);
+		thing.x = x; thing.y = y; thing.z = z;
+		thing.dropped_tick = tick_now;
+		frame(thing);
+		loose.insert_last(@thing);
+		return thing.id;
+	}
+
+	/* Give a thing its solidity, if it is tall enough to have any.
+	 *
+	 * The box is its footprint and its height, centred on where it lies, so a
+	 * bicycle blocks the space a bicycle occupies rather than a fixed radius
+	 * somebody chose. AREA_ITEM rides along so the rest of the world can tell
+	 * a dropped thing from a wall: the places menu leaves them out, the camera
+	 * calls them things rather than walls, and a bicycle does not muffle what
+	 * is behind it the way a stone wall does.
+	 */
+	private void frame(world_item@ thing) {
+		if (@ground == null) return;
+		item_kind@ k = kind_of(thing.kind);
+		if (!k.solid) return;
+		@thing.area = ground.add_item_solid(k.display_name, k.material,
+			thing.x - k.span_back, thing.x + k.span_forward,
+			thing.y - k.span_back, thing.y + k.span_forward,
+			thing.z, thing.z + k.height - 1);
+	}
+
+	// Taken out of the world: whatever it was blocking, it is not any more.
+	void restore_world_frames() {
+		for (uint i=0;i<loose.length();i++) { @loose[i].area=null; frame(loose[i]); }
+	}
+
+	private void unframe(world_item@ thing) {
+		if (@thing.area == null) return;
+		thing.area.unframe();
+		@thing.area = null;
+	}
+
+	/* Move a thing that is already lying somewhere, and take its solidity with
+	 * it.
+	 *
+	 * A dragged crate that left its collision box behind would be a wall in
+	 * the room it used to be in and thin air where it now is, which is the
+	 * exact failure mode a second definition of solidity produces -- so the
+	 * area moves with the thing rather than being rebuilt around it.
+	 * set_area unframes, moves and reframes, so the map's own index stays
+	 * right.
+	 */
+	void move_to(world_item@ thing, int x, int y, int z) {
+		if (@thing == null) return;
+		thing.x = x; thing.y = y; thing.z = z;
+		if (@thing.area == null) return;
+		item_kind@ k = kind_of(thing.kind);
+		thing.area.set_area(float(x - k.span_back), float(x + k.span_forward),
+			float(y - k.span_back), float(y + k.span_forward),
+			float(z), float(z + k.height - 1));
+	}
+
+	world_item@ exactly_at(int x,int y,int z) {
+		for(uint i=0;i<loose.length();i++)if(loose[i].x==x and loose[i].y==y and loose[i].z==z)return loose[i];
+		return null;
+	}
+
+	world_item@ by_frame(coordinate_map_area@ frame) {
+		if(@frame==null)return null;
+		for(uint i=0;i<loose.length();i++)if(loose[i].area is frame)return loose[i];
+		return null;
+	}
+
+	world_item@ by_id(uint64 id) {
+		for (uint i = 0; i < loose.length(); i++) if (loose[i].id == id) return loose[i];
+		return null;
+	}
+
+	/* THE THING IN THE TILE IN FRONT OF YOU, OR NULL.
+	 *
+	 * This is the only query that picking something up and using something are
+	 * allowed to ask, and it replaced a plain "anything within a metre and a
+	 * half". That radius meant reaching sideways for a thing you were not
+	 * facing, picking up the wrong one of two things lying together, and
+	 * hoovering up whatever you happened to be standing over -- none of which
+	 * is how hands work.
+	 *
+	 * The tile is one step ahead along the way you face, and a thing is in it
+	 * when its own footprint reaches into it. So a bicycle counts from further
+	 * off than a match does, which is the point of a thing having a size: you
+	 * reach for the near edge of a thing, not for the middle of it.
+	 *
+	 * Nearest to the middle of the tile wins, so two things side by side in
+	 * front of you resolve to the one you are actually pointed at.
+	 */
+	world_item@ in_front_of(int x, int y, int z, int facing) {
+		int tx = x + heading_dx(facing);
+		int ty = y + heading_dy(facing);
+		world_item@ best = null;
+		int best_z = 0;
+		for (uint i = 0; i < loose.length(); i++) {
+			world_item@ thing = loose[i];
+			// Above your head is still in front of you; through the floor is not.
+			if (thing.z > z + ITEM_REACH_ABOVE) continue;
+			if (thing.z < z - ITEM_REACH_BELOW) continue;
+			/* Its footprint has to reach into that tile, not its middle. A
+			 * bicycle counts from further off than a match does, which is the
+			 * point of a thing having a size: you reach for the near edge of a
+			 * thing, not for the centre of it.
+			 */
+			item_kind@ k = kind_of(thing.kind);
+			if (tx < thing.x - k.span_back or tx > thing.x + k.span_forward) continue;
+			if (ty < thing.y - k.span_back or ty > thing.y + k.span_forward) continue;
+			/* Two things in the same tile at different heights: the nearer to
+			 * your own is the one your hand finds. Nothing else can separate
+			 * them, because on the grid they are equally in front of you.
+			 */
+			int dz = thing.z > z ? thing.z - z : z - thing.z;
+			if (@best != null and dz >= best_z) continue;
+			best_z = dz;
+			@best = @thing;
+		}
+		return best;
+	}
+
+	/* Everything your feet are on: small things whose footprint you are
+	 * standing inside.
+	 *
+	 * Only things that are not solid can be here at all -- anything tall
+	 * enough to stand on is tall enough that you were stopped before you got
+	 * to it -- so this is the match-under-the-boot query and nothing else.
+	 */
+	world_item@[]@ underfoot(int x, int y, int z) {
+		world_item@[] found;
+		for (uint i = 0; i < loose.length(); i++) {
+			world_item@ thing = loose[i];
+			if (thing.z != z) continue;
+			item_kind@ k = kind_of(thing.kind);
+			if (k.solid) continue;
+			// You are standing on the thing when you are standing on a tile
+			// its footprint covers. A foot is a tile, like everything else.
+			if (x < thing.x - k.span_back or x > thing.x + k.span_forward) continue;
+			if (y < thing.y - k.span_back or y > thing.y + k.span_forward) continue;
+			found.insert_last(@thing);
+		}
+		return found;
+	}
+
+	/* The nearest loose item within reach, or null.
+	 *
+	 * Nearest rather than first found: reaching for something and getting a
+	 * different thing that happened to be listed earlier is the kind of small
+	 * wrongness that makes a world feel arbitrary.
+	 *
+	 * Not for picking things up -- that is in_front_of above. This is for the
+	 * questions that really are about distance: what the camera found at a
+	 * point, and what is under you to get a grip on.
+	 */
+	world_item@ nearest_within(int x, int y, int z, int reach) {
+		world_item@ best = null;
+		int best_d = reach * reach;
+		for (uint i = 0; i < loose.length(); i++) {
+			world_item@ w = loose[i];
+			double dx = w.x - x, dy = w.y - y, dz = w.z - z;
+			double d = dx * dx + dy * dy + dz * dz;
+			if (d <= best_d) { best_d = d; @best = @w; }
+		}
+		return best;
+	}
+
+	world_item@ nearest_water_offer(const string&in owner, int x, int y, int z, int reach) {
+		world_item@ result;
+		int64 best = reach * reach;
+		for (uint i=0;i<loose.length();i++) {
+			world_item@ item = loose[i];
+			if (item.z != z or item.water_servings <= 0 or item.offered_by != owner) continue;
+			int64 dx = int64(item.x) - x, dy = int64(item.y) - y, d = dx*dx + dy*dy;
+			if (d > best or (d == best and @result != null)) continue;
+			@result = item; best = d;
+		}
+		return result;
+	}
+
+	bool remove(uint64 id) {
+		for (uint i = 0; i < loose.length(); i++) {
+			if (loose[i].id != id) continue;
+			unframe(loose[i]);
+			loose.remove_at(i);
+			return true;
+		}
+		return false;
+	}
+
+	/* One thing becomes another where it lies -- a match becomes a broken
+	 * match under a boot.
+	 *
+	 * Its solidity is rebuilt rather than kept, because what it has turned
+	 * into may be a different size: a crate that has been stood on until it
+	 * gave way is no longer something you walk into.
+	 */
+	world_item@ became(uint64 id, const string&in new_kind, uint64 tick_now) {
+		world_item@ thing = by_id(id);
+		if (@thing == null) return null;
+		unframe(thing);
+		thing.kind = new_kind.lower();
+		thing.display_name = display_of(new_kind);
+		thing.dropped_tick = tick_now;
+		thing.underfoot_ticks = 0;
+		thing.last_underfoot_tick = 0;
+		frame(thing);
+		return thing;
+	}
+
+	uint get_loose_count() const property { return loose.length(); }
+
+	/* A container somebody is holding.
+	 *
+	 * Parked here rather than destroyed on pickup, keyed by who holds it and in
+	 * which hand, so a box keeps what is inside across being picked up, put
+	 * down and picked up again. Created on first use, so a container nobody has
+	 * opened costs nothing.
+	 */
+	private dictionary held;
+
+	world_item@ current_container(uint64 peer, int hand) {
+		world_item@ state;
+		held.get("" + peer + ":" + hand, @state);
+		return state;
+	}
+
+	void clear_held_container(uint64 peer, int hand) {
+		held.delete("" + peer + ":" + hand);
+	}
+
+	world_item@ held_container(uint64 peer, int hand, const string&in kind) {
+		string key = "" + peer + ":" + hand;
+		world_item@ w = null;
+		if (held.get(key, @w) and @w != null and w.kind == kind.lower()) return w;
+		world_item@ fresh = world_item();
+		fresh.id = next_id++;
+		fresh.kind = kind.lower();
+		held.set(key, @fresh);
+		return fresh;
+	}
+
+	/* Send a thing off across the ground under its own momentum.
+	 *
+	 * `decay` is how fast the ground takes the speed off it, which is a
+	 * property of what is sliding rather than of the thing that let go of it.
+	 */
+	void roll(world_item@ thing, double speed, int heading, double decay) {
+		if (@thing == null) return;
+		thing.roll_speed = speed;
+		thing.roll_dir = heading;
+		thing.roll_decay = decay;
+		thing.rolled.reset();
+	}
+
+	/* Everything still moving, moved, every tick.
+	 *
+	 * Stopped by what it hits, as a body is: a bicycle that reaches a wall
+	 * with speed left is a bicycle lying against that wall, not one that
+	 * passed through it. Returns true if anything moved, so the caller can
+	 * make the sound of it.
+	 */
+	bool step_rolling(uint ticks, double&out loudest) {
+		loudest = 0.0;
+		if (@ground == null) return false;
+		// Not `any`: that is a registered type name and cannot be a variable.
+		bool moved_any = false;
+		for (uint i = 0; i < loose.length(); i++) {
+			world_item@ thing = loose[i];
+			if (thing.roll_speed <= 0.0) continue;
+			for (uint t = 0; t < ticks and thing.roll_speed > 0.0; t++) {
+				int dx = heading_dx(thing.roll_dir), dy = heading_dy(thing.roll_dir);
+				// A tick of movement is a fraction of a tile; it moves when
+				// enough of them have added up to a whole one.
+				int hops = thing.rolled.advance(thing.roll_speed * TICK_SECONDS);
+				for (int h = 0; h < hops and thing.roll_speed > 0.0; h++) {
+					/* Out of the map while it asks where it may go.
+					 *
+					 * A thing big enough to walk into has its own box in the
+					 * coordinate map, at its own position -- so asking whether
+					 * it can move finds itself in the way and it stops on the
+					 * spot. A bicycle thrown down the road went a third of a
+					 * metre.
+					 */
+					if (@thing.area != null) thing.area.unframe();
+					move_result m = ground.try_move(thing.x, thing.y, thing.z, dx, dy);
+					if (@thing.area != null) thing.area.reframe();
+					if (m.blocked) { thing.roll_speed = 0.0; break; }
+					move_to(thing, m.x, m.y, thing.z);
+				}
+				thing.roll_speed -= thing.roll_decay * TICK_SECONDS;
+				if (thing.roll_speed < VEHICLE_MIN_SPEED) thing.roll_speed = 0.0;
+			}
+			if (thing.roll_speed > loudest) loudest = thing.roll_speed;
+			moved_any = true;
+		}
+		return moved_any;
+	}
+
+	// Everything still moving under its own momentum.
+	world_item@[]@ rolling() {
+		world_item@[] found;
+		for (uint i = 0; i < loose.length(); i++)
+			if (loose[i].roll_speed > 0.0) found.insert_last(@loose[i]);
+		return found;
+	}
+
+	world_item@[]@ within(int x, int y, int z, int range) {
+		world_item@[] found;
+		for (uint i = 0; i < loose.length(); i++)
+			if (loose[i].within(x, y, range)) found.insert_last(@loose[i]);
+		return found;
+	}
+}

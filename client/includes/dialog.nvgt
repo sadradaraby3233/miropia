@@ -1,0 +1,135 @@
+/* dialog.nvgt - a message the player reads at their own pace.
+ *
+ * Taken in shape from Vengeance of the Mocking Jay's dlg(), which is the right
+ * shape for this audience and worth stating why:
+ *
+ *   - It does not return until dismissed, so the player is never left
+ *     wondering whether they missed something that scrolled past.
+ *   - Any arrow key repeats it. Speech is transient; a message you can only
+ *     hear once is a message you will sometimes lose.
+ *   - C copies it to the clipboard. aidocks/06 section 4: text must be
+ *     reviewable, and the clipboard is the reviewer everyone already has.
+ *   - Enter dismisses. Escape does too, because a dialogue you cannot back out
+ *     of is a trap.
+ *
+ * Unlike the reference it keeps the connection alive while open -- the loop
+ * pumps the session and the local host -- so an in-game dialogue does not drop
+ * the ENet peer (aidocks/02, "Bundled dialogues block the game loop").
+ *
+ * Gameplay keys do not fire while one is open: it pushes MODE_DIALOGUE.
+ */
+
+#include "form.nvgt"
+#include "output.nvgt"
+#include "input_modes.nvgt"
+#include "world_audio.nvgt"
+#include "typing_sound.nvgt"
+#include "../../shared/tick.nvgt"
+
+/* The pump lives in input_modes.nvgt now, beside the mode stack.
+ *
+ * Menus need it exactly as much as forms do -- ow_menu::run spun the same
+ * blocking loop and nobody had noticed -- and two hooks would have meant two
+ * answers to "is the world still running". pump_init() installs it, and
+ * pump_the_world() is what everything modal calls.
+ */
+
+/* Drive a form without letting go of the world.
+ *
+ * Every bundled dialogue in NVGT owns the loop: `while(true){ wait(5);
+ * f.monitor(); }`. That is fine offline and wrong the moment there is a server
+ * expecting to hear from us -- while it spins, no tick advances and the ENet
+ * peer times out, so the player is dropped for being idle by a form they were
+ * filling in (aidocks/02, "Bundled dialogues block the game loop").
+ *
+ * Taken from the reference, which wraps its form monitoring in exactly this
+ * and calls it whenever it is connected. Ours pumps unconditionally: the pump
+ * is a no-op offline, and a helper that is only sometimes correct is one
+ * somebody will use in the wrong place.
+ *
+ * Every form in the client goes through this. There is no second way.
+ */
+funcdef void form_touch_callback(audio_form@ f,bool preparing);
+form_touch_callback@ form_touch;
+bool form_pumping;
+void monitor_form(audio_form@ f) {
+	form_pumping=true;
+	if(@form_touch!=null)form_touch(f,true);
+	pump_the_world();
+	wait(5);
+	if(@form_touch!=null)form_touch(f,false);
+	if (input.pressed(input.current,KEY_F3)) toggle_typing_sounds();
+	if (@f != null) f.monitor();
+	form_pumping=false;
+}
+
+/* Ask for one line of text, over the network-safe loop.
+ *
+ * Returns what was typed, or "" if the player backed out. Pushes text entry
+ * so no gameplay key fires while they type.
+ */
+string ask_text(const string&in title, const string&in prompt,
+                const string&in preset = "", uint max_length = 0) {
+	bool accepted;
+	return ask_text_checked(title,prompt,preset,max_length,accepted);
+}
+
+string ask_text_checked(const string&in title,const string&in prompt,const string&in preset,uint max_length,bool&out accepted) {
+	accepted=false;
+	audio_form f;
+	f.create_window(title, false, true);
+	int box = f.create_input_box(prompt, preset, "", max_length);
+	int ok = f.create_button("&OK", true);
+	int cancel = f.create_button("Cancel", false, true);
+	f.focus(0);
+	input.push(MODE_TEXT_ENTRY);
+	string typed;
+	string prior=preset;
+	while (true) {
+		monitor_form(@f);
+		string current=f.get_text(box);hear_typing_edit(prior,current);prior=current;
+		if (f.is_pressed(cancel) or key_pressed(KEY_ESCAPE)) break;
+		if (!f.is_pressed(ok)) continue;
+		hear_typing_enter();typed=current;
+		accepted=true;
+		break;
+	}
+	input.pop();
+	f.reset();
+	return typed;
+}
+
+void dialog_play(const string&in logical) {
+	if (!logical.empty()) audio.play_ui(logical, -6.0);
+}
+
+/* Show a message and wait for the player to dismiss it.
+ *
+ * `sound` is a logical name played once as it opens; "" for none.
+ * `timeout_ms` closes it unattended after that long; -1 waits forever.
+ */
+void dlg(const string&in message, const string&in sound = "ui/menuedge",
+         bool copyable = true, int timeout_ms = -1,menu_alive_callback@ stay=null) {
+	timer patience;
+	input.push(MODE_DIALOGUE);
+	dialog_play(sound);
+	say(message, SPEECH_RESPONSE);
+	while (true) {
+		pump_the_world();
+		wait(5);
+		if((@stay!=null and !stay()) or (timeout_ms>-1 and patience.elapsed>=timeout_ms))break;
+		if (copyable and input.pressed(MODE_DIALOGUE, KEY_C)) {
+			clipboard_set_text(message);
+			say("Copied.", SPEECH_RESPONSE);
+			continue;
+		}
+		if (input.pressed(MODE_DIALOGUE, KEY_LEFT) or input.pressed(MODE_DIALOGUE, KEY_RIGHT)
+			or input.pressed(MODE_DIALOGUE, KEY_UP) or input.pressed(MODE_DIALOGUE, KEY_DOWN)) {
+			say(message, SPEECH_RESPONSE);
+			continue;
+		}
+		if (input.pressed(MODE_DIALOGUE, KEY_RETURN) or input.pressed(MODE_DIALOGUE, KEY_NUMPAD_ENTER)
+			or input.pressed(MODE_DIALOGUE, KEY_ESCAPE)) break;
+	}
+	input.pop();
+}

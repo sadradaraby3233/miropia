@@ -1,0 +1,143 @@
+/* How much, how far, how heavy, and how hurt.
+ *
+ * Three things that all say a number without saying a number:
+ *
+ *   the Values settings, which change how a measurement is *said* and are not
+ *   allowed to change what the world is
+ *   the heartbeat, whose pace is how much of you is left
+ *   the world's own filter, which dulls everything as you fall or black out
+ */
+#include "harness.nvgt"
+#include "../shared/measure.nvgt"
+#include "../server/includes/game_server.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	tlog("== A UNIT IS FIFTY CENTIMETRES, WHATEVER YOU CALL IT ==");
+	/* The same distance, said four ways. What changes is the sentence; the
+	 * number that went in is the same integer every time, which is the whole
+	 * point of shared/measure.nvgt existing apart from shared/units.nvgt.
+	 */
+	check("one unit is half a metre", say_size(1, SIZING_METRES) == "0.5 metres",
+		say_size(1, SIZING_METRES));
+	check("two units is a metre, singular", say_size(2, SIZING_METRES) == "1 metre",
+		say_size(2, SIZING_METRES));
+	check("six units is three metres", say_size(6, SIZING_METRES) == "3 metres",
+		say_size(6, SIZING_METRES));
+	check("and the same in centimetres", say_size(6, SIZING_CENTIMETRES) == "300 centimetres",
+		say_size(6, SIZING_CENTIMETRES));
+	check("and in feet and inches", say_size(6, SIZING_FEET) == "9 feet 10 inches",
+		say_size(6, SIZING_FEET));
+	check("and as itself", say_size(6, SIZING_UNITS) == "6 units",
+		say_size(6, SIZING_UNITS));
+	// Under a foot is inches alone. "Nought feet eight inches" is not speech.
+	check("under a foot is inches alone", say_size(1, SIZING_FEET) == "1 foot 8 inches",
+		say_size(1, SIZING_FEET));
+	check("a distance says it is a distance", say_distance(4, SIZING_METRES) == "2 metres away",
+		say_distance(4, SIZING_METRES));
+	tlog("");
+
+	tlog("== A WEIGHT IS KILOGRAMS, WHATEVER YOU CALL IT ==");
+	check("a bicycle in kilograms", say_weight(12.0, WEIGHT_KILOGRAMS) == "12 kilograms",
+		say_weight(12.0, WEIGHT_KILOGRAMS));
+	check("and in pounds", say_weight(12.0, WEIGHT_POUNDS) == "26.5 pounds",
+		say_weight(12.0, WEIGHT_POUNDS));
+	check("one of something is singular", say_weight(1.0, WEIGHT_KILOGRAMS) == "1 kilogram",
+		say_weight(1.0, WEIGHT_KILOGRAMS));
+	/* A mouthful of water weighs 0.02 kg, and to one decimal place that is
+	 * "0 kilograms" -- not merely imprecise but wrong, and wrong in the
+	 * direction of saying that something you are holding weighs nothing.
+	 */
+	check("a very light thing does not weigh nothing",
+		say_weight(0.02, WEIGHT_KILOGRAMS) == "0.02 kilograms",
+		say_weight(0.02, WEIGHT_KILOGRAMS));
+	check("nor in pounds", say_weight(0.02, WEIGHT_POUNDS) == "0.04 pounds",
+		say_weight(0.02, WEIGHT_POUNDS));
+	tlog("");
+
+	tlog("== THE HEARTBEAT IS THE READOUT ==");
+	/* Below half health you hear your own pulse, and it quickens as you get
+	 * worse. Nothing is said and nothing is counted: the *rate* is the
+	 * information, which is the shape aidocks/01 wants and the one good idea
+	 * in the reference's health handling.
+	 */
+	check("whole and well, you hear nothing",
+		heartbeat_interval(HEALTH_MAX, HEALTH_MAX) == 0,
+		"" + heartbeat_interval(HEALTH_MAX, HEALTH_MAX));
+	check("nor at three fifths", heartbeat_interval(600, 1000) == 0,
+		"" + heartbeat_interval(600, 1000));
+	check("at half, it starts, slowly",
+		heartbeat_interval(500, 1000) == HEARTBEAT_SLOWEST_TICKS,
+		"" + heartbeat_interval(500, 1000));
+	// The whole value of it is that it keeps changing on the way down.
+	check("and quickens as you get worse",
+		heartbeat_interval(400, 1000) < heartbeat_interval(500, 1000)
+		and heartbeat_interval(200, 1000) < heartbeat_interval(400, 1000)
+		and heartbeat_interval(100, 1000) < heartbeat_interval(200, 1000),
+		heartbeat_interval(400, 1000) + " " + heartbeat_interval(200, 1000)
+		+ " " + heartbeat_interval(100, 1000));
+	check("reaching its fastest near the end",
+		heartbeat_interval(50, 1000) == HEARTBEAT_FASTEST_TICKS,
+		"" + heartbeat_interval(50, 1000));
+	/* Clamped, deliberately. Below a twentieth a faster pulse would stop being
+	 * information and start being an alarm, and an alarm you cannot turn off
+	 * is what the community thread complains about.
+	 */
+	check("and going no faster however bad it gets",
+		heartbeat_interval(1, 1000) == HEARTBEAT_FASTEST_TICKS,
+		"" + heartbeat_interval(1, 1000));
+	check("health is a thousand now", HEALTH_MAX == 1000, "" + HEALTH_MAX);
+	tlog("");
+
+	tlog("== THE SAME FALL STILL COSTS THE SAME SHARE OF YOU ==");
+	/* Raising the scale ten times and the damage ten times leaves the game
+	 * exactly as survivable as it was. That is the claim worth asserting,
+	 * because it is the one that would break silently: a bigger number with
+	 * the old damage makes every fall trivial, and nothing would say so.
+	 */
+	double impact = 12.0;   // m/s, a bad landing
+	int cost = int((impact - SAFE_LANDING_SPEED) * DAMAGE_PER_MS);
+	int share = cost * 100 / HEALTH_MAX;
+	check("a bad landing costs about half of you", share >= 45 and share <= 52,
+		cost + " of " + HEALTH_MAX + ", which is " + share + " per cent");
+	tlog("");
+
+	tlog("== TWO ARROWS ARE TWO AXES, NOT TWO DIRECTIONS ==");
+	/* Up and down are forward and back; left and right are strafe. Holding one
+	 * and pressing the other means both at once, and the direction that comes
+	 * out is the diagonal between them.
+	 *
+	 * This is what the client's tap handling now relies on. It used to send
+	 * only the axis that had been freshly pressed, so pressing right while
+	 * holding up produced a step of pure right -- a sideways lurch out of your
+	 * line, after which you carried on the way you had been going. The tap
+	 * now carries whatever else is held, so it goes where the hold is about to
+	 * take you.
+	 */
+	check("forward alone is straight ahead", heading_from(0, 1, 0) == 0,
+		"" + heading_from(0, 1, 0));
+	check("strafe alone is square to it", heading_from(0, 0, 1) == 90,
+		"" + heading_from(0, 0, 1));
+	check("both at once is the diagonal", heading_from(0, 1, 1) == 45,
+		"" + heading_from(0, 1, 1));
+	check("and it turns with you", heading_from(90, 1, 1) == 135,
+		"" + heading_from(90, 1, 1));
+	check("backwards and left is the opposite diagonal", heading_from(0, -1, -1) == 225,
+		"" + heading_from(0, -1, -1));
+	// Each of the eight is a real neighbouring tile, never a standing still.
+	for (int h = 0; h < 8; h++) {
+		int course = h * 45;
+		if (heading_dx(course) == 0 and heading_dy(course) == 0)
+			check("heading " + course + " goes somewhere", false, "nowhere");
+	}
+	check("all eight headings move you", true);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

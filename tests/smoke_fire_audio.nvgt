@@ -1,0 +1,48 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../client/includes/fire_audio.nvgt"
+const uint16 PORT=37622;
+const string A="fireaudioalpha",B="fireaudiobravo",PASS="Fixture7!x";
+game_server srv;session a,b;int failures,packets;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();if(b.fires_fresh){packets++;b.fires_fresh=false;}wait(4);}
+void ticks(uint count){uint64 end=srv.tick+count;while(srv.tick<end)pump();}
+void clean(){string[] n={A,B};for(uint i=0;i<n.length();i++){string path="../server/players/"+n[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+uint heard(session@ s,const string&in cue){uint n=0;for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(cue+","))n++;return n;}
+double blockage(const string&in list){string[]@ f=list.split(",");return f.length()>5?parse_double(f[5]):-1.0;}
+sound@ first_voice(){for(uint i=0;i<audio.pool.items.length();i++)if(audio.playing(int(i)))return audio.pool.items[i].handle;return null;}
+void main(){
+    clean();check("server starts",srv.start(PORT,"fire-audio-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two players enter",a.in_world and b.in_world);
+    srv.teleport(A,100,60,90,0);srv.teleport(B,170,60,270,0);ticks(8);
+    srv.w.add_solid_ref("fire test wall",110,110,56,64,0,4,"brick");
+    srv.give(A,"firestarter");a.use_hand(0,"firestarter");ticks(8);a.use_selected(0);ticks(12);
+    check("only the in-range player gets the ignition cue and burn loop",heard(@a,"fire/start")==1 and a.fires.find(",burn,")>=0 and heard(@b,"fire/start")==0 and b.fires.empty());
+    srv.teleport(B,122,60,270,0);ticks(36);
+    check("walking into range gets the live loop and listener-specific wall blockage, not ignition",b.fires.find(",burn,")>=0 and blockage(b.fires)>0.0 and blockage(a.fires)==0.0 and heard(@b,"fire/start")==0);
+    const int parked_packets=packets;ticks(64);
+    check("an unchanged fire and listener do not resend",packets==parked_packets);
+    srv.teleport(B,100,66,180,0);ticks(36);
+    check("walking around a wall refreshes the blockage",blockage(b.fires)==0.0 and packets>parked_packets);
+    world_fire@ f=srv.fires.within_reach(100,60,0);
+    if(@f!=null)f.fuel=140;
+    ticks(8);check("actual low fuel switches the loop state for both listeners",a.fires.find(",low,")>=0 and b.fires.find(",low,")>=0);
+    srv.teleport(B,170,60,270,0);ticks(36);
+    check("walking out of range removes the loop without a false extinction cue",b.fires.empty() and heard(@b,"fire/out")==0 and srv.fires.count==1);
+    srv.teleport(B,100,66,180,0);ticks(35);
+    check("reentering range resumes the low loop without striking again",b.fires.find(",low,")>=0 and heard(@b,"fire/start")==0);
+    if(@f!=null)f.fuel=3;
+    ticks(10);
+    check("actual burnout removes heat and sends one positioned extinction cue to each ear",srv.fires.count==0 and a.fires.empty() and b.fires.empty() and heard(@a,"fire/out")==1 and heard(@b,"fire/out")==1 and srv.w.heat_at(100,60,0).empty());
+    sound_library lib;lib.scan("../client/sounds/");mixers.init();audio.init(@lib);audio.listener(100,61,0,180);
+    fire_audio loops;loops.update("7,100,60,0,burn,0.0");sound@ original=first_voice();
+    check("the burn stage opens a real positioned loop",loops.count==1 and @original!=null and original.spatialization_enabled);
+    loops.update("7,100,60,0,burn,0.55");sound@ muffled=first_voice();
+    check("blockage adjusts the original playing voice without restarting",@original!=null and muffled is original and muffled.volume<FIRE_BURN_VOLUME-2.0);
+    loops.update("7,100,60,0,burn,0.0");sound@ clear=first_voice();
+    check("clearing the wall restores volume on the same voice",@original!=null and clear is original and abs(clear.volume-FIRE_BURN_VOLUME)<0.1);
+    loops.update("7,100,60,0,low,0.55");check("the low stage swaps the actual loop",loops.count==1 and @original!=null and !original.active);
+    loops.update("");check("out of range clears the last voice",loops.count==0);
+    loops.clear();audio.stop_all();srv.shutdown();clean();tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

@@ -1,0 +1,226 @@
+/* Operator-only editor for explicit authored files, never arbitrary paths.
+ * Broad map edits save for the next world load, without moving players. */
+mixin class gs_authored {
+    private string authored_map_path(const string&in id) {
+        if (!simple_content_id(id) or editable_map_path.empty()) return "";
+        int slash=editable_map_path.find_last("/"); if (slash<0) return "";
+        return editable_map_path.substr(0,slash+1)+id+".map";
+    }
+    private string[]@ authored_lines(const string&in source) {
+        string[] lines;
+        uint start=0;
+        for (uint i=0;i<source.length();i++) {
+            string c=source.substr(i,1);
+            if (c!="\r" and c!="\n") continue;
+            lines.insert_last(source.substr(start,i-start));
+            if (c=="\r" and i+1<source.length() and source.substr(i+1,1)=="\n") i++;
+            start=i+1;
+        }
+        if (start<source.length()) lines.insert_last(source.substr(start));
+        return lines;
+    }
+    private string one_line_candidate(const string&in source,uint line,const string&in replacement) {
+        uint start=0,index=0;
+        for (uint i=0;i<source.length();i++) {
+            string c=source.substr(i,1);
+            if (c!="\r" and c!="\n") continue;
+            if (index==line) return source.substr(0,start)+replacement+source.substr(i);
+            if (c=="\r" and i+1<source.length() and source.substr(i+1,1)=="\n") i++;
+            start=i+1; index++;
+        }
+        string end=source.find("\r\n")>=0?"\r\n":"\n";
+        if (index==line) return source.substr(0,start)+replacement+(start==source.length()?end:"");
+        if (index+1==line and start<source.length()) return source+end+replacement;
+        return "";
+    }
+    private bool validate_authored_map(const string&in source) {
+        if (source.empty() or source.length()>450000) return false;
+        string[]@ lines=authored_lines(source);
+        if (lines.length()>1400) return false;
+        int generals=0,bounds=0,spawns=0,zone_cells=0;
+        for (uint i=0;i<lines.length();i++) {
+            if (!content_text(lines[i],2000,true)) return false;
+            string[]@ words=split_statement(lines[i]);
+            if (words.length()==0) continue;
+            string verb=words[0].lower();
+            int offset=verb=="item"?2:1, count=6;
+            if (verb=="general" or verb=="music") count=0;
+            else if (verb=="item" or verb=="bounds" or verb=="spawn") count=3;
+            else if (BUILDABLE.find(verb)<0) return false;
+            if (words.length()<uint(offset+count)) return false;
+            int[] values(6);
+            for (int j=0;j<count;j++) {
+                int n; if (!bounded_build_integer(words[j+offset],n) or abs(n)>768) return false;
+                values[j]=n;
+            }
+            if (verb=="general") {
+                if (words.length()<3 or !valid_build_asset(words[1])) return false;
+                generals++;
+            }
+            if (verb=="music") {
+                if (words.length()<2 or !valid_build_asset(words[1],true) or (words[1].find("/")>=0 and !words[1].starts_with("music/"))) return false;
+                if ((words.length()>2 and !valid_build_number(words[2],-100,12)) or (words.length()>3 and !valid_build_number(words[3],25,250)) or words.length()>4) return false;
+            }
+            if ((verb=="tile" or verb=="zone" or verb=="wall" or verb=="door" or verb=="platform") and words.length()>7 and !valid_build_asset(words[7])) return false;
+            if (verb=="bounds") {
+                bounds++;
+                if (values[0]<10 or values[1]<10 or values[2]<1 or values[2]>64) return false;
+            }
+            if (verb=="spawn") {
+                spawns++;
+                if (words.length()>4) { int angle; if (!bounded_build_integer(words[4],angle) or abs(angle)>360) return false; }
+            }
+            if (verb=="item" and !items.has(words[1])) return false;
+            if (count==6) {
+                int dx=abs(values[0]-values[2])+1,dy=abs(values[1]-values[3])+1,dz=abs(values[4]-values[5])+1;
+                if (dx>256 or dy>256 or dz>65) return false;
+                if (verb=="zone") zone_cells+=dx*dy;
+                if (zone_cells>350000) return false;
+                if (verb=="ambience" or verb=="music_zone") {
+                    string prefix=verb=="ambience"?"ambiences/":"music/";
+                    if (words.length()<8 or !words[7].starts_with(prefix) or words[7].length()<=prefix.length() or !valid_build_asset(words[7],true)) return false;
+                    if ((words.length()>8 and !valid_build_number(words[8],-100,12)) or (words.length()>9 and (verb!="music_zone" or !valid_build_number(words[9],25,250)))) return false;
+                }
+            }
+        }
+        if (generals!=1 or bounds!=1 or spawns!=1) return false;
+        world shadow; map_loader probe; probe.init(@shadow);
+        map_load_result result=probe.load_text(source);
+        return result.ok and shadow.passable(result.spawn_x,result.spawn_y,result.spawn_z) and shadow.floor_under(result.spawn_x,result.spawn_y,result.spawn_z)==result.spawn_z;
+    }
+    private bool active_padding(const string&in s) { return s.find(",")<0 and s.find(";")<0 and s.find("|")<0; }
+    private void remove_author_fields(json_object@ j,const string&in kind) {
+        if (kind=="item") { j.remove("display"); j.remove("description"); j.remove("weight"); }
+        else if (kind=="npc") {
+            if (j.is_object("says")) {
+                json_object@ says=j.get_object("says"); says.remove("default"); says.remove("greet");
+                if (says.get_keys().length()==0) j.remove("says");
+            }
+        } else if (kind=="recipe") { j.remove("requires"); j.remove("makes"); }
+        else if (kind=="rules") { j.remove("thirst_per_minute"); j.remove("hunger_per_minute"); }
+    }
+    private bool validate_authored_data(const string&in kind,const string&in id,const string&in before,const string&in candidate) {
+        if (candidate.empty() or candidate.length()>450000) return false;
+        json_object@ prior=parse_json(before), proposed=parse_json(candidate), untouched=parse_json(candidate);
+        if (@prior==null or @proposed==null or @untouched==null) return false;
+        // Pause raw edits to unsupported fields. They may need a rebuild of
+        // live geometry, schedules or catalogs that this editor cannot do.
+        remove_author_fields(prior,kind); remove_author_fields(untouched,kind);
+        if (prior.stringify()!=untouched.stringify()) return false;
+        if (kind=="item") {
+            string display=field_string(proposed,"display",items.display_of(id));
+            return content_text(display,70) and active_padding(display) and content_text(field_string(proposed,"description"),300)
+                and valid_build_number(field_string(proposed,"weight"),0,200);
+        }
+        if (kind=="npc") {
+            if (!proposed.is_object("says")) return false;
+            json_object@ says=proposed.get_object("says");
+            return content_text(field_string(says,"default"),220) and content_text(field_string(says,"greet"),120,true);
+        }
+        if (kind=="recipe") {
+            json_object needs; string[] required; int creates;
+            if (!edited_needs(recipe_needs_text(proposed),needs,required) or !bounded_build_integer(field_string(proposed,"makes"),creates) or creates<1 or creates>100) return false;
+            crafting_recipe@ other=recipes.match(required[0],required[1]);
+            return @other==null or other.result==id;
+        }
+        if (kind=="rules") return valid_build_number(field_string(proposed,"thirst_per_minute"),0,120) and valid_build_number(field_string(proposed,"hunger_per_minute"),0,120);
+        return false;
+    }
+    private bool create_new_map_file(const string&in path,const string&in text) {
+        if (path.empty() or file_exists(path) or directory_exists(path) or !validate_authored_map(text)) return false;
+        string stage=path+".editor-tmp"; file f;
+        if (!f.open(stage,"wb")) return false;
+        uint count=f.write(text); f.close();
+        bool created=count==text.length() and read_whole(stage)==text and file_copy(stage,path,false);
+        file_delete(stage);
+        return created and read_whole(path)==text;
+    }
+    private string spoken_editor_line(const string&in text) {
+        if (text.empty()) return "a blank line";
+        return text.length()<=180?text:text.substr(0,180)+" (continued)";
+    }
+    private void do_authored_file(connected_player@ p,json_object@ j,const string&in op,int request) {
+        if (!is_staff(p)) { @p.content_edit=null; content_reply(p,request,"error","Authored files require Developer or Keystone rank."); return; }
+        try {
+            if (op=="file_apply") {
+                content_draft@ d=p.content_edit;
+                if (@d==null or d.mode.empty() or d.token.empty() or field_string(j,"token")!=d.token or clock.tick_count>=d.expires) {
+                    content_reply(p,request,"error","Open a fresh authored-file preview first."); return;
+                }
+                @p.content_edit=null;
+                if (d.mode=="create_map") {
+                    bool created=create_new_map_file(d.path,d.next);
+                    content_reply(p,request,created?"applied":"error",created?"Map created. The current world is unchanged.":"The new map could not be saved. Existing maps were not replaced.");
+                    if (created) log("CONTENT "+p.name+" created map:"+d.id);
+                    return;
+                }
+                string before=read_whole(d.path);
+                if (before.empty() or string_hash_sha256(before)!=d.digest) { content_reply(p,request,"error","That file changed after preview. Nothing was saved."); return; }
+                json_object@ applied;
+                if (d.kind!="map") {
+                    if (!validate_authored_data(d.kind,d.id,before,d.next)) { content_reply(p,request,"error","The revised file is no longer valid for the running world."); return; }
+                    @applied=parse_json(d.next);
+                }
+                if (!replace_authored(d.path,before,d.next)) { content_reply(p,request,"error","The file could not be saved. Nothing changed in the world."); return; }
+                if (d.kind!="map" and !apply_content_live(d,applied)) {
+                    bool rolled=replace_authored(d.path,d.next,before);
+                    content_reply(p,request,"error",rolled?"Live update failed. The file was restored.":"Live update failed. The host must inspect the saved file."); return;
+                }
+                log("CONTENT "+p.name+" revised "+d.kind+":"+d.id+" line "+d.source_line);
+                content_reply(p,request,"applied",d.kind=="map"?"Saved for the next world load. The running map is unchanged.":"Applied to the live world and saved.");
+                return;
+            }
+            if (op=="file_read" or op=="file_create_map") {
+                @p.content_edit=null;
+                string kind=field_string(j,"kind"),id=content_trim(field_string(j,"id")).lower();
+                string path=kind=="map"?authored_map_path(id):content_authored_path(kind,id);
+                if (path.empty()) { content_reply(p,request,"error","Choose a supported authored file type and an ID, not a path."); return; }
+                content_draft d;
+                d.kind=kind; d.id=id; d.path=path; d.expires=clock.tick_count+90*TICK_RATE;
+                if (op=="file_create_map") {
+                    string label=content_trim(field_string(j,"first")); int width,height;
+                    if (kind!="map" or file_exists(path) or directory_exists(path) or !content_text(label,70) or label.find("#")>=0
+                        or !bounded_build_integer(field_string(j,"second"),width) or !bounded_build_integer(field_string(j,"number"),height)
+                        or width<10 or width>256 or height<10 or height>256) {
+                        content_reply(p,request,"error","Use a new map ID, a name and whole bounds from 10 to 256."); return;
+                    }
+                    d.mode="create_map"; d.next="general concrete "+label+"\nbounds "+width+" "+height+" 12\nspawn 0 0 0 0\n";
+                    if (!validate_authored_map(d.next)) { content_reply(p,request,"error","The new map would be invalid."); return; }
+                    d.token=string_base64_encode(random_bytes(18)); @p.content_edit=@d;
+                    content_reply(p,request,"confirm","Create map "+id+", named "+label+", with bounds "+width+" by "+height+". The current world stays loaded.","","","",d.token);
+                    return;
+                }
+                if (kind=="map" and !file_exists(path) and !directory_exists(path) and file_exists(path+".editor-bak"))
+                    file_move(path+".editor-bak",path);
+                string source=read_whole(path);
+                if (source.empty() or source.length()>450000) { content_reply(p,request,"error","The authored file was not found or is too large."); return; }
+                string[]@ lines=authored_lines(source); int line;
+                if (!bounded_build_integer(field_string(j,"first"),line) or line<1 or line>int(lines.length()+1) or line>1400) {
+                    content_reply(p,request,"error","Choose a whole line number from 1 to "+(lines.length()+1)+"."); return;
+                }
+                d.mode="line"; d.digest=string_hash_sha256(source); d.source_line=line;
+                d.old_line=line<=int(lines.length())?lines[uint(line-1)]:"";
+                if (d.old_line.length()>2000) { content_reply(p,request,"error","That line exceeds the editor limit. Use a text editor on the host."); return; }
+                @p.content_edit=@d;
+                content_reply(p,request,"line",id+", line "+line+" of "+lines.length(),d.old_line);
+                return;
+            }
+            content_draft@ d=p.content_edit;
+            if (op!="file_preview" or @d==null or d.mode!="line" or clock.tick_count>=d.expires) { content_reply(p,request,"error","Read the authored line again before making a preview."); return; }
+            d.token=""; d.next="";
+            string before=read_whole(d.path),line=field_string(j,"first");
+            if (before.empty() or string_hash_sha256(before)!=d.digest or field_string(j,"second")!=d.old_line) {
+                content_reply(p,request,"error","The file changed after reading. Read the line again."); return;
+            }
+            if (!content_text(line,2000,true)) { content_reply(p,request,"error","Enter a single line of up to 2000 bytes."); return; }
+            string next=one_line_candidate(before,uint(d.source_line-1),line);
+            if (next==before) { content_reply(p,request,"error","That line is unchanged."); return; }
+            if (!(d.kind=="map"?validate_authored_map(next):validate_authored_data(d.kind,d.id,before,next))) {
+                content_reply(p,request,"error","The revised file is invalid or changes a field this editor does not support. Nothing was staged."); return;
+            }
+            d.next=next; d.token=string_base64_encode(random_bytes(18)); d.expires=clock.tick_count+90*TICK_RATE;
+            content_reply(p,request,"confirm",d.id+", line "+d.source_line+". Replace "+spoken_editor_line(d.old_line)+" with "+spoken_editor_line(line)+". "
+                +(d.kind=="map"?"Save for the next world load.":"Apply to the running world and save."),"","","",d.token);
+        } catch { content_reply(p,request,"error","The authored file could not be opened or checked. Nothing was staged."); }
+    }
+}

@@ -1,0 +1,61 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37621;
+const string A="ledgealpha",B="ledgebravo",PASS="Fixture7!x";
+game_server srv;session a,b;int failures;
+uint local_fall,local_land,thrown;
+void check(const string&in label,bool pass,const string&in evidence=""){tlog((pass?"  PASS  ":"  FAIL  ")+label+(evidence.empty()?"":" -> "+evidence));if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();if(a.falling_this_tick)local_fall++;if(a.landed_this_tick)local_land++;if((a.bike_events&VEHICLE_EVENT_THROWN)!=0)thrown++;a.bike_events=0;wait(4);}
+void ticks(uint count){uint64 end=srv.tick+count;while(srv.tick<end)pump();}
+void clean(){string[] n={A,B};for(uint i=0;i<n.length();i++){string path="../server/players/"+n[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+bool heard(session@ s,const string&in cue){for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(cue+","))return true;return false;}
+bool told(session@ s,const string&in part){for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(part)>=0)return true;return false;}
+void pedal_off(){a.ride(true,false,false,false);for(uint i=0;i<60 and !srv.is_airborne(A);i++)ticks(1);}
+void main(){
+    clean();check("server starts",srv.start(PORT,"rider-ledge-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two players enter",a.in_world and b.in_world);
+    srv.w.add_platform("short test deck",61,63,41,43,2,2,"wood");
+    srv.w.add_platform("tall test deck",61,63,54,56,14,14,"wood");
+    srv.w.add_platform("upper crossing",68,70,41,43,8,8,"wood");
+    srv.teleport(A,63,42,90,2);srv.teleport(B,64,46,0,0);ticks(6);
+    srv.give(A,"bike");a.use_hand(0,"bike");ticks(8);a.sit();ticks(8);a.mount();ticks(8);
+    check("can ride a supported platform",a.riding and srv.height_of(A)==2 and !srv.is_airborne(A));
+    const int initial_health=a.health;
+    pedal_off();ticks(4);
+    check("pedalling off a real ledge starts one fall",srv.is_airborne(A) and a.bike_airborne and local_fall==1);
+    a.dismount();ticks(8);
+    check("cannot dismount mid-air",a.riding and told(@a,"until the bicycle lands"));
+    ticks(65);
+    check("short drop settles on ground in the saddle without damage",a.riding and !srv.is_airborne(A) and !a.bike_airborne and srv.height_of(A)==0 and a.health==initial_health);
+    check("short drop produces one landing and no crash",local_land==1 and thrown==0);
+    // A landing test should not depend on coasting just far enough to reach
+    // another fixture. Give the crossing its own ground-level starting point
+    // and actually pedal through the entire deck, checking height throughout.
+    srv.teleport(A,67,42,90,0);ticks(8);
+    bool under=false,always_grounded=true;
+    for(uint i=0;i<180 and a.x<71;i++){
+        if(i%22==0)a.ride(true,false,false,false);
+        ticks(1);
+        if(a.x>=68 and a.x<=70)under=true;
+        if(srv.height_of(A)!=0 or srv.is_airborne(A) or a.bike_airborne)always_grounded=false;
+    }
+    check("rider passes beneath and beyond the whole overhead platform without rising",
+        under and always_grounded and a.x>=71 and a.riding,"x="+a.x+", z="+srv.height_of(A));
+    a.ride(false,true,false,false);
+    for(uint i=0;i<180 and a.bike_speed>0;i++)ticks(1);
+    a.ride(false,false,false,false);ticks(8);
+    check("the crossing finishes at rest before moving to the tall deck",a.bike_speed==0,"speed="+a.bike_speed);
+    srv.teleport(A,63,55,90,14);srv.teleport(B,68,57,0,0);ticks(8);
+    local_fall=0;local_land=0;b.heard.resize(0);a.notices.resize(0);
+    pedal_off();ticks(6);
+    check("tall ledge starts airborne at height, not at ground",a.riding and srv.is_airborne(A) and srv.height_of(A)>4 and local_fall==1,"z="+srv.height_of(A)+", falls="+local_fall);
+    ticks(105);
+    check("hard landing throws exactly once and ends at ground level",!a.riding and !srv.is_airborne(A) and srv.height_of(A)==0 and local_land==1 and thrown==1);
+    check("hard vertical impact harms and fractures the arm, not ribs",a.health<initial_health and told(@a,"arm is fractured") and !a.ribs_fractured);
+    check("the second client hears the crash nearby",heard(@b,"vehicles/bike/crash"));
+    world_item@[]@ found=srv.items.within(69.0,55.0,0.0,20.0);uint bikes=0;
+    for(uint i=0;i<found.length();i++)if(found[i].kind=="bike" and found[i].z==0)bikes++;
+    check("one real bicycle remains recoverable on the ground",bikes==1);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

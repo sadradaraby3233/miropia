@@ -1,0 +1,194 @@
+/* music.nvgt - the track under everything, and the zones that change it.
+ *
+ * Taken from Vengeance of the Mocking Jay, whose music controller is two
+ * small ideas worth having: one track at a time with a "same track, still
+ * playing" short circuit, and bounded areas that swap it as you walk in and
+ * out -- remembering where each track had got to, so a town you left half way
+ * through its second verse carries on from there when you come back.
+ *
+ * Music does NOT go through sound_pool. Everything in world_audio is a thing
+ * in the world with a place; music has no place, it is over the world rather
+ * than in it. So it is one plain sound on the music mixer, unpositioned, and
+ * unaffected by which way the player is facing.
+ *
+ * The zones come from the map, sent on join, exactly as the ambience boxes
+ * do. Nothing here is authored in code.
+ */
+
+#include "sounds.nvgt"
+#include "mixers.nvgt"
+
+class music_area {
+	int minx, maxx, miny, maxy, minz, maxz;
+	string logical;         // e.g. "music/town"
+	double volume = 0.0;    // dB, on top of the player's music volume
+	double pitch = 100.0;
+
+	bool contains(int x, int y, int z) const {
+		return x >= minx and x <= maxx and y >= miny and y <= maxy
+			and z >= minz and z <= maxz;
+	}
+}
+
+class music_player {
+	/* Public, because ow_menu adjusts music volume from page up and page down
+	 * and a funcdef cannot reach a private member. It is also the one sound
+	 * object in the client outside world_audio, which is worth being able to
+	 * see from the index in main.nvgt.
+	 */
+	sound track;
+	private sound_library@ library;
+	private string playing;        // the logical name now sounding, or ""
+
+	private music_area@[] areas;
+	// The map's own track, heard wherever no area covers the player.
+	private string ground_logical;
+	private double ground_volume = 0.0, ground_pitch = 100.0;
+	// Tracks that would not load, so a map naming one nobody recorded costs
+	// one failed attempt rather than one per iteration for ever.
+	private dictionary missing;
+	// logical name -> where that track had got to when we last left it, in ms.
+	private dictionary marks;
+	// Whether the map's music has arrived yet, so the loop asks only once.
+	private bool loaded = false;
+	private string loaded_zones,loaded_ground;
+
+	void init(sound_library@ lib) { @library = @lib; }
+
+	bool get_sounding() const property { return track.active; }
+	string get_current() const property { return playing; }
+	uint get_area_count() const property { return areas.length(); }
+	bool get_ready() const property { return loaded; }
+
+	/* Start a track, or leave it alone if it is already the one playing.
+	 *
+	 * The `track.active` half of that test matters: without it, a track that
+	 * ended or was closed from outside leaves `playing` stale, and asking for
+	 * the same one again silently does nothing at all.
+	 */
+	bool play(const string&in logical, double volume = 0.0, double pitch = 100.0) {
+		if (logical.empty()) { stop(); return false; }
+		if (logical == playing and track.active) {
+			// Still the same track; the zone may want it at a new level.
+			if(abs(track.volume-volume)>0.0001)track.volume=float(volume);
+			if(abs(track.pitch-pitch)>0.0001)track.pitch=float(pitch);
+			return true;
+		}
+		remember_position();
+		if (track.active) track.close();
+		playing = "";
+		// A map naming a track nobody has recorded is silence, not an error:
+		// the world is still perfectly playable without it, and asking again
+		// every iteration would not make the file appear.
+		string ignore;
+		if (missing.get(logical, ignore)) return false;
+		string path = @library == null ? "" : library.resolve(logical);
+		if (path.empty() or !track.load(path)) {
+			missing.set(logical, "1");
+			return false;
+		}
+		track.set_mixer(mixers.music);
+		track.volume = float(volume);
+		track.pitch = float(pitch);
+		track.play_looped();
+		if (!track.active) return false;
+		playing = logical;
+		resume_position(logical);
+		return true;
+	}
+
+	void stop() {
+		remember_position();
+		if (track.active) track.close();
+		playing = "";
+	}
+
+	// Where this track had got to, so leaving and coming back is not a restart.
+	private void remember_position() {
+		if (playing.empty() or !track.active) return;
+		marks.set(playing, int64(track.position_in_milliseconds));
+	}
+
+	private void resume_position(const string&in logical) {
+		int64 at = 0;
+		if (!marks.get(logical, at) or at <= 0) return;
+		track.seek_in_milliseconds(uint64(at));
+	}
+
+	/* Load the map's music, sent with the world on join.
+	 *
+	 * `zones` is "minx,maxx,miny,maxy,minz,maxz,logical,volume,pitch;..." and
+	 * `ground` is "logical,volume,pitch" for the map as a whole -- either may
+	 * be empty, and a map with neither is a silent one.
+	 */
+	void load(const string&in zones, const string&in ground) {
+		if(loaded and zones==loaded_zones and ground==loaded_ground)return;
+		clear();loaded_zones=zones;loaded_ground=ground;
+		if (!ground.empty()) {
+			string[]@ g = ground.split(",");
+			ground_logical = g[0];
+			ground_volume = g.length() > 1 ? parse_double(g[1]) : 0.0;
+			ground_pitch = g.length() > 2 ? parse_double(g[2]) : 100.0;
+		}
+		if (!zones.empty()) {
+			string[]@ entries = zones.split(";");
+			for (uint i = 0; i < entries.length(); i++) {
+				string[]@ f = entries[i].split(",");
+				if (f.length() < 7) continue;
+				music_area@ a = music_area();
+				a.minx = parse_int(f[0]); a.maxx = parse_int(f[1]);
+				a.miny = parse_int(f[2]); a.maxy = parse_int(f[3]);
+				a.minz = parse_int(f[4]); a.maxz = parse_int(f[5]);
+				a.logical=f[6];
+				if(a.logical.empty() or a.minx>a.maxx or a.miny>a.maxy or a.minz>a.maxz)continue;
+				a.volume = f.length() > 7 ? parse_double(f[7]) : 0.0;
+				a.pitch = f.length() > 8 ? parse_double(f[8]) : 100.0;
+				if(a.pitch>0.0)areas.insert_last(@a);
+			}
+		}
+		loaded = true;
+	}
+
+	void clear() {
+		stop();
+		areas.resize(0);
+		ground_logical = "";
+		ground_volume = 0.0;
+		ground_pitch = 100.0;
+		marks.delete_all();
+		missing.delete_all();
+		loaded=false;loaded_zones="";loaded_ground="";
+	}
+
+	// The area covering this point, or null. Earlier areas win, so a map lists
+	// the specific ones before the broad one, as it does with everything else.
+	music_area@ area_at(int x, int y, int z) {
+		for (uint i = 0; i < areas.length(); i++)
+			if (areas[i].contains(x, y, z)) return areas[i];
+		return null;
+	}
+
+	/* Which track belongs at this point: the area's if one covers it, the
+	 * map's own otherwise, and "" where the map named neither.
+	 *
+	 * Separate from update() so the decision can be asked about without any
+	 * sound device -- and so two adjacent areas naming the same track do not
+	 * restart it at the seam between them, which asking "am I in the same
+	 * area" rather than "is it the same track" used to do.
+	 */
+	string track_for(int x, int y, int z) {
+		music_area@ a = area_at(x, y, z);
+		return @a == null ? ground_logical : a.logical;
+	}
+
+	/* Where the player is now decides what is playing. Called every iteration;
+	 * it does nothing at all unless the answer has changed.
+	 */
+	void update(int x, int y, int z) {
+		string want = track_for(x, y, z);
+		if (want.empty()) { stop(); return; }
+		music_area@ a = area_at(x, y, z);
+		if (@a == null) play(want, ground_volume, ground_pitch);
+		else play(want, a.volume, a.pitch);
+	}
+}

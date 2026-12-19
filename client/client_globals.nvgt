@@ -1,0 +1,71 @@
+/* The client include order and global objects shared by the real entry
+ * point and the cold-start test. Keep startup dependencies here so the
+ * test always constructs the same objects as the real client. */
+
+// The world's side of the seam.
+#include "includes/session.nvgt"
+#include "includes/player.nvgt"
+// Sound.
+#include "includes/world_audio.nvgt"
+#include "includes/mixers.nvgt"
+#include "includes/ambience.nvgt"
+#include "includes/music.nvgt"
+#include "includes/fire_audio.nvgt"
+#include "includes/bike_audio.nvgt"
+// Menus, screens and speech.
+#include "includes/ow_menu.nvgt"
+#include "includes/dialog.nvgt"
+#include "includes/account_ui.nvgt"
+#include "includes/mobile_gestures.nvgt"
+#include "includes/mobile_form_keyboard.nvgt"
+#include "includes/mobile_action_menu.nvgt"
+#include "includes/options.nvgt"
+#include "includes/bag_ui.nvgt"
+#include "includes/builder_ui.nvgt"
+#include "includes/buffers.nvgt"
+// The two halves of the client.
+#include "includes/menu_flow.nvgt"
+#include "includes/content_ui.nvgt"
+#include "includes/help_desk_ui.nvgt"
+#include "includes/workshop_ui.nvgt"
+#include "includes/game_loop.nvgt"
+// Engine and shared.
+#include "rotation.nvgt"
+#include "../shared/movement.nvgt"
+#include "../shared/server_address.nvgt"
+#include "../shared/tick.nvgt"
+#include "../shared/mathutil.nvgt"
+
+const string SOUNDS_ROOT = "sounds/";
+
+// --- The connection, and our copy of ourselves ---
+session link;
+client_player me;
+/* The server the client hosts for single player.
+ *
+ * Not a separate mode: it is the same game_server a standalone host runs, and
+ * the client reaches it over the loopback exactly as it would reach a remote
+ * one (aidocks/05 section 1).
+ */
+game_server local_host;
+bool hosting = false;
+bool signed_in = false;
+string remembered_name;
+
+// --- Sound ---
+sound_library sfx;
+ambience_player ambience;
+/* The track under everything. One plain sound on the music mixer, outside the
+ * pool: music has no place in the world, so it is not positioned and does not
+ * turn when the player does. The menu borrows the same object for page up and
+ * page down.
+ */
+music_player tunes;
+fire_audio fires;
+bike_audio wheels;
+
+// --- Screens and time ---
+tick_clock clock;
+ow_menu ui;
+account_ui account_screens;
+bag_screen bag;

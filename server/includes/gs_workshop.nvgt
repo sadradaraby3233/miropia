@@ -1,0 +1,211 @@
+/* Server-owned activity drafts are detached from live catalog objects. */
+class workshop_draft {
+    json_object@ definition;
+    int revision;
+    bool create;
+    string digest,token;
+    uint64 until;
+}
+
+mixin class gs_workshop {
+    private void open_workshop(connected_player@ p) {
+        if (!can_build_world(p)) { notify(p.peer_id,"The activity workshop requires Builder access.");return; }
+        string rows="Make an activity here|new_form\n";
+        if (@p.workshop!=null) rows+="Continue editing your draft|draft\n";
+        for (uint i=0;i<activity_catalog.length();i++) rows+=activity_row("Edit "+activity_catalog[i].title,"edit:"+activity_catalog[i].id);
+        if (feature_on("activities") and key_on("F12")) rows+="Back to activities|board";
+        animal_menu(p,"workshop:home","Activity workshop. Running catalog revision "+activity_revision+".",rows);
+    }
+    private void show_workshop_draft(connected_player@ p) {
+        workshop_draft@ d=p.workshop; if (@d==null) return;
+        json_array@ steps=d.definition.get_array("steps");
+        string rows="Edit name, instructions, payout and cooldown|details_form\nMove the start here|start_form\nAdd an objective here|step_form\n";
+        for (uint i=0;i<steps.length();i++) {
+            json_object@ s=cast<json_object@>(steps[i]);
+            rows+=activity_row("Edit objective: "+field_string(s,"action"),"step_form:"+field_string(s,"id"));
+        }
+        rows+="Preview and publish|preview\nDiscard this draft|discard\nBack to the workshop|menu";
+        animal_menu(p,"workshop:draft",recipe_menu_text("Draft for "+field_string(d.definition,"title")+". "+steps.length()+" objectives. "+field_int(d.definition,"pay")+" coins."),rows);
+    }
+    private void workshop_form(connected_player@ p,const string&in mode,const string&in title,json_object@ values) {
+        json_object reply;
+        reply.set("action",ACT_WORKSHOP_FORM);reply.set("mode",mode);reply.set("title",title);
+        if (@values!=null) reply.set("values",values);
+        send_to(p.peer_id,reply.stringify(),CH_EVENT);
+    }
+    private void workshop_place_values(json_object@ values,json_object@ here,connected_player@ p) {
+        values.set("label",@here==null?w.describe(p.x,p.y,p.z):field_string(here,"label"));
+        values.set("approach",field_string(here,"approach"));
+    }
+    private void workshop_meta_values(json_object@ values,json_object@ current) {
+        values.set("name",field_string(current,"title"));values.set("summary",field_string(current,"summary"));
+        values.set("pay",field_string(current,"pay","0"));values.set("cooldown",field_string(current,"cooldownSeconds","45"));
+    }
+    private bool workshop_patch_meta(json_object@ doc,json_object@ input) {
+        string title=content_trim(field_string(input,"name")),summary=content_trim(field_string(input,"summary"));
+        int pay,wait;
+        if (!content_text(title,70) or !content_text(summary,190) or !bounded_build_integer(field_string(input,"pay"),pay)
+          or !bounded_build_integer(field_string(input,"cooldown"),wait) or pay<0 or pay>50 or wait<0 or wait>7200 or (pay>0 and wait<45)) return false;
+        doc.set("title",title);doc.set("summary",summary);doc.set("pay",pay);doc.set("cooldownSeconds",wait);
+        return true;
+    }
+    private json_object@ workshop_place(connected_player@ p,json_object@ input,json_object@ before,bool move) {
+        string label=content_trim(field_string(input,"label")),approach=content_trim(field_string(input,"approach"));
+        if (!content_text(label,70) or !content_text(approach,230)) return null;
+        if (move and (p.airborne or p.riding or p.sitting or p.dragging!=0 or is_down(p))) return null;
+        json_object place;
+        place.set("x",move?p.x:field_int(before,"x"));place.set("y",move?p.y:field_int(before,"y"));place.set("z",move?p.z:field_int(before,"z"));
+        place.set("label",label);place.set("approach",approach);
+        if (@parse_activity_place(@place,true)==null) return null;
+        return @place;
+    }
+    private int workshop_step_index(json_array@ steps,const string&in id) {
+        for (uint i=0;i<steps.length();i++) if (field_string(cast<json_object@>(steps[i]),"id")==id) return int(i);
+        return -1;
+    }
+    private void workshop_send_step(connected_player@ p,workshop_draft@ d,const string&in id) {
+        json_object values;
+        json_array@ steps=d.definition.get_array("steps");
+        int n=workshop_step_index(steps,id);
+        if (!id.empty() and n<0) return;
+        json_object@ step=n>=0?cast<json_object@>(steps[uint(n)]):null;
+        workshop_place_values(@values,@step==null?null:step.get_object("at"),p);
+        values.set("id",id);values.set("action_text",field_string(step,"action"));values.set("result",field_string(step,"result"));values.set("item",field_string(step,"item"));
+        bool branches=@step!=null and step.is_array("choices");values.set("branches",branches);
+        if (branches) {
+            json_array@ choices=step.get_array("choices");
+            if (choices.length()>1) {
+                values.set("choice_a",field_string(cast<json_object@>(choices[0]),"label"));
+                values.set("choice_b",field_string(cast<json_object@>(choices[1]),"label"));
+            }
+        }
+        workshop_form(p,"step",n>=0?"Edit objective "+field_string(step,"action"):"Add an objective here",@values);
+    }
+    private bool workshop_patch_step(connected_player@ p,workshop_draft@ d,json_object@ input) {
+        string id=field_string(input,"id");json_array@ original=d.definition.get_array("steps");
+        int index=workshop_step_index(original,id);
+        if ((!id.empty() and index<0) or (id.empty() and original.length()>=ACTIVITY_STEP_LIMIT)) return false;
+        json_object@ before=index>=0?cast<json_object@>(original[uint(index)]):null;
+        json_object@ at=workshop_place(p,input,@before==null?null:before.get_object("at"),@before==null or field_bool(input,"move"));
+        string action=content_trim(field_string(input,"action_text")),result=content_trim(field_string(input,"result")),item=content_trim(field_string(input,"item")).lower();
+        string left=content_trim(field_string(input,"choice_a")),right=content_trim(field_string(input,"choice_b"));
+        bool branched=@before!=null and before.is_array("choices");
+        bool new_choices=!left.empty() or !right.empty();
+        if (@at==null or !content_text(action,125) or !content_text(result,190)
+            or (!item.empty() and (!simple_content_id(item) or !items.has(item) or branched or new_choices))) return false;
+        if (new_choices and (!content_text(left,125) or !content_text(right,125) or left.lower()==right.lower())) return false;
+        if (id.empty()) {
+            uint n=original.length()+1;
+            id="step_"+n;
+            while (workshop_step_index(original,id)>=0) { n++;id="step_"+n; }
+        }
+        json_object@ edited=@before==null?parse_json("{}"):parse_json(before.stringify());
+        edited.set("id",id);edited.set("at",at);edited.set("action",action);edited.set("result",result);
+        if (!item.empty()) edited.set("item",item); else edited.remove("item");
+        if (branched and new_choices) {
+            json_array@ old=edited.get_array("choices");
+            json_object@ a=cast<json_object@>(old[0]),b=cast<json_object@>(old[1]);
+            a.set("label",left); b.set("label",right);
+        } else if (!branched and new_choices) {
+            json_array choices;json_object a,b;
+            a.set("label",left);a.set("next","");a.set("result",result);
+            b.set("label",right);b.set("next","leave");b.set("result","You chose to stop here.");
+            choices.add(a);choices.add(b);edited.set("choices",choices);
+        }
+        json_array revised;
+        for (uint i=0;i<original.length();i++) {
+            json_object@ row=int(i)==index?edited:cast<json_object@>(original[i]);
+            revised.add(row);
+        }
+        if(index<0) revised.add(edited);
+        d.definition.set("steps",revised);return true;
+    }
+    private bool workshop_current(workshop_draft@ d) {
+        return d.revision==activity_revision and !d.digest.empty() and d.digest==activity_valid_digest
+            and d.digest==string_hash_sha256(read_activity_source(activity_file));
+    }
+    private void workshop_preview(connected_player@ p,workshop_draft@ d) {
+        d.token="";
+        if (!workshop_current(d)) { notify(p.peer_id,"Someone changed the running catalog. Start a fresh activity draft.");return; }
+        activity_card@ edited=parse_activity_card(d.definition,true);
+        if (@edited==null) { notify(p.peer_id,"The draft needs at least one valid objective and any branches must lead forward.");return; }
+        string text="Publish "+edited.title+"? "+edited.pay+" coins. Start at "+edited.start.label+". ";
+        for (uint i=0;i<edited.steps.length();i++) text+=edited.steps[i].action+" at "+edited.steps[i].at.label+". ";
+        if (!d.create) text+="If the route changes, current runners return to start, recover handed-in items, and receive half the old payout.";
+        d.token=string_base64_encode(random_bytes(18));d.until=clock.tick_count+90*TICK_RATE;
+        json_object form;form.set("token",d.token);workshop_form(p,"confirm",text,@form);
+    }
+    private void publish_workshop(connected_player@ p,workshop_draft@ d,const string&in token) {
+        if (d.token.empty() or token!=d.token or clock.tick_count>=d.until or !workshop_current(d)) { notify(p.peer_id,"The activity preview is stale. Open a fresh draft before publishing.");return; }
+        d.token="";
+        activity_card@ edited=parse_activity_card(d.definition,true);
+        if (@edited==null or d.create==(@activity_named(edited.id)!=null)) { notify(p.peer_id,"The route has changed or is invalid. Nothing was published.");return; }
+        string next="[",before=read_activity_source(activity_file);
+        for (uint i=0;i<activity_catalog.length();i++) if (activity_catalog[i].id!=edited.id) next+=activity_catalog[i].source+",\n";
+        next+=edited.source+"]\n";
+        activity_card@[] valid;
+        if (!parse_activity_catalog(next,valid)) { notify(p.peer_id,"The complete catalog did not validate. Nothing was published.");return; }
+        if (string_hash_sha256(before)!=d.digest or !replace_authored(activity_file,before,next)) {
+            notify(p.peer_id,"The catalog could not be saved. The previous version is still running.");return;
+        }
+        if (!reload_activity_catalog()) { notify(p.peer_id,"The catalog write could not be verified. Check the board before trying again.");return; }
+        @p.workshop=null;
+        for (uint i=0;i<players.length();i++) if (players[i].playing) reconcile_activity(players[i]);
+        log("ACTIVITIES "+p.name+" published "+edited.id+" at revision "+activity_revision);
+        notify(p.peer_id,"Published "+edited.title+" to the running world. No restart needed.");
+    }
+    private bool handle_workshop_menu(connected_player@ p,const string&in menu,const string&in choice) {
+        if ((menu=="developer" or menu=="activity:board") and choice=="workshop") { open_workshop(p);return true; }
+        if (!menu.starts_with("workshop:")) return false;
+        if (!can_build_world(p)) { notify(p.peer_id,"The activity workshop requires Builder access.");return true; }
+        string[]@ fields=choice.split(":");if (fields.length()==0) return true;
+        string op=fields[0],id=fields.length()>1?fields[1]:"";
+        if (op=="menu") open_workshop(p);
+        else if (op=="board" and feature_on("activities") and key_on("F12") and @p.activity!=null and reconcile_activity(p)) open_activities(p);
+        else if (op=="new_form") {
+            json_object values;workshop_meta_values(@values,null);workshop_place_values(@values,null,p);
+            workshop_form(p,"new","New activity starting where you stand",@values);
+        } else if (op=="edit") {
+            activity_card@ c=activity_named(id);if (@c==null) return true;
+            workshop_draft d; @d.definition=parse_json(c.source); d.revision=activity_revision;d.digest=activity_valid_digest;
+            @p.workshop=@d;show_workshop_draft(p);
+        } else if (@p.workshop==null) notify(p.peer_id,"Open a draft first.");
+        else if (op=="draft") show_workshop_draft(p);
+        else if (op=="discard") { @p.workshop=null;notify(p.peer_id,"Draft discarded. Live activities did not change."); }
+        else if (op=="details_form") {
+            json_object values;workshop_meta_values(@values,p.workshop.definition);workshop_form(p,"details","Edit activity details",@values);
+        } else if (op=="start_form") {
+            json_object values;workshop_place_values(@values,p.workshop.definition.get_object("start"),p);workshop_form(p,"start","Move the start to where you stand",@values);
+        } else if (op=="step_form") workshop_send_step(p,p.workshop,id);
+        else if (op=="preview") workshop_preview(p,p.workshop);
+        return true;
+    }
+    private void workshop_wire(connected_player@ p,json_object@ j) {
+        if (!can_build_world(p)) { notify(p.peer_id,"The activity workshop requires Builder access.");return; }
+        string op=field_string(j,"op");
+        if (op=="new") {
+            string id=content_trim(field_string(j,"id")).lower();
+            json_object def;
+            json_object@ at=workshop_place(p,j,null,true);
+            if (!simple_content_id(id) or @activity_named(id)!=null or activity_catalog.length()>=ACTIVITY_LIMIT or @at==null or !workshop_patch_meta(@def,j)) {
+                notify(p.peer_id,"Choose an unused ID, name, instructions and valid payout and cooldown, and stand by the start.");return;
+            }
+            json_array steps;def.set("id",id);def.set("start",at);def.set("steps",steps);
+            workshop_draft created;@created.definition=@def;created.create=true;created.revision=activity_revision;created.digest=activity_valid_digest;
+            @p.workshop=@created;show_workshop_draft(p);return;
+        }
+        workshop_draft@ d=p.workshop;
+        if (@d==null) { notify(p.peer_id,"Open an activity draft first.");return; }
+        if (op=="publish") { publish_workshop(p,d,field_string(j,"token"));return; }
+        if (op=="details") {
+            if (!workshop_patch_meta(d.definition,j)) { notify(p.peer_id,"Give a name and instructions, with payout 0 through 50 and at least 45 seconds cooldown if paid.");return; }
+        } else if (op=="start") {
+            json_object@ at=workshop_place(p,j,null,true);
+            if (@at==null) { notify(p.peer_id,"Stand on clear ground and name the start and approach.");return; }
+            d.definition.set("start",at);
+        } else if (op=="step") {
+            if (!workshop_patch_step(p,d,j)) { notify(p.peer_id,"Give a clear objective, result, location and either an item or two distinct choices.");return; }
+        } else return;
+        d.token="";show_workshop_draft(p);
+    }
+}

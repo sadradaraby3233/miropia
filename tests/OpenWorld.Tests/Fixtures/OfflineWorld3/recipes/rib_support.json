@@ -1,6 +1,0 @@
-{
-  "recipe": "rib_support",
-  "requires": {
-    "sack": 2
-  }
-}

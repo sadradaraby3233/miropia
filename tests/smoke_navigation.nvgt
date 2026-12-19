@@ -1,0 +1,60 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../shared/landmark_cue.nvgt"
+const uint16 PORT=37616;
+const string A="navalpha",B="navbravo",PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;
+void check(const string&in label,bool pass) {tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);}
+void ticks(uint n){uint64 end=srv.tick+n;while(srv.tick<end)pump();}
+void clean(){string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+string[]@ entry(const string&in wanted) {
+    string[]@ rows=a.trackables.split(";");
+    for(uint i=0;i<rows.length();i++){string[]@ s=rows[i].split(",");if(s.length()>=6 and track_unpack_label(s[5])==wanted)return s;}
+    string[] none;return none;
+}
+string tracked(const string&in mode){for(int i=int(a.tracked.length())-1;i>=0;i--)if(a.tracked[i].starts_with(mode+","))return a.tracked[i];return "";}
+bool said(session@ c,const string&in clue){for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(clue)>=0)return true;return false;}
+void main(){
+    clean();check("server starts",srv.start(PORT,"navigation-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two live players enter",a.in_world and b.in_world);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,66,52,90,0);ticks(10);
+    string label="Library, upper desk; مسیر";
+    srv.w.add_platform(label,65,65,55,55,4,4,"wood");
+    uint64 far=srv.items.drop("sack",145,52,0,srv.tick),too_far=srv.items.drop("stone",192,52,0,srv.tick);
+    a.track("items");ticks(12);
+    check("M includes a 41.5-metre loose item but not one past sixty metres",a.trackables_kind=="item" and a.trackables.find(""+far+",item,145,")>=0 and a.trackables.find(""+too_far+",item,192,")==-1);
+    a.track("places");ticks(12);string[]@ choice=entry(label);string token=choice.length()>0?choice[0]:"";
+    check("K offers an authored elevated place with comma, semicolon and Persian text intact",choice.length()>=6 and choice[4]=="4");
+    a.tracked.resize(0);a.track_start("place",token,"fake label",1,1,0);ticks(12);
+    check("tracking uses the selected live place, never client-supplied name or coordinates",tracked("start").find("start,1,place,65,55,4,"+label)==0);
+    a.track("stop");ticks(10);check("Shift+N protocol stops following",tracked("stop").starts_with("stop,0,"));
+    check("map reload returns without losing items",srv.reload_world() and @srv.items.by_id(far)!=null);
+    a.tracked.resize(0);a.track_start("place",token,label,65,55,4);ticks(12);
+    check("a stale place choice cannot silently become a different place after reload",tracked("start").starts_with("start,0,"));
+    npc@ tomas=srv.npcs.by_id("tomas");if(@tomas!=null){tomas.schedule.resize(0);tomas.x=61;tomas.y=54;tomas.z=4;}
+    srv.w.add_platform("Tomas upper level",61,61,54,54,4,4,"wood");
+    a.track("npcs");ticks(12);@choice=entry("Tomas the grocer");
+    check("Y includes the actual NPC elevation and doesn't mix animals into the people list",choice.length()>=6 and choice[4]=="4" and a.trackables.find("park_deer,")==-1);
+    a.track_start("person","tomas","",1,1,0);ticks(10);a.track("query");ticks(12);
+    check("N uses the NPC's current coordinates and shares the relative cue units",tracked("query").find("query,1,person,61,54,4,Tomas")==0 and landmark_cue("Tomas",-1,2,4,90,SIZING_METRES).find("2 metres above you")>=0);
+    a.ask_nearby();ticks(12);check("P gives the elevated person's real floor",a.nearby.find("61,54,4,")>=0);
+    a.where_am_i();ticks(10);check("L reports the named area and floor material",said(@a,"You are in") and said(@a,"The floor is"));
+    uint64 probe=srv.items.drop("mug",64,52,0,srv.tick);a.sweep_ahead();ticks(12);
+    check("Shift+R reports the first thing in the facing direction and its exact tile distance",field_string(a.forward_spire,"name")=="mug" and field_int(a.forward_spire,"distance")==2);
+    srv.items.remove(probe);srv.w.add_solid_ref("test partition",64,64,52,52,0,4,"wood");a.sweep_ahead();ticks(10);
+    check("the forward spire stops at a wall instead of naming the hidden peer",field_string(a.forward_spire,"name")=="test partition" and @b.forward_spire==null);
+    npc@ deer=srv.npcs.by_id("park_deer");
+    if(@deer!=null){deer.x=64;deer.y=51;deer.z=0;deer.animal.next_step=srv.tick+240;}
+    srv.w.add_solid_ref("wildlife fence test",63,63,51,51,0,4,"wood");
+    srv.teleport(A,62,51,90,0);ticks(10);a.animals("track_list");ticks(10);a.pick_menu("animal:track","park_deer");ticks(12);
+    srv.teleport(A,63,50,90,0);ticks(50);
+    // The player and deer are a diagonal apart, but the actor cannot step
+    // to it through the near fence corner.
+    check("an active animal locator does not claim arrival through an obstruction",@deer!=null and tracked("start").starts_with("start,1,animal,") and tracked("ping").starts_with("ping,1,animal,") and tracked("arrived").empty());
+    srv.teleport(A,64,50,0,0);ticks(50);
+    check("a clear adjacent path marks the animal as found",tracked("arrived").starts_with("arrived,0,"));
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,46 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37613;
+const string A="contactalpha", B="contactbravo", PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;double x,y,f;
+void check(const string&in label,bool pass) { tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++; }
+void pump() {srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);}
+void ticks(uint64 count) {uint64 until=srv.tick+count;while(srv.tick<until)pump();}
+void clean() {string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+bool at(int tx,int ty) {return srv.where_is(A,x,y,f) and x==tx and y==ty;}
+bool heard(session@ s,const string&in clue) {for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(clue+","))return true;return false;}
+bool said(session@ s,const string&in clue) {for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(clue)>=0)return true;return false;}
+void main() {
+    clean();check("server starts",srv.start(PORT,"walking-contact-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();
+    check("both players enter",a.in_world and b.in_world);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,63,52,0,0);ticks(15);
+    a.move(1,0,true,true);ticks(16);
+    check("another same-level player stops a step and hears the contact at their position",at(62,52) and heard(@b,"walls/person") and a.blocker_material=="person");
+    for(int i=0;i<7;i++){a.move(1,0,true,true);ticks(11);}a.ask_health();b.ask_health();ticks(8);
+    check("even repeated running contact cannot hurt either person",a.health==HEALTH_MAX and b.health==HEALTH_MAX and !said(@a,"skull is fractured"));
+    srv.teleport(B,62,52,90,0);ticks(4);a.move(-1,0,false,false);ticks(17);
+    check("two players starting at one position can walk apart",at(61,52));
+    srv.w.add_platform("contact test bridge",62,64,51,53,4,4,"wood");
+    srv.teleport(A,62,52,90,0);srv.teleport(B,63,52,0,4);ticks(17);a.move(1,0,false,false);ticks(16);
+    check("a player upstairs at the same horizontal position is not a ghost wall",at(63,52) and srv.height_of(A)==0 and srv.height_of(B)==4);
+    npc@ witness=srv.npcs.by_id("tomas");
+    if(@witness!=null){witness.schedule.resize(0);witness.x=64;witness.y=52;witness.z=0;}
+    a.move(1,0,false,false);ticks(16);
+    check("a same-level person from the NPC catalog still blocks the step",@witness!=null and at(63,52) and a.blocker_material=="person");
+    if(@witness!=null)witness.z=4;a.move(1,0,false,false);ticks(16);
+    check("an NPC on the bridge no longer blocks the lower level",at(64,52));
+    srv.teleport(A,69,52,0,0);srv.teleport(B,68,50,0,0);ticks(17);
+    srv.w.add_solid_ref("practice wall",70,70,52,59,0,4,"wood");
+    for(int i=0;i<5;i++){a.move(1,1,true,true);ticks(16);}a.ask_health();ticks(9);
+    check("grazing one closed side follows the open tangent without damage",at(69,57) and a.health==HEALTH_MAX);
+    srv.w.add_solid_ref("second side",69,69,58,58,0,4,"wood");
+    a.move(1,1,true,true);ticks(16);a.ask_health();ticks(10);
+    check("a corner with both tangents closed cannot be cut and does not cause a diagonal fracture",at(69,57) and a.health==HEALTH_MAX);
+    a.turn(90);ticks(10);
+    for(int i=0;i<5;i++){a.move(1,0,true,true);ticks(11);}a.ask_health();ticks(9);
+    check("a direct repeated rigid impact harms the actor and fractures their skull",at(69,57) and a.health<950 and said(@a,"skull is fractured") and b.health==HEALTH_MAX);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

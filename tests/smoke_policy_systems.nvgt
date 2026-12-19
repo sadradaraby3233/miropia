@@ -1,0 +1,87 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37623;
+const string A="switchcap",B="switchbench",PASS="Fixture7!x",PATH="../server/players/developer-policy.json";
+game_server srv;session admin,user;int failures=0;
+void check(const string&in label,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();admin.poll();user.poll();wait(4);}
+void ticks(uint n){uint64 end=srv.tick+n;while(srv.tick<end)pump();}
+bool said(session@ s,const string&in text){for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(text)>=0)return true;return false;}
+void clean(){string[] names={A,B};for(uint i=0;i<names.length();i++){string f="../server/players/"+names[i]+".plinfo";if(file_exists(f))file_delete(f);}}
+void set_feature(const string&in id,bool on){admin.pick_menu("developer","systems");ticks(6);admin.pick_menu(admin.menu_name,(on?"on:":"off:")+id);ticks(8);}
+void set_key(const string&in id,bool on){admin.pick_menu("developer","keys");ticks(6);admin.pick_menu(admin.menu_name,(on?"on:":"off:")+id);ticks(8);}
+void main(){
+    if(file_exists(PATH) or file_exists(PATH+".tmp") or file_exists(PATH+".bak")){check("only disposable policy state",false);tlog_close();return;}
+    clean();check("server starts",srv.start(PORT,"developer-systems-fixture",true));srv.set_quiet();
+    stored_account a;string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(A,A+"@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,a);
+    a.rank="developer";check("fixture has real Developer permission",v.ok and srv.accounts.save(a));
+    admin.sign_in("127.0.0.1",PORT,A,PASS);user.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!admin.in_world or !user.in_world);i++)pump();check("operator and ordinary player joined",admin.in_world and user.in_world);if(!admin.in_world or !user.in_world){srv.shutdown();clean();tlog("FAILURES "+failures);tlog_close();return;}
+    admin.pick_menu("developer","systems");ticks(10);
+    check("six additional system switches are in the real developer list",admin.menu_items.find("off:trade")>=0 and admin.menu_items.find("off:craft")>=0 and admin.menu_items.find("off:fire")>=0 and admin.menu_items.find("off:survival")>=0 and admin.menu_items.find("off:riding")>=0 and admin.menu_items.find("off:bag")>=0);
+    npc@ tomas=srv.npcs.by_id("tomas");tomas.x=122;tomas.y=20;tomas.schedule.resize(0);tomas.walk_path.resize(0);
+    srv.teleport(B,120,20,90,0);ticks(7);user.use_here();ticks(7);string menu=user.menu_name;
+    set_feature("trade",false);user.notices.resize(0);user.pick_menu(menu,"trade");user.buy("bread","tomas");ticks(8);
+    check("stale trade menu and direct buy are rejected without spending coins",said(@user,"control is disabled") and user.money==20 and !user.control_on("X","trade"));
+    user.use_here();ticks(7);
+    check("the paused choices are gone but ordinary NPC talk remains",user.menu_name=="person:tomas" and user.menu_items.find("|trade")<0 and user.menu_items.find("|talk")>=0);
+    set_feature("trade",true);user.buy("bread","tomas");ticks(10);check("reopened shop charges exactly once",user.money==14 and user.control_on("X","trade"));
+
+    srv.give(B,"mud");srv.give(B,"dirt");user.use_hand(0,"mud");user.use_hand(1,"dirt");ticks(11);
+    set_feature("craft",false);user.notices.resize(0);user.interact();ticks(8);
+    check("pausing crafting cannot consume either physical ingredient",said(@user,"Crafting is paused") and user.left_hand=="mud" and user.right_hand=="dirt");
+    set_feature("craft",true);user.interact();ticks(9);check("reopening crafting restores the same recipe",user.left_hand=="clay" and user.right_hand.empty());
+    user.use_hand(0);srv.give(B,"firestarter");ticks(8);user.use_hand(0,"firestarter");
+    srv.teleport(B,100,60,90,0);srv.teleport(A,100,63,0,0);ticks(9);user.use_selected(0);ticks(8);
+    world_fire@ flame=srv.fires.within_reach(100,60,0);
+    check("fire in earshot of both players is real",@flame!=null and !user.fires.empty() and !admin.fires.empty());
+    set_feature("fire",false);uint64 fuel=@flame==null?0:flame.fuel;ticks(17);
+    check("pause stops audio, heat and fuel use without deleting the fire",@flame!=null and user.fires.empty() and admin.fires.empty() and flame.fuel==fuel and srv.w.heat_at(100,60,0).empty());
+    srv.teleport(B,116,64,90,0);user.use_selected(0);ticks(9);
+    check("a direct lighting action cannot create fire while paused",srv.fires.count==1 and user.left_hand=="firestarter");
+    set_feature("fire",true);ticks(12);check("resume restores the existing fire and consumes fuel again",@flame!=null and flame.fuel<fuel and !user.fires.empty() and !srv.w.heat_at(100,60,0).empty());
+
+    srv.teleport(B,15,3,0,0);ticks(11);check("shower runs before survival pauses",user.showering and user.wetness>99.0);
+    set_feature("survival",false);check("survival pause ends the shower loop in place",!user.showering and user.x==15 and user.y==3);
+    set_feature("survival",true);ticks(9);check("survival resume restores the local shower",user.showering);
+
+    srv.teleport(B,63,53,90,0);user.use_hand(0);srv.give(B,"bike");ticks(8);user.use_hand(0,"bike");ticks(8);user.sit();ticks(8);user.mount();ticks(8);
+    check("bike fixture mounts before the switch changes",user.riding);
+    srv.teleport(B,65,54,90,2);ticks(1);set_feature("riding",false);ticks(50);
+    check("pausing a bike in the air lands first and returns the bike without a crash",!user.riding and !srv.is_airborne(B) and srv.height_of(B)==0 and user.health==HEALTH_MAX and user.left_hand=="bike");
+    user.sit();user.mount();ticks(9);check("a stale client cannot remount while riding is paused",!user.riding and said(@user,"control is disabled"));
+    set_feature("riding",true);user.mount();ticks(9);check("riding reopens immediately",user.riding);
+    user.dismount();ticks(9);user.use_hand(0);ticks(8);
+
+    set_feature("bag",false);user.notices.resize(0);user.ask_inventory();user.pick_up(0);ticks(9);
+    check("paused inventory rejects both listing and mutation at the server",said(@user,"control is disabled") and !user.control_on("I","bag"));
+    set_feature("bag",true);user.ask_inventory();ticks(8);check("inventory reopens without resetting the purchased or crafted items",user.carrying.find("bread")>=0 and user.carrying.find("clay")>=0);
+    admin.pick_menu("developer","keys");ticks(8);
+    check("the live list names actual walking, turning, use and inventory bindings",admin.menu_items.find("off:Right")>=0 and admin.menu_items.find("off:Q")>=0 and admin.menu_items.find("off:Space")>=0 and admin.menu_items.find("off:I")>=0 and admin.menu_items.find("off:Shift+R")>=0);
+    check("the protected developer recovery chord is not a gameplay switch",admin.menu_items.find("off:Alt+D")<0);
+    srv.teleport(B,62,42,0,0);ticks(9);
+    set_key("Right",false);user.notices.resize(0);user.move(0,1,false,true);ticks(14);
+    check("server rejects direct disabled strafe without moving the player",user.x==62 and user.y==42 and said(@user,"control is disabled") and !user.control_on("Right"));
+    user.move(1,0,false,true);ticks(20);check("a different enabled direction still moves",user.y>42 and user.x==62);
+    set_key("Right",true);user.move(0,1,false,true);ticks(20);check("reopening the arrow restores its real strafe",user.x>62);
+    srv.teleport(B,62,42,0,0);ticks(10);
+    set_key("Q",false);user.turn(-45);ticks(10);check("Q blocks its actual counterclockwise turn",user.facing==0);
+    user.turn(45);ticks(10);check("E still turns clockwise while Q is disabled",user.facing==45);set_key("Q",true);
+
+    srv.teleport(B,61,41,90,0);ticks(10);uint64 item=srv.drop_in_front(B,"stone");
+    set_key("G",false);user.pick_up(0);ticks(10);check("G cannot pick up even when a valid item is reachable",@srv.items.by_id(item)!=null);
+    user.use_here();ticks(10);check("Enter is a separate key from G and still uses the item",@srv.items.by_id(item)==null);set_key("G",true);
+    item=srv.drop_in_front(B,"stone");set_key("Enter",false);user.use_here();ticks(9);check("a disabled Enter packet cannot pick up the item",@srv.items.by_id(item)!=null);
+    set_key("Enter",true);srv.items.remove(item);
+
+    set_key("M",false);user.trackables_fresh=false;user.track("items");ticks(10);
+    check("disabling M blocks a direct item locator request",!user.trackables_fresh);
+    user.track("places");ticks(10);check("unrelated K place locator still works",user.trackables_fresh and user.trackables_kind=="place");set_key("M",true);
+    srv.teleport(B,69,51,0,0);ticks(15);uint64 ball=srv.items.drop("ball",69,52,0,srv.tick);
+    user.move(1,0,false,true);ticks(14);check("the football starts a real three-arrow challenge",user.active_balance>0);
+    set_key("Left",false);set_key("Right",false);ticks(10);
+    check("disabling too many arrows cancels balance without an unavoidable fall",user.active_balance==0 and user.balance_events.find("canceled")>=0 and user.balance_events.find("fell")<0);
+    set_key("Left",true);set_key("Right",true);srv.items.remove(ball);
+    srv.shutdown();clean();if(file_exists(PATH))file_delete(PATH);tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

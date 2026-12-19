@@ -1,0 +1,22 @@
+/* server_address.nvgt - where the world is.
+ *
+ * One constant, not a box on a form: a player should never have to type an
+ * address. "localhost" means this computer hosts the world itself -- the
+ * client starts a game_server in-process and connects to it over the
+ * loopback, which is how single player works (aidocks/05 section 1). Anything
+ * else is a name or address the client connects to, and somebody runs
+ * server/server.nvgt there.
+ *
+ * Shared so the standalone server listens on the same port the client dials.
+ */
+
+#include "net_protocol.nvgt"
+
+const string SERVER_HOST = "localhost";
+const uint16 SERVER_PORT = DEFAULT_PORT;
+
+// Is the world on this computer, to be hosted by us?
+bool server_is_local() {
+	string h = SERVER_HOST.lower();
+	return h.empty() or h == "localhost" or h == "127.0.0.1" or h == "::1";
+}

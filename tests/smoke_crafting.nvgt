@@ -1,0 +1,197 @@
+// Items and recipes as JSON, and T as the key that puts your hands together:
+// two things a recipe knows become the thing it makes, a container takes what
+// is in the other hand, and picking something up puts it in the bag.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37527;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+// Put a kind into a hand via the bag, which is the way a player does it.
+void into_hand(session@ a, int hand, const string&in kind) {
+	a.use_hand(hand, kind);
+	pump(@a, 12);
+}
+
+void main() {
+	string acct = "../server/players/potter.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+
+	tlog("== THE JSON CONTENT LOADED ==");
+	check("recipes were read", srv.recipes.count > 0, "" + srv.recipes.count);
+	check("an item file described a thing",
+		srv.details.has("clay"), "clay is described");
+	item_detail@ clay = srv.details.get("clay");
+	check("with its class", @clay != null and clay.item_class == "material",
+		@clay == null ? "(none)" : clay.item_class);
+	check("and its weight", @clay != null and clay.weight > 0.0,
+		@clay == null ? "(none)" : "" + clay.weight);
+	check("and a description", @clay != null and !clay.description.empty());
+	// The container field the format asked for, and the items it names are
+	// real items rather than dangling names.
+	item_detail@ box = srv.details.get("lunchbox");
+	check("a container lists what it holds",
+		@box != null and box.contains.length() == 3,
+		@box == null ? "(none)" : "" + box.contains.length());
+	check("and those are described too",
+		srv.details.has("water_bottle") and srv.details.has("juice_box")
+		and srv.details.has("tuna_can"));
+	// class container has to reach the simulation, not just sit in the file.
+	check("a container class affords containing", srv.items.kind_of("lunchbox").containing);
+	// Underscores are spoken as spaces, since this text is only ever heard.
+	check("names are said, not spelled", srv.items.display_of("water_bottle") == "water bottle",
+		srv.items.display_of("water_bottle"));
+	tlog("");
+
+	session a;
+	a.create_account("127.0.0.1", PORT, "potter", "Hunter2!x", "p@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== PICKING SOMETHING SMALL UP PUTS IT IN THE BAG ==");
+	srv.teleport("potter", 25.0, 25.0);
+	pump(@a, 6);
+	srv.drop_in_front("potter", "mug");
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	// Heard, not said: the sound and the bag are the whole of it.
+	check("picked up", a.carrying.find("mug") >= 0, a.carrying);
+	// The point of the change: hands are for what you are using, the bag is
+	// for what you have.
+	check("hands are still empty", a.hands_empty,
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	check("and it is in the bag", a.carrying.find("mug") >= 0, a.carrying);
+	tlog("");
+
+	tlog("== BUT A BICYCLE GOES TO A HAND, AND NEVER TO THE BAG ==");
+	/* Size decides this, the same number that decides whether you walk into a
+	 * thing or over it. A bicycle is a metre tall, so there is no pocketing
+	 * one, and it stays a thing in the world for the whole of its life.
+	 */
+	srv.drop_in_front("potter", "bike");
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("the bike went to a hand", a.left_hand == "bike" or a.right_hand == "bike",
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	check("and never into the bag", a.carrying.find("bike") < 0, a.carrying);
+	// Set it back down, so the crafting below has both hands.
+	a.use_hand(0, ""); pump(@a, 12);
+	check("a double tap sets it down rather than bagging it",
+		a.hands_empty and a.carrying.find("bike") < 0,
+		"[" + a.left_hand + "][" + a.right_hand + "] " + a.carrying);
+	tlog("");
+
+	tlog("== GATHERING READS A TABLE IN THE CODE ==");
+	/* No map statement says a surface is gatherable any more: what a material
+	 * yields is a property of the material, so it is a table in world.nvgt and
+	 * every patch of it in the world works without being marked.
+	 */
+	check("dirt yields dirt", srv.w.gatherable_from("dirt") == "dirt",
+		srv.w.gatherable_from("dirt"));
+	check("mud yields mud", srv.w.gatherable_from("mud") == "mud",
+		srv.w.gatherable_from("mud"));
+	// Clay ground yielding clay would make the recipe pointless.
+	check("clay ground yields nothing", srv.w.gatherable_from("clay").empty(),
+		srv.w.gatherable_from("clay"));
+	check("concrete yields nothing", srv.w.gatherable_from("concrete").empty());
+	tlog("");
+
+	tlog("== ONE MUD AND ONE DIRT MAKE CLAY ==");
+	srv.teleport("potter", 2.0, 1.0);
+	pump(@a, 6);
+	// Straight into the bag, the way gathering would leave them.
+	a.notices.resize(0);
+	srv.give("potter", "mud", 1);
+	srv.give("potter", "dirt", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "mud");
+	into_hand(@a, 1, "dirt");
+	check("mud in one hand", a.left_hand == "mud", "[" + a.left_hand + "]");
+	check("dirt in the other", a.right_hand == "dirt", "[" + a.right_hand + "]");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("T makes clay", any_notice(@a, "you make"), last_notice(@a));
+	check("and you are holding it", a.left_hand == "clay", "[" + a.left_hand + "]");
+	check("both ingredients are gone", a.right_hand.empty(),
+		"[" + a.right_hand + "]");
+	tlog("");
+
+	tlog("== EITHER HAND ROUND ==");
+	// Authoring every recipe twice would be the alternative.
+	a.use_hand(0, ""); pump(@a, 12);
+	srv.give("potter", "mud", 1);
+	srv.give("potter", "dirt", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "dirt");
+	into_hand(@a, 1, "mud");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("the other way round makes clay too", any_notice(@a, "you make"), last_notice(@a));
+	tlog("");
+
+	tlog("== WHAT DOES NOT COMBINE ==");
+	a.use_hand(0, ""); pump(@a, 12);
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("empty hands say so", any_notice(@a, "hands are empty"), last_notice(@a));
+	srv.give("potter", "stone", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "stone");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("one thing alone says what is missing",
+		any_notice(@a, "both hands"), last_notice(@a));
+	srv.give("potter", "book", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 1, "book");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	// Never silence: a key that does nothing and says nothing is
+	// indistinguishable from a key that is not bound.
+	check("two things with no recipe name themselves",
+		any_notice(@a, "do not go together"), last_notice(@a));
+	tlog("");
+
+	tlog("== A CONTAINER TAKES WHAT IS IN THE OTHER HAND ==");
+	a.use_hand(0, ""); pump(@a, 12);
+	a.use_hand(1, ""); pump(@a, 12);
+	srv.give("potter", "sack", 1);
+	srv.give("potter", "stone", 1);
+	a.ask_inventory(); pump(@a, 12);
+	into_hand(@a, 0, "sack");
+	into_hand(@a, 1, "stone");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("the stone goes in the sack", any_notice(@a, "into"), last_notice(@a));
+	check("and the hand is free again", a.right_hand.empty(), "[" + a.right_hand + "]");
+	a.notices.resize(0);
+	a.interact(); pump(@a);
+	check("a container and a free hand says what is inside",
+		any_notice(@a, "stone"), last_notice(@a));
+	tlog("");
+
+	a.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

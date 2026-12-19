@@ -1,0 +1,91 @@
+/* main.nvgt - openworld entry point.
+ *
+ * Boots the client, then hands over: menu_flow.nvgt gets the player into the
+ * world, game_loop.nvgt keeps them there. This file is the index -- every
+ * global the client has is declared here, and ARCHITECTURE.md at the root
+ * says what each piece is for.
+ *
+ * The client owns no game state. It sends intent to the world and turns the
+ * answer into sound. The world is a game_server reached over a socket, whether
+ * that server is somebody else's or the one this process quietly hosts for
+ * single player (aidocks/05 section 1).
+ */
+
+#include "client_globals.nvgt"
+
+void boot() {
+	show_window("openworld");
+	install_mobile_gestures();
+	if(!prepare_android_preview(SETTINGS_COMPANY,SETTINGS_PRODUCT)) {
+		alert("Openworld NVGT Private QA","Could not open the private Android world. Existing data was not replaced.");
+		exit(1);return;
+	}
+	if(!android_path_root.empty()){
+		server_private_root=android_path_root+"server/";
+		@form_touch=@mobile_form_touch;
+	}
+	config.open();
+	if (config.key_mismatch) {
+		alert("openworld",
+			"Your saved settings could not be read. The old file has not been changed. " +
+			"This copy will not save settings until the matching data key is back.");
+	}
+	mixers.init();
+	config.apply();
+	mixers.apply(@config);
+	sfx.scan(android_path_root+SOUNDS_ROOT);
+	if (sfx.size == 0) {
+		// A silent game is unplayable and the cause is not obvious from
+		// inside it, so say so rather than starting.
+		alert("openworld", "No sounds were found under " + SOUNDS_ROOT +
+		      ". The game cannot run without them.");
+		exit(1);
+	}
+	// Without this the menu is silent -- menu.nvgt only plays sounds it has
+	// been given names for.
+	tunes.init(@sfx);
+	ui.init(@sfx, @tunes.track);
+	account_screens.init(@clock);
+	pump_init(@pump_world);
+	audio.init(@sfx, config.audio_pool);
+	audio.set_hrtf(config.hrtf);
+	bag.init(@link, @pump_world);
+	builder.init(@link, @ui, @clock, @sfx);
+	buffers_start();
+	remembered_name = config.last_account;
+	clock.start();
+}
+
+/* An exception must be heard, not hidden.
+ *
+ * Left alone, NVGT reports an unhandled exception with a native message box
+ * -- "copy to clipboard?" -- that a screen reader does not read, so the game
+ * simply vanishes. This says what went wrong, keeps the call stack in
+ * crash.txt beside the game, and goes back to the main menu. Whatever was
+ * open is abandoned: the keyboard stack is reset so the menu owns it again.
+ */
+void report_crash() {
+	string where = last_exception_call_stack;
+	input.reset();
+	file f;
+	if (f.open("crash.txt", "ab")) {
+		f.write(DATE_YEAR + "-" + DATE_MONTH + "-" + DATE_DAY + " " + TIME_HOUR + ":" + TIME_MINUTE
+			+ ascii_to_character(10) + where + ascii_to_character(10) + ascii_to_character(10));
+		f.close();
+	}
+	// The first line of the stack is where it happened; the rest is the file.
+	int cut = where.find(ascii_to_character(10));
+	string first = cut > 0 ? where.substr(0, cut) : where;
+	dlg("Something went wrong: " + first + ". The details are in crash.txt beside the game.",
+	    "ui/menuedge");
+}
+
+void main() {
+	boot();
+	while (true) {
+		try { main_menu(); break; }
+		catch { report_crash(); }
+	}
+	close_client_session();
+	exit();
+}

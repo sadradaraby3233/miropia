@@ -1,0 +1,109 @@
+/* remote_player.nvgt - somebody else, heard but not controlled.
+ *
+ * Part of the session; see session.nvgt.
+ */
+
+#include "../../shared/tick.nvgt"
+
+/* Somebody else, heard but not controlled.
+ *
+ * Held as two samples and rendered between them on a deliberate delay.
+ * aidocks/05 section 5: position jitter is far more noticeable through HRTF
+ * than the equivalent visual stutter -- a source that jumps between snapshots
+ * wobbles audibly in the stereo field. Trading a tenth of a second of
+ * staleness for a stable sound field is the right trade every time.
+ */
+class remote_player {
+	string name;
+	string surface = "concrete";
+	bool riding = false;    // heard as tires rather than footsteps
+	// What this one's beacon is heard at, so a crowd is telling apart.
+	int beacon_pitch = BEACON_PITCH_MIDDLE;
+	/* How much wall is between them and us, 0 to 1, as the server last worked
+	 * it out. A fact about the pair of us, so only the server can know it.
+	 */
+	double blocked = 0.0;
+
+	// Newest sample, and the one before it.
+	/* Where the server last said they were, in whole units.
+	 *
+	 * The samples are the world's own integers. What is interpolated below is
+	 * a *rendering* position in metres -- an audio smoothing of a discrete
+	 * world, the same category of thing as `travel` in shared/units.nvgt, and
+	 * never a coordinate anything asks a question of.
+	 */
+	int x = 0, y = 0, z = 0;
+	uint64 sampled = 0;
+	int prev_x = 0, prev_y = 0, prev_z = 0;
+	uint64 prev_sampled = 0;
+
+	/* Where they are rendered right now, in METRES, and how far they have
+	 * walked since their last footstep.
+	 *
+	 * Metres and fractional on purpose, and the one place on this side that
+	 * is. Interpolation exists to stop a remote body jumping between the
+	 * discrete places it is actually reported at, and a value snapped back to
+	 * whole units would defeat it exactly. This is an audio smoothing, like
+	 * `travel` in shared/units.nvgt -- it is never asked where anybody is.
+	 */
+	double render_x = 0.0, render_y = 0.0, render_z = 0.0;
+	double step_accumulator = 0.0;
+	bool started = false;
+
+	void sample(int nx, int ny, int nz, const string&in surf, uint64 tick_now) {
+		if (!started) {
+			x = prev_x = nx; render_x = to_metres(nx);
+			y = prev_y = ny; render_y = to_metres(ny);
+			z = prev_z = nz; render_z = to_metres(nz);
+			sampled = prev_sampled = tick_now;
+			started = true;
+		} else {
+			prev_x = x; prev_y = y; prev_z = z; prev_sampled = sampled;
+			x = nx; y = ny; z = nz; sampled = tick_now;
+		}
+		if (!surf.empty()) surface = surf;
+	}
+
+	/* Advance the rendered position and report how far it moved.
+	 *
+	 * Rendering is held `delay` ticks behind the newest sample, so there is
+	 * always a pair to interpolate between rather than a guess to extrapolate
+	 * from. Extrapolating would overshoot and then snap back, which is exactly
+	 * the wobble this exists to avoid.
+	 */
+	double advance_render(uint64 tick_now, uint64 delay) {
+		if (!started) return 0.0;
+		double before_x = render_x, before_y = render_y;
+		uint64 target = tick_now > delay ? tick_now - delay : 0;
+		uint64 span = sampled > prev_sampled ? sampled - prev_sampled : 0;
+		double alpha = 1.0;
+		if (span > 0 and target < sampled) {
+			alpha = target > prev_sampled ? double(target - prev_sampled) / double(span) : 0.0;
+		}
+		if (alpha < 0.0) alpha = 0.0;
+		if (alpha > 1.0) alpha = 1.0;
+		// Interpolated in metres, between two positions that are whole units.
+		render_x = to_metres(prev_x) + (to_metres(x) - to_metres(prev_x)) * alpha;
+		render_y = to_metres(prev_y) + (to_metres(y) - to_metres(prev_y)) * alpha;
+		render_z = to_metres(prev_z) + (to_metres(z) - to_metres(prev_z)) * alpha;
+		double dx = render_x - before_x, dy = render_y - before_y;
+		return sqrt(dx * dx + dy * dy);
+	}
+
+	// True when this player has walked far enough to make another footstep.
+	/* True when this player has walked far enough to make another footstep.
+	 *
+	 * Metres on both sides, because what is measured is the *rendered* motion
+	 * -- the smoothed path, not the whole-unit samples underneath it.
+	 */
+	bool step_due(double moved, double step_length) {
+		step_accumulator += moved;
+		if (step_accumulator < step_length) return false;
+		step_accumulator -= step_length;
+		return true;
+	}
+}
+
+// A tenth of a second at 60Hz. Long enough to always have two samples to work
+// between at a 20Hz snapshot rate, short enough not to be heard as lag.
+const uint64 REMOTE_INTERP_DELAY_TICKS = 6;

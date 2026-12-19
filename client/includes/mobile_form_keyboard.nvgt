@@ -1,0 +1,55 @@
+/* Wire the Android private-preview keyboard into an audio_form without
+ * exposing its text, going through the clipboard, or bypassing input size. */
+#include "form.nvgt"
+#include "mobile_gestures.nvgt"
+#include "input_modes.nvgt"
+audio_form@ mobile_form_previous;
+int mobile_focus_previous=-1;
+uint64 mobile_form_epoch;
+
+bool apply_mobile_character(audio_form@ screen,int focus,const string&in typed) {
+    if(@screen==null or typed.empty() or screen.get_control_type(focus)!=ct_input or screen.is_read_only(focus) or !screen.is_enabled(focus))return false;
+    string before=screen.get_text_reference(focus);
+    int at=screen.get_text_cursor(focus);
+    if(at<0 or at>int(before.length()))return false;
+    // The accessibility library enforces the field's own maximum length.
+    screen.add_text(focus,typed,at);
+    string after=screen.get_text_reference(focus);
+    if(after.length()!=before.length()+typed.length())return false;
+    int line=1,column=1;
+    for(uint i=0;i<uint(at)+typed.length();i++){if(after[i]=="\n"){line++;column=1;}else column++;}
+    screen.select_text(focus);screen.set_line(focus,line,column,false);
+    return true;
+}
+
+void mobile_form_prepare(audio_form@ screen) {
+    int focus=@screen==null?-1:screen.get_current_focus();
+    bool editable=focus>=0 and screen.get_control_type(focus)==ct_input and screen.is_enabled(focus) and !screen.is_read_only(focus);
+    if(screen !is mobile_form_previous or focus!=mobile_focus_previous or mobile_form_epoch!=input.epoch){
+        mobile_keyboard.reset();@mobile_form_previous=screen;mobile_focus_previous=focus;mobile_form_epoch=input.epoch;
+    }
+    mobile_keyboard.enable(editable);
+}
+
+void mobile_form_apply(audio_form@ screen) {
+    if(screen !is mobile_form_previous or mobile_form_epoch!=input.epoch or !mobile_keyboard.enabled)return;
+    int focus=screen.get_current_focus();
+    if(focus!=mobile_focus_previous)return;
+    string preview=mobile_keyboard.take_announcement();
+    if(!preview.empty())say(preview,SPEECH_RESPONSE);
+    string key=mobile_keyboard.take_commit();if(key.empty())return;
+    if(key=="enter" or key=="backspace") {
+        mobile_keys.send(mobile_chord(key=="enter"?"select":"backspace"),input.current==MODE_TEXT_ENTRY?TOUCH_TEXT:TOUCH_FORM,input.epoch);return;
+    }
+    if(key=="space")key=" ";
+    if(!apply_mobile_character(screen,focus,key))return;
+    if(!screen.get_password_mask(focus).empty())say("Character entered.",SPEECH_RESPONSE);
+}
+
+void mobile_form_release(){
+    @mobile_form_previous=null;mobile_focus_previous=-1;mobile_keyboard.enable(false);
+}
+
+void mobile_form_touch(audio_form@ screen,bool preparing){
+    if(preparing)mobile_form_prepare(screen);else mobile_form_apply(screen);
+}

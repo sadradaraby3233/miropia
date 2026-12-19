@@ -1,0 +1,351 @@
+/* builder_ui.nvgt - building the map from inside it. A developer tool.
+ *
+ * Mark two corners by standing at them, choose what to build between them, and
+ * choose what it is made of by listening to the options. The statement goes to
+ * the server, which checks that you are staff, applies it to the live world and
+ * appends it to the map file.
+ *
+ * WHAT WAS TAKEN FROM THE REFERENCE
+ * ---------------------------------
+ * Vengeance of the Mocking Jay's builder has one idea worth having, and it is
+ * not the editing. It is that you pick a surface by *hearing* it: arrow through
+ * the list and each one plays as you land on it, so you choose gravel because
+ * it sounded like gravel rather than because it was spelled gravel. In a game
+ * with no way to look at a palette, that is the whole of the interface.
+ *
+ * Two differences. The reference uses an audio_form and reads its options out
+ * of the pack; ours are flat menus (non-negotiable 8 -- a list of choices is
+ * what a menu is for) reading the sound library, which has already enumerated
+ * everything that exists at start-up. So the palette is exactly what the game
+ * can actually play, and a surface added as a folder of sounds appears here
+ * with no code change at all.
+ *
+ * The client composes the statement but decides nothing: the server re-parses
+ * it through the ordinary map parser and refuses anyone who is not staff.
+ */
+
+#include "ow_menu.nvgt"
+#include "dialog.nvgt"
+#include "world_audio.nvgt"
+#include "session.nvgt"
+
+/* The two corners, in metres, as marked by standing at them.
+ *
+ * Two corners rather than typed numbers because the point of building from
+ * inside the world is that you can walk the edges of a room and hear where its
+ * walls should be. Typing coordinates is what the map file is for.
+ */
+class build_box {
+	bool has_a = false, has_b = false;
+	// Whole units, because a corner is marked by standing at it and where you
+	// stand is a tile. Nothing here rounds, because nothing here is fractional.
+	int ax = 0, ay = 0, az = 0;
+	int bx = 0, by = 0, bz = 0;
+
+	bool get_ready() const property { return has_a and has_b; }
+
+	// Sorted, because a player marks corners in whatever order they walked
+	// them and every map statement wants min before max.
+	int get_minx() const property { return ax < bx ? ax : bx; }
+	int get_maxx() const property { return ax < bx ? bx : ax; }
+	int get_miny() const property { return ay < by ? ay : by; }
+	int get_maxy() const property { return ay < by ? by : ay; }
+	int get_minz() const property { return az < bz ? az : bz; }
+	/* Walls and zones need height, and two corners marked at floor level give
+	 * none. A box with no height gets a standing one rather than nothing --
+	 * six units, which is three metres.
+	 */
+	int get_maxz() const property {
+		int top = az < bz ? bz : az;
+		return top == minz ? minz + 6 : top;
+	}
+
+	// A coordinate is a whole number of units, so there is nothing to round.
+	// This used to trim 2.7431999 down to 2.7; the grid removed the problem
+	// rather than the rounding removing the symptom.
+	private string n(int v) const { return "" + v; }
+
+	/* The footprint, then the height: x1 y1 x2 y2 z1 z2.
+	 *
+	 * Which is what every statement with a shape takes. The parser sorts each
+	 * pair, so the order the corners were marked in is the order they are
+	 * written in.
+	 */
+	string corners(int top) const {
+		return n(minx) + " " + n(miny) + " " + n(maxx) + " " + n(maxy) + " "
+		     + n(minz) + " " + n(top);
+	}
+	// Ground and the room above it: a tile is somewhere you walk, and the
+	// height is what makes it findable by anything standing on it.
+	string flat() const { return corners(minz + 6); }
+	string solid() const { return corners(maxz); }
+	/* What is marked, said in whatever the Values settings asked for.
+	 *
+	 * The corners stay bare numbers: they are coordinates, and a coordinate
+	 * read out as "four feet eleven inches" is one you cannot go and type into
+	 * a map file. The height is a size rather than a place, so it is said the
+	 * way sizes are said -- which is why a builder working in feet can still
+	 * copy the line this produces.
+	 */
+	string describe() const {
+		if (!ready) return has_a ? "One corner marked." : "No corners marked.";
+		return "From " + n(minx) + ", " + n(miny) + " to " + n(maxx) + ", " + n(maxy)
+			+ ", " + say_size(maxz - minz, config.sizing_metric) + " high.";
+	}
+}
+
+class map_builder {
+	private session@ link;
+	private ow_menu@ ui;
+	private tick_clock@ clock;
+	private sound_library@ assets;
+	build_box box;
+
+	void init(session@ s, ow_menu@ menu, tick_clock@ c, sound_library@ lib) {
+		@link = @s;
+		@ui = @menu;
+		@clock = @c;
+		@assets = @lib;
+	}
+
+	/* The palette, read out of what the game can actually play.
+	 *
+	 * `depth` is how many path segments a name must have to count, so
+	 * "tiles/carpet" is a surface and "tiles/carpet/land" is not -- the latter
+	 * is the sound of landing on carpet, not a surface you can lay.
+	 */
+	private string[]@ palette(const string&in prefix, uint depth) {
+		string[] found;
+		if (@assets == null) return found;
+		string[]@ all = assets.names();
+		for (uint i = 0; i < all.length(); i++) {
+			string name = all[i];
+			if (!name.starts_with(prefix)) continue;
+			string tail = name.substr(prefix.length());
+			if (tail.empty()) continue;
+			uint segments = 1;
+			for (uint k = 0; k < tail.length(); k++)
+				if (tail.substr(k, 1) == "/") segments++;
+			if (segments != depth) continue;
+			found.insert_last(tail);
+		}
+		return found;
+	}
+
+	// What is played to audition an entry in that palette.
+	private string preview_prefix = "";
+
+	// Public because the menu's callback is a free function and has to reach
+	// it; a funcdef handle cannot be taken of a method.
+	void preview_item(const string&in id) {
+		if (id.empty() or preview_prefix.empty()) return;
+		/* A track is minutes long, not a footstep. Through the pool, arrowing
+		 * down a list of them would stack whole songs on top of each other;
+		 * through the one music channel, each preview replaces the last.
+		 */
+		if (preview_prefix == "music/") {
+			tunes.play(preview_prefix + id, MENU_MUSIC_VOLUME);
+			return;
+		}
+		audio.play_here(preview_prefix + id, -4.0);
+	}
+
+	/* Choose one of a palette, hearing each as you arrive on it.
+	 *
+	 * Returns "" if the player backed out. The preview prefix is what turns
+	 * the chosen name back into a sound: "tiles/" for surfaces, "walls/" for
+	 * materials.
+	 */
+	private string choose(const string&in title, const string&in prefix, uint depth) {
+		string[]@ options = palette(prefix, depth);
+		if (options.length() == 0) {
+			say("Nothing to choose from.", SPEECH_RESPONSE);
+			return "";
+		}
+		preview_prefix = prefix;
+		ui.reset(title);
+		for (uint i = 0; i < options.length(); i++) ui.add(options[i], options[i]);
+		ui.preview_with(@preview_shim);
+		string chosen = ui.run(@clock);
+		preview_prefix = "";
+		return chosen;
+	}
+
+	void confirm_custom_line(const string&in statement) { send(statement); }
+
+	private void send(const string&in statement) {
+		if (statement.empty()) return;
+		link.preview_build(statement);
+		timer patience;
+		while (link.in_world and !link.build_preview_ready and patience.elapsed<5000) {
+			pump_world(); wait(5);
+		}
+		if (!link.build_preview_ready) { say("No Builder preview came back. Nothing was built.",SPEECH_RESPONSE); return; }
+		if (!link.build_preview_problem.empty() or link.build_preview_token.empty()) {
+			say(link.build_preview_problem,SPEECH_RESPONSE); return;
+		}
+		string token=link.build_preview_token;
+		ui.reset("Preview. Add to the map: "+link.build_preview_statement+".");
+		ui.add("Discard", "no");
+		ui.add("Apply now", "yes");
+		if (ui.run(@clock)=="yes") link.confirm_build(token);
+		else link.discard_build();
+	}
+
+	/* --- Building whatever the server says can be built ---
+	 *
+	 * There is no list of types here. The server sends one (ACT_MENU, "builder"),
+	 * because which statements a map can contain is the map format's business
+	 * and the server owns the parser. A second copy of that list on this side
+	 * is a second definition, and the day somebody teaches the parser a new
+	 * statement only one of the two would learn it.
+	 *
+	 * Each entry the server sends is "verb|label|shape|parts", and the parts
+	 * say what to ask for and in what order. This drives them; it knows what a
+	 * palette *is* -- the client owns the sounds, and only the client can say
+	 * which surfaces the game can actually play -- but not which types want one.
+	 */
+	private string ask_part(const string&in part, bool&out cancelled) {
+		cancelled = false;
+		string[]@ f = part.split(",");
+		if (f.length() == 0) return "";
+		string sort = f[0];
+
+		if (sort == "palette" and f.length() >= 4) {
+			string folder = f[1], title = f[2], prefix = f[3] == "-" ? "" : f[3];
+			string chosen = choose(title, folder, 1);
+			// Music auditions through the music channel, so whatever was
+			// playing under the menu stops when the menu does.
+			if (folder == "music/") tunes.stop();
+			if (chosen.empty()) { cancelled = true; return ""; }
+			return prefix + chosen;
+		}
+		if (sort == "text" and f.length() >= 3) {
+			bool needed = f[2] == "required";
+			string typed = ask_text(f[1], needed
+				? "What is it?"
+				: "What is it? Leave it empty for none.");
+			if (typed.empty() and needed) {
+				say("That needs " + f[1].lower() + ".", SPEECH_RESPONSE);
+				cancelled = true;
+			}
+			return typed;
+		}
+		if (sort == "number" and f.length() >= 3) {
+			string typed = ask_text(f[1], "A number. " + f[2] + " if you are not sure.", f[2]);
+			return typed;
+		}
+		return "";
+	}
+
+	/* One entry from the server's menu, built.
+	 *
+	 * The box comes first because every shape but `point` needs one, and being
+	 * told what is missing beats a form that ends in a refusal.
+	 */
+	private void build_one(const string&in spec) {
+		string[]@ f = spec.split("|");
+		if (f.length() < 3) return;
+		string verb = f[0], shape = f[2];
+		string parts = f.length() > 3 ? f[3] : "";
+
+		string where;
+		if (shape == "point") {
+			// A thing lying somewhere is at a point, not across a box. Asking
+			// for two corners and ignoring one would be a worse lie than not
+			// asking. Its height comes along, so a thing can be put on a shelf.
+			where = round1(link.x) + " " + round1(link.y) + " " + round1(link.z);
+		} else {
+			if (!box.ready) {
+				say("Mark two corners first.", SPEECH_RESPONSE);
+				return;
+			}
+			where = shape == "flat" ? box.flat() : box.solid();
+		}
+
+		string statement = verb;
+		// An item names its kind before its place; everything else places
+		// itself first and then says what it is made of.
+		bool kind_first = shape == "point";
+		string trailing;
+		if (!parts.empty()) {
+			string[]@ each = parts.split(";");
+			for (uint i = 0; i < each.length(); i++) {
+				bool cancelled = false;
+				string answer = ask_part(each[i], cancelled);
+				if (cancelled) return;
+				if (answer.empty()) continue;
+				trailing += " " + answer;
+			}
+		}
+		statement += kind_first ? trailing + " " + where : " " + where + trailing;
+		send(statement);
+	}
+
+	private string round1(int v) const { return "" + v; }
+
+	// --- The screen ---
+
+	/* Opened by the answer, never by the key.
+	 *
+	 * Ctrl+B asks the server what this map can contain; service_pending_answer
+	 * in game_loop calls this when the reply lands. A screen that waited a
+	 * fixed time for a round trip would show an empty builder on any link
+	 * slower than the loopback.
+	 */
+	void run() {
+		while (true) {
+			ui.reset(link.menu_intro.empty() ? "Builder" : link.menu_intro);
+			ui.add("Mark this corner as one", "ui:a");
+			ui.add("Mark this corner as two", "ui:b");
+			ui.add("Say the marked area", "ui:say");
+			// Everything the server says this map can contain.
+			string[]@ offered = link.menu_items.split(ascii_to_character(10));
+			for (uint i = 0; i < offered.length(); i++) {
+				int bar = offered[i].find("|");
+				if (bar <= 0) continue;
+				ui.add(offered[i].substr(0, bar), offered[i].substr(bar + 1));
+			}
+			if (!last_built.empty()) ui.add("Copy the last line built", "ui:copy");
+			// Always offered: the server keeps the list, so a line another
+			// builder added is still its to take back.
+			ui.add("Undo the last line built", "ui:undo");
+			ui.add("Close the builder", "ui:close");
+
+			string choice = ui.run(@clock);
+			if (choice.empty() or choice == "ui:close") return;
+			if (choice == "ui:a") {
+				box.ax = link.x; box.ay = link.y; box.az = link.z;
+				box.has_a = true;
+				audio.play_own("ui/menuenter");
+				say("Corner one. " + box.describe(), SPEECH_RESPONSE);
+			}
+			else if (choice == "ui:b") {
+				box.bx = link.x; box.by = link.y; box.bz = link.z;
+				box.has_b = true;
+				audio.play_own("ui/menuenter");
+				say("Corner two. " + box.describe(), SPEECH_RESPONSE);
+			}
+			else if (choice == "ui:say") say(box.describe(), SPEECH_RESPONSE);
+			else if (choice == "ui:copy") {
+				clipboard_set_text(last_built);
+				say("Copied.", SPEECH_RESPONSE);
+			}
+			else if (choice == "ui:undo") {
+				ui.reset("Undo the last addition?");
+				ui.add("Keep it", "no"); ui.add("Undo", "yes");
+				if (ui.run(@clock)=="yes") link.unbuild();
+			}
+			else build_one(choice);
+		}
+	}
+}
+
+map_builder builder;
+
+/* The preview callback, at file scope.
+ *
+ * A funcdef handle cannot be taken of a class method, so the menu is handed
+ * this and it calls back into the one builder there is.
+ */
+void preview_shim(const string&in id) { builder.preview_item(id); }

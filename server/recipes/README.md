@@ -1,19 +1,28 @@
-# Recipe definitions
+# server/recipes
 
-One JSON file per recipe:
+One JSON file per recipe.
 
-```json
-{ "recipe": "clay", "category": "Materials", "requires": { "mud": 1, "dirt": 1 }, "makes": 1 }
-```
+    { "recipe": "clay", "requires": { "mud": 1, "dirt": 1 }, "makes": 1 }
 
-| Field | Meaning |
+| Field | Means |
 |---|---|
-| `recipe` | Item ID the recipe produces. |
-| `requires` | Item IDs and required counts. |
-| `makes` | Number produced per batch, one by default. |
-| `category` | Crafting book category. Defaults to Other. |
-| `steps` | Optional array of ordered, read-only instructions for one batch. Only document mechanics that work in the game. |
+| `recipe` | The item name this makes |
+| `requires` | What it takes, as item names and counts |
+| `makes` | How many you get. Optional, one by default |
 
-Hold one ingredient in each hand and press `T`. Either order works; recipes such as the pot use two copies of the same ingredient. A hand holds one result, and any extras go in the bag. Recipes calling for more than two things do not run as a single hand combination.
+The player holds one thing in each hand and presses `T`. Requirements are
+matched as a bag rather than in order, so mud left and dirt right is the same
+recipe as the other way round — the alternative is authoring every recipe
+twice.
 
-The crafting book is a physical item. It lists ingredient counts, known intermediate recipes before the final combination, the number of batches and the result. `steps` can describe an authored sequence; selecting a recipe or reading its instructions never performs it or spends ingredients.
+## Exactly two things, because there are two hands
+
+A recipe naming any other number of things is refused at load, by name, so it
+is noticed rather than silently never matching.
+
+That is not a limit waiting to be raised. Two hands is the constraint the whole
+object system is built on ([aidocks/03](../../aidocks/03-world-model.md#8-objects-and-hands)),
+and a recipe that wants three things is a recipe that wants a workbench — which
+is a system nobody has asked for.
+
+Anything more than one result goes to the bag, since a hand holds one thing.

@@ -1,0 +1,205 @@
+/* Normalized touch input for the private Android preview. Decisions are kept
+ * apart from the raw callbacks so finger cancellation and mode changes can
+ * be tested without a touchscreen. No gesture sends a server command itself. */
+#include "mobile_keyboard.nvgt"
+enum touch_mode { TOUCH_OFF, TOUCH_MENU, TOUCH_BAG, TOUCH_PICK, TOUCH_FORM, TOUCH_TEXT, TOUCH_WALK, TOUCH_RIDE }
+const uint64 TOUCH_DOUBLE_MS=340, TOUCH_HOLD_MS=540;
+const double TOUCH_SWEEP=0.105, TOUCH_TAP_RADIUS=0.048;
+
+string mobile_swipe(touch_mode where,uint count,const string&in dir) {
+    if(count==0 or count>2)return "";
+    if(where==TOUCH_MENU) {
+        if(count==2)return dir=="up"?"volume_up":(dir=="down"?"volume_down":"");
+        return dir=="left"?"first":(dir=="right"?"last":dir);
+    }
+    if(where==TOUCH_BAG or where==TOUCH_PICK) {
+        if(count==2)return dir=="up"?"first":(dir=="down"?"last":"");
+        if(where==TOUCH_PICK)return dir=="left"?"first":(dir=="right"?"last":dir);
+        return dir;
+    }
+    if(where==TOUCH_FORM or where==TOUCH_TEXT) {
+        if(count==2)return dir=="left"?"back":"";
+        if(dir=="up")return "previous_field";
+        if(dir=="down")return "next_field";
+        return dir; // edit caret, list selection, or a slider
+    }
+    if(where==TOUCH_RIDE) {
+        if(count==1)return dir=="up"?"up":(dir=="down"?"brake":"");
+        return dir=="left"?"steer_left":(dir=="right"?"steer_right":"");
+    }
+    if(where!=TOUCH_WALK)return "";
+    if(count==1)return dir;
+    if(dir=="up")return "jump";
+    if(dir=="left")return "turn_left";
+    if(dir=="right")return "turn_right";
+    return "duck";
+}
+
+string mobile_tap(touch_mode where,uint count,uint taps,double x,double y) {
+    if(count>=3)return "back";
+    if(where==TOUCH_MENU or where==TOUCH_PICK)return count==1?(taps==2?"select":"repeat"):"";
+    if(where==TOUCH_BAG)return count==1?(taps==2?"back":"repeat"):"";
+    if(where==TOUCH_FORM or where==TOUCH_TEXT)return count==1 and taps==2?"select":"";
+    if(where!=TOUCH_WALK and where!=TOUCH_RIDE)return "";
+    if(count==2)return "inventory";
+    if(count!=1)return "";
+    if(taps==2)return "pickup";
+    if(y<0.25)return x<0.33?"left_hand":(x>0.67?"right_hand":"hands");
+    return "use";
+}
+
+bool mobile_hold_action(const string&in action) {
+    return action=="duck" or action=="brake" or action=="steer_left" or action=="steer_right";
+}
+
+int[] mobile_chord(const string&in action){
+    if(action=="up")return {KEY_UP};if(action=="down" or action=="brake")return {KEY_DOWN};
+    if(action=="left" or action=="steer_left")return {KEY_LEFT};
+    if(action=="right" or action=="steer_right")return {KEY_RIGHT};
+    if(action=="turn_left")return {KEY_Q};if(action=="turn_right")return {KEY_E};
+    if(action=="first")return {KEY_HOME};if(action=="last")return {KEY_END};
+    if(action=="volume_up")return {KEY_PAGEUP};if(action=="volume_down")return {KEY_PAGEDOWN};
+    if(action=="select")return {KEY_RETURN};if(action=="back")return {KEY_ESCAPE};
+    if(action=="repeat" or action=="use")return {KEY_SPACE};
+    if(action=="inventory")return {KEY_I};if(action=="pickup")return {KEY_G};
+    if(action=="jump")return {KEY_LCTRL,KEY_SPACE};if(action=="duck")return {KEY_LCTRL,KEY_DOWN};
+    if(action=="backspace")return {KEY_BACK};
+    if(action=="next_field")return {KEY_TAB};if(action=="previous_field")return {KEY_LSHIFT,KEY_TAB};
+    return {};
+}
+
+class mobile_finger {
+    uint64 id;
+    double x,y;
+    bool active;
+}
+
+class mobile_gesture_model {
+    touch_mode mode=TOUCH_OFF;
+    private mobile_finger@[] fingers;
+    private uint64 started,pending_until;
+    private uint max_fingers,remaining;
+    private double start_x,start_y,pending_x,pending_y;
+    private double distance;
+    private string direction;
+    private bool tap_blocked,held_once;
+    private string[] actions;
+    string held;
+
+    void clear(){fingers.resize(0);actions.resize(0);held="";remaining=0;pending_until=0;}
+    void context(touch_mode next){if(mode!=next){clear();mode=next;}}
+    private void queue(const string&in how){if(!how.empty() and actions.length()<8)actions.insert_last(how);}
+    string take(){if(actions.empty())return "";string next=actions[0];actions.remove_at(0);return next;}
+    void advance(uint64 now){
+        if(pending_until!=0 and now>=pending_until and remaining==0){
+            queue(mobile_tap(mode,1,1,pending_x,pending_y));pending_until=0;
+        }
+    }
+    void down(uint64 id,double x,double y,uint64 now){
+        if(mode==TOUCH_OFF or remaining>=5)return;
+        if(remaining==0){advance(now);fingers.resize(0);started=now;max_fingers=0;distance=0;direction="";tap_blocked=false;held_once=false;start_x=x;start_y=y;}
+        for(uint i=0;i<fingers.length();i++)if(fingers[i].id==id)return;
+        mobile_finger@ f=mobile_finger();f.id=id;f.x=x;f.y=y;f.active=true;
+        fingers.insert_last(f);remaining++;
+        if(remaining>max_fingers)max_fingers=remaining;
+        if(max_fingers>1)pending_until=0;
+    }
+    void move(uint64 id,double x,double y){
+        if(remaining==0)return;
+        for(uint i=0;i<fingers.length();i++){
+            mobile_finger@ f=fingers[i];if(!f.active or f.id!=id)continue;
+            double dx=x-f.x,dy=y-f.y;
+            if(abs(dx)>TOUCH_TAP_RADIUS or abs(dy)>TOUCH_TAP_RADIUS)tap_blocked=true;
+            double d=abs(dx)>abs(dy)?abs(dx):abs(dy);
+            if(d>distance){distance=d;direction=abs(dx)>abs(dy)?(dx<0?"left":"right"):(dy<0?"up":"down");}
+            if(distance>=TOUCH_SWEEP and !held_once){
+                string action=mobile_swipe(mode,max_fingers,direction);
+                if(mobile_hold_action(action)){held=action;held_once=true;}
+            }
+            return;
+        }
+    }
+    void up(uint64 id,double x,double y,uint64 now){
+        if(remaining==0)return;
+        move(id,x,y);
+        for(uint i=0;i<fingers.length();i++){
+            mobile_finger@ f=fingers[i];if(!f.active or f.id!=id)continue;
+            f.active=false;remaining--;held="";
+            if(remaining>0)return;
+            if(held_once){pending_until=0;return;}
+            if(distance>=TOUCH_SWEEP){pending_until=0;queue(mobile_swipe(mode,max_fingers,direction));return;}
+            if(tap_blocked){pending_until=0;return;}
+            if(now-started>=TOUCH_HOLD_MS and max_fingers==1 and (mode==TOUCH_WALK or mode==TOUCH_RIDE)){
+                pending_until=0;queue("actions");return;
+            }
+            if(max_fingers>=2){pending_until=0;queue(mobile_tap(mode,max_fingers,1,start_x,start_y));return;}
+            if(pending_until!=0 and started<=pending_until and abs(start_x-pending_x)<0.12 and abs(start_y-pending_y)<0.12){
+                pending_until=0;queue(mobile_tap(mode,1,2,start_x,start_y));return;
+            }
+            pending_x=start_x;pending_y=start_y;pending_until=now+TOUCH_DOUBLE_MS;
+            return;
+        }
+    }
+}
+
+mobile_gesture_model mobile_gesture;
+
+class mobile_key_output {
+    private int[] owned;
+    private int[] waiting;
+    private string steady;
+    private uint64 release_at;
+    string command;
+    private touch_mode mode=TOUCH_OFF;
+    private uint64 scope;
+
+    private void release(){for(int i=int(owned.length())-1;i>=0;i--)simulate_key_up(owned[i]);owned.resize(0);release_at=0;steady="";}
+    private void press(const int[]&in chord){
+        for(uint i=0;i<chord.length();i++)if(!key_down(chord[i]) and simulate_key_down(chord[i]))owned.insert_last(chord[i]);
+    }
+    void send(const int[]&in chord,touch_mode target,uint64 epoch){
+        release();mode=target;scope=epoch;mobile_gesture.context(target);waiting=chord;
+    }
+    string take_command(){string current=command;command="";return current;}
+    void step(touch_mode next,bool active,uint64 now,uint64 epoch){
+        if(next!=mode or scope!=epoch or !active){release();waiting.resize(0);command="";mode=next;scope=epoch;mobile_gesture.clear();}
+        if(!active)mobile_keyboard.reset();
+        mobile_gesture.context(active?next:TOUCH_OFF);
+        if(!active or next==TOUCH_OFF)return;
+        if(!steady.empty() and mobile_gesture.held!=steady)release();
+        if(release_at!=0 and now<release_at)return;
+        if(release_at!=0)release();
+        mobile_gesture.advance(now);
+        if(!mobile_gesture.held.empty()){
+            if(steady!=mobile_gesture.held){steady=mobile_gesture.held;press(mobile_chord(steady));}
+            return;
+        }
+        if(!waiting.empty()){press(waiting);waiting.resize(0);release_at=now+35;return;}
+        string action=mobile_gesture.take();if(action.empty())return;
+        if(action=="actions" or action=="left_hand" or action=="right_hand" or action=="hands") {command=action;return;}
+        int[] chord=mobile_chord(action);
+        if(!chord.empty()){press(chord);release_at=now+35;}
+    }
+}
+
+mobile_key_output mobile_keys;
+
+bool mobile_down_event(uint64 device,const touch_finger&inout finger){
+    if(mobile_keyboard.down(finger.id,finger.x,finger.y))mobile_gesture.clear();
+    else mobile_gesture.down(finger.id,finger.x,finger.y,ticks());
+    return true;
+}
+bool mobile_up_event(uint64 device,const touch_finger&inout finger){
+    if(!mobile_keyboard.up(finger.id,finger.x,finger.y))mobile_gesture.up(finger.id,finger.x,finger.y,ticks());return true;
+}
+bool mobile_move_event(uint64 device,const touch_finger&inout finger,float dx,float dy){
+    if(!mobile_keyboard.move(finger.id,finger.x,finger.y))mobile_gesture.move(finger.id,finger.x,finger.y);return true;
+}
+bool mobile_cancel_event(uint64 device,const touch_finger&inout finger){mobile_gesture.clear();mobile_keyboard.reset();return true;}
+
+void install_mobile_gestures(){
+    if(PLATFORM.lower().find("android")<0)return;
+    sdl_set_hint("SDL_TOUCH_MOUSE_EVENTS","0");sdl_set_hint("SDL_MOUSE_TOUCH_EVENTS","0");
+    on_touch_finger_down+=mobile_down_event;on_touch_finger_up+=mobile_up_event;
+    on_touch_finger_move+=mobile_move_event;on_touch_finger_cancel+=mobile_cancel_event;
+}

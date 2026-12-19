@@ -1,0 +1,744 @@
+/* gs_people.nvgt - other people: chat, staff commands, NPCs, trade, work.
+ *
+ * Also the game clock, because when somebody is somewhere is part of who
+ * they are. Part of game_server; see game_server.nvgt.
+ */
+
+/* Chat rate limiting, in ticks.
+ *
+ * Not politeness. Chat is spoken aloud, so an unthrottled client can make the
+ * game unusable for everyone in range -- a denial of service delivered through
+ * the accessibility layer. aidocks/05 section 9.
+ */
+const uint64 CHAT_COOLDOWN_TICKS = 45;   // about 0.75s
+/* Close enough to speak to, in units.
+ *
+ * Six, which is three metres, as it was. Anyone standing that near is somebody
+ * you are plainly addressing, and anyone further off is not.
+ */
+const int TALK_RANGE = 6;
+
+/* Eastgate's live clock opens at 08:00 and takes one real minute per
+ * game hour. Shops, spoken time, and schedules read the same clock. */
+const uint64 TICKS_PER_GAME_HOUR = 60 * TICK_RATE;
+const uint64 TICKS_PER_GAME_DAY = 24 * TICKS_PER_GAME_HOUR;
+uint game_hour(uint64 tick) { return uint((8+tick/TICKS_PER_GAME_HOUR)%24); }
+
+string time_of_day_name(uint64 tick) {
+	uint hour = game_hour(tick);
+	if (hour < 5) return "night";
+	if (hour < 8) return "early morning";
+	if (hour < 12) return "morning";
+	if (hour < 14) return "midday";
+	if (hour < 18) return "afternoon";
+	if (hour < 21) return "evening";
+	return "night";
+}
+
+mixin class gs_people {
+	/* Is this player allowed to say something yet?
+	 *
+	 * A last_chat_tick of zero means "never said anything", not "said
+	 * something at tick zero". Without that distinction the subtraction is
+	 * measured from the start of the server, so everybody's first line -- chat
+	 * or private -- was refused with "wait a moment" if they got it out inside
+	 * the first three quarters of a second. The same trap the gather cooldown
+	 * documents, and the same answer.
+	 */
+	private bool may_speak(connected_player@ p) {
+		return p.last_chat_tick == 0
+			or clock.tick_count - p.last_chat_tick >= CHAT_COOLDOWN_TICKS;
+	}
+
+	// Stamped so the next one is measured from here. Never left at zero.
+	private void mark_spoke(connected_player@ p) {
+		p.last_chat_tick = clock.tick_count == 0 ? 1 : clock.tick_count;
+	}
+
+	/* Whoever is close enough to deal with, or null after saying so.
+	 *
+	 * Talking, trading, buying, selling and working all begin the same way,
+	 * and "nobody here" is the same answer for every one of them.
+	 */
+	private bool person_in_reach(connected_player@ p,npc@ n,int radius=TALK_RANGE) {
+		return @n!=null and @n.animal==null and !n.policy_hidden and n.care_owner.empty() and n.z==p.z and n.within(p.x,p.y,radius)
+			and w.blockage_between(p.x,p.y,p.z,n.x,n.y,n.z)<0.14;
+	}
+	private npc@ reachable_person(connected_player@ p,int radius=TALK_RANGE) {
+		npc@ best=null;int distance=radius+1;
+		for(uint i=0;i<npcs.all.length();i++) {
+			npc@ person=npcs.all[i];if(!person_in_reach(p,person,radius))continue;
+			int here=person.distance_to(p.x,p.y);if(here<distance){distance=here;@best=person;}
+		}
+		return best;
+	}
+	private npc@ packet_person(connected_player@ p,json_object@ j) {
+		string id=field_string(j,"npc");if(id.empty())return nearest_person(p);
+		npc@ n=npcs.by_id(id);
+		if(!person_in_reach(p,n)) { notify(p.peer_id,"That person is no longer close enough. Open their menu again.");return null; }
+		return n;
+	}
+	private npc@ nearest_person(connected_player@ p) {
+		npc@ who=reachable_person(p);
+		if (@who == null) notify(p.peer_id, "There is nobody here.");
+		return who;
+	}
+
+	/* Rank commands, parsed from chat.
+	 *
+	 * Returns true if the line was a command and has been dealt with, so it
+	 * never also goes out as chat.
+	 */
+	private bool handle_command(connected_player@ p, const string&in text) {
+		if (text.substr(0, 1) != "/") return false;
+		string body = text.substr(1);
+		int space = body.find(" ");
+		string verb = (space < 0 ? body : body.substr(0, space)).lower();
+		string arg = space < 0 ? "" : body.substr(space + 1);
+		while (arg.length() > 0 and arg.substr(0, 1) == " ") arg = arg.substr(1);
+		while (arg.length() > 0 and arg.substr(arg.length() - 1, 1) <= " ")
+			arg = arg.substr(0, arg.length() - 1);
+
+		if (verb == "pm") return do_pm(p, arg);
+		if (verb == "r") return do_reply(p, arg);
+		if (verb == "give") return do_give_item(p, arg);
+		if (verb == "bone") return do_bone(p, arg);
+		if (verb == "heal") return do_heal(p, arg);
+
+		// premote is accepted because the author types it; promote is the name.
+		bool promoting = (verb == "promote" or verb == "premote");
+		bool demoting = (verb == "demote");
+		if (!promoting and !demoting) {
+			notify(p.peer_id, "There is no command called " + verb + ".");
+			return true;
+		}
+
+		/* A non-admin gets nothing at all -- no refusal, no error, no sound.
+		 *
+		 * Answering anything is answering something. "You cannot do that"
+		 * confirms the command exists and that rank is what is missing, which
+		 * is the one thing worth knowing to somebody probing for it. Swallowed
+		 * rather than passed on as chat, so it is not broadcast either.
+		 *
+		 * Still logged: a run of these against one server is the shape of
+		 * somebody trying, and that is worth being able to see.
+		 */
+		if (!is_staff(p)) {
+			log(p.name + " attempted " + verb + " without rank");
+			return true;
+		}
+		if (arg.empty()) {
+			notify(p.peer_id, "Say who. For example, slash " + verb + " someone.");
+			return true;
+		}
+		set_staff_rank(p,arg,promoting?"worldwright":"normal");
+		return true;
+	}
+
+	// /pm <name> <message>
+	private bool do_pm(connected_player@ p, const string&in arg) {
+		int space = arg.find(" ");
+		if (space < 1) {
+			notify(p.peer_id, "Say who and what. For example, slash p m someone hello.");
+			return true;
+		}
+		string who = arg.substr(0, space);
+		string text = clamp_chat(arg.substr(space + 1));
+		while (text.length() > 0 and text.substr(0, 1) == " ") text = text.substr(1);
+		if (text.empty()) { notify(p.peer_id, "Say something to send."); return true; }
+		connected_player@ target = find_name(who);
+		if (@target == null) {
+			// Only online players, and said plainly: a private message to
+			// somebody who is not here has nowhere to wait.
+			notify(p.peer_id, who + " is not online.");
+			return true;
+		}
+		if (target.peer_id == p.peer_id) {
+			notify(p.peer_id, "You cannot send yourself a private message.");
+			return true;
+		}
+		// The same throttle as public chat. A private message is still speech
+		// arriving in somebody's ear unasked.
+		if (!may_speak(p)) {
+			notify(p.peer_id, "Wait a moment before sending something else.");
+			return true;
+		}
+		mark_spoke(p);
+		return deliver_private_message(p,target,text);
+	}
+
+	// /r <message> -- to whoever last sent us one.
+	private bool do_reply(connected_player@ p, const string&in arg) {
+		if (p.last_pm_from.empty()) {
+			notify(p.peer_id, "Nobody has sent you a private message.");
+			return true;
+		}
+		string text = clamp_chat(arg);
+		if (text.empty()) { notify(p.peer_id, "Say something to send."); return true; }
+		connected_player@ target = find_name(p.last_pm_from);
+		if (@target == null) {
+			notify(p.peer_id, p.last_pm_from + " is no longer online.");
+			return true;
+		}
+		if (!may_speak(p)) {
+			notify(p.peer_id, "Wait a moment before sending something else.");
+			return true;
+		}
+		mark_spoke(p);
+		return deliver_private_message(p,target,text);
+	}
+
+	/* /give <item> [player] -- give an item from thin air.
+	 *
+	 * Staff only. The item is created from the server's item registry and added
+	 * to the target's bag. A name after the item goes to that player; without
+	 * one it goes to the speaker. For compensating, testing, or just being
+	 * generous.
+	 */
+	private bool do_give_item(connected_player@ p, const string&in arg) {
+		if (!is_staff(p)) {
+			log(p.name + " attempted /give without rank");
+			return true;
+		}
+		string[]@ parts = arg.split(" ");
+		string item_name = parts.length() > 0 ? parts[0].lower() : "";
+		if (item_name.empty()) {
+			notify(p.peer_id, "Say what to give. For example, /give bread.");
+			return true;
+		}
+		if (!items.has(item_name)) {
+			notify(p.peer_id, "There is no item called " + item_name + ".");
+			return true;
+		}
+		// The bag holds what a bag can hold. A thing you would walk into is
+		// picked up off the ground into a hand, so it has no row to go in.
+		if (!items.kind_of(item_name).pocketable) {
+			notify(p.peer_id, items.display_of(item_name)
+				+ " is too big for a bag. Put one in the world instead.");
+			return true;
+		}
+		// Target: another player by name, or yourself.
+		connected_player@ target = p;
+		if (parts.length() > 1) {
+			string who = parts[1];
+			connected_player@ found = find_name(who);
+			if (@found == null) {
+				notify(p.peer_id, who + " is not online.");
+				return true;
+			}
+			@target = @found;
+		}
+		target.carrying.add(item_name, 1);
+		send_inventory(target);
+		string target_name = (target.peer_id == p.peer_id) ? "yourself" : target.account.display_name;
+		notify(p.peer_id, "You give " + items.display_of(item_name) + " to " + target_name + ".");
+		if (target.peer_id != p.peer_id)
+			notify(target.peer_id, p.account.display_name + " gives you " + items.display_of(item_name) + ".", "ui/notify");
+		log("GIVE " + p.name + " gave " + item_name + " to " + target.name);
+		return true;
+	}
+
+	/* /heal [player] -- back to full health, and bones with it.
+	 *
+	 * Staff only, and a companion to /bone rather than a replacement: /bone
+	 * mends the break and leaves you as hurt as you were, which is what you
+	 * want when testing how a broken leg walks. This is for getting back to a
+	 * known state before testing anything else.
+	 */
+	private bool do_heal(connected_player@ p, const string&in arg) {
+		if (!is_staff(p)) {
+			log(p.name + " attempted /heal without rank");
+			return true;
+		}
+		connected_player@ target = p;
+		if (!arg.empty()) {
+			connected_player@ found = find_name(arg);
+			if (@found == null) {
+				notify(p.peer_id, arg + " is not online.");
+				return true;
+			}
+			@target = @found;
+		}
+		target.health = HEALTH_MAX;
+		target.bone_mend_at = 0;
+		target.down_until = 0;
+		mark_dirty(target);
+		string whose = (target.peer_id == p.peer_id) ? "you" : target.account.display_name;
+		notify(p.peer_id, "You heal " + whose + " to " + HEALTH_MAX + ".", "player/mend");
+		if (target.peer_id != p.peer_id)
+			notify(target.peer_id, "You are healed.", "player/mend");
+		log("HEAL " + p.name + " healed " + target.name);
+		return true;
+	}
+
+	/* /bone [player] -- heal all broken bones instantly.
+	 *
+	 * Staff only. Sets bone_mend_at to zero and sends the mend notification.
+	 * With a name, heals that player; without, heals the speaker. For fixing
+	 * problems, compensating a bug, or just patching someone up.
+	 */
+	private bool do_bone(connected_player@ p, const string&in arg) {
+		if (!is_staff(p)) {
+			log(p.name + " attempted /bone without rank");
+			return true;
+		}
+		connected_player@ target = p;
+		if (!arg.empty()) {
+			connected_player@ found = find_name(arg);
+			if (@found == null) {
+				notify(p.peer_id, arg + " is not online.");
+				return true;
+			}
+			@target = @found;
+		}
+		if (!target.leg_broken) {
+			string target_name = (target.peer_id == p.peer_id) ? "you" : target.account.display_name;
+			notify(p.peer_id, "No bones are broken on " + target_name + ".");
+			return true;
+		}
+		target.bone_mend_at = 0;
+		mark_dirty(target);
+		string target_name = (target.peer_id == p.peer_id) ? "your" : target.account.display_name + "'s";
+		notify(p.peer_id, "You heal " + target_name + " bones.", "player/mend");
+		if (target.peer_id != p.peer_id)
+			notify(target.peer_id, "Your bones are healed.", "player/mend");
+		log("BONE " + p.name + " healed bones of " + target.name);
+		return true;
+	}
+
+	private void do_chat(connected_player@ p, json_object@ j) {
+		string text = clamp_chat(field_string(j, "text"));
+		if (text.empty()) return;
+		if (handle_command(p, text)) return;
+		// Older clients omit this field. Current clients name the target so
+		// that a failed channel change cannot disclose the line elsewhere.
+		string active=p.channel.empty()?DEFAULT_CHANNEL:p.channel;
+		if(field_string(j,"language",active)!=active) {
+			send_state(p,"Your chat channel changed. Reopen F5 and select the channel before sending again.");
+			return;
+		}
+		if (!may_speak(p)) {
+			send_state(p, "Wait a moment before saying something else.");
+			return;
+		}
+		mark_spoke(p);
+		json_object s;
+		s.set("action", ACT_SAID);
+		s.set("who", p.account.display_name);
+		s.set("text", text);
+		string msg = s.stringify();
+		send_to(p.peer_id, msg, CH_EVENT);          // hear your own line
+		// Only to people on the same channel, and only within earshot.
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ other = players[i];
+			if (!other.playing or other.peer_id == p.peer_id) continue;
+			string mine = p.channel.empty() ? DEFAULT_CHANNEL : p.channel;
+			string theirs = other.channel.empty() ? DEFAULT_CHANNEL : other.channel;
+			if (theirs != mine) continue;
+			if (!other.within(p.x, p.y, HEARING_RANGE)) continue;
+			send_to(other.peer_id, msg, CH_EVENT);
+		}
+		log(p.name + ": " + text);
+	}
+
+	/* Move a player to another language channel.
+	 *
+	 * An unknown id falls back to English rather than being honoured, so a
+	 * modified client cannot invent a private channel to hide in.
+	 */
+	private void do_channel(connected_player@ p, json_object@ j) {
+		string want = field_string(j, "language", DEFAULT_CHANNEL).lower();
+		p.channel = channel_is_known(want) ? want : DEFAULT_CHANNEL;
+		json_object n;
+		n.set("action", ACT_NOTICE);
+		n.set("text", "You are now on the " + channel_display_name(p.channel) + " channel.");
+		send_to(p.peer_id, n.stringify(), CH_EVENT);
+	}
+
+	/* Who is close enough to matter.
+	 *
+	 * F1 says how many people are on the server, which is a different question
+	 * -- this one is about the room you are standing in. Positions come with
+	 * the names so the client can say which way and how far, the same way it
+	 * does for a followed thing.
+	 *
+	 * Range-limited to earshot, so it lists the people you could shout to
+	 * rather than everybody in the world.
+	 */
+	private void do_nearby(connected_player@ p) {
+		string list;
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ other = players[i];
+			if (!other.playing or other.peer_id == p.peer_id) continue;
+			if (!other.within(p.x, p.y, HEARING_RANGE)) continue;
+			if (!list.empty()) list += ";";
+			list += other.x + "," + other.y + "," + other.z + ","
+				+ other.beacon_pitch + "," + track_pack_label(other.account.display_name);
+		}
+		// People who are not players are people too, and somebody asking who
+		// is nearby means anybody they could walk up to and talk to.
+		npc@[]@ people = npcs.within(p.x, p.y, HEARING_RANGE);
+		for (uint i = 0; i < people.length(); i++) {
+			if (@people[i].animal != null) continue;
+			if (!list.empty()) list += ";";
+			list += people[i].x + "," + people[i].y + "," + people[i].z + "," + people[i].beacon_pitch
+				+ "," + track_pack_label(people[i].display_name);
+		}
+		json_object n;
+		n.set("action", ACT_NEARBY_REPLY);
+		n.set("list", list);
+		send_to(p.peer_id, n.stringify(), CH_EVENT);
+	}
+
+	private void do_time(connected_player@ p) {
+		notify(p.peer_id, "It is " + time_of_day_name(clock.tick_count) + ", around "
+			+ game_hour(clock.tick_count) + " o clock.");
+	}
+
+	/* Talking to whoever is nearest.
+	 *
+	 * Nearest rather than named, because asking "who is here" and then naming
+	 * them is two steps where one will do, and the player already knows who is
+	 * beside them from hearing them arrive.
+	 */
+	/* Talk to whoever is in front of you. Returns false when there is nobody,
+	 * so enter can go on to the sign and then the door.
+	 *
+	 * Quiet about finding nobody, unlike nearest_person: enter has other
+	 * things to try, and "there is nobody here" said before it reads the sign
+	 * you are standing on would be noise.
+	 */
+	private void speak_with_person(connected_player@ p,npc@ who,const string&in topic="default") {
+		string key=topic.lower(),said=who.line_for(key),line;
+		if(key=="default" or key=="returning" or key=="thanks_again") {
+			said=who.line_for("default");int idx=p.npc_memories.index_of(who.id);
+			if(idx>=0) {
+				if(who.lines.get("returning",line) and !line.empty())said=line;
+				if(p.npc_memories.gifted[uint(idx)] and who.lines.get("thanks_again",line) and !line.empty())said=line;
+			}
+			if(p.npc_memories.remember(who))mark_dirty(p);
+		}
+		if(said.empty())said="They have nothing to say about that.";
+		person_says(p,who,said);
+	}
+	private void person_says(connected_player@ p,npc@ who,const string&in words) {
+		stop_npc_speech(p);p.next_npc_voice=clock.tick_count+180;
+		json_object o;o.set("action",ACT_SPOKE);o.set("who",who.display_name);o.set("text",words);
+		send_to(p.peer_id,o.stringify(),CH_EVENT);
+	}
+
+	/* What you can do with the person in front of you, as they define it.
+	 *
+	 * Built from their own file, so the menu is never a list of things that
+	 * turn out not to apply: somebody with no `job` has no work in it, and
+	 * somebody who neither buys nor sells has no trade. The one always there
+	 * is giving them something, because you can offer anything to anyone --
+	 * whether they want it is their answer to make.
+	 *
+	 * Returns false when nobody is in reach, so enter can go on to the sign
+	 * and then the door.
+	 */
+	private bool open_person_menu(connected_player@ p) {
+		npc@ who=reachable_person(p);
+		if (@who == null) return false;
+		string items;
+		items += "Talk to " + who.display_name + "|talk";
+		if (feature_on("work") and key_on("J") and (@who.job != null or p.job_npc == who.id))
+			items += ascii_to_character(10) + "Ask about work|work";
+		if(feature_on("trade") and key_on("X")){
+			if(who.sells.get_size()>0 or who.buys.get_size()>0)items+=ascii_to_character(10)+"Trade|trade";
+			items+=ascii_to_character(10)+"Give them something|give";
+			items+=ascii_to_character(10)+"Offer something in exchange|barter";
+		}
+		json_object m;
+		m.set("action", ACT_MENU);
+		// The id rides in the menu name so the answer says who it was about --
+		// people walk, and the nearest person when the menu opened is not
+		// necessarily the nearest one when it closes.
+		m.set("menu", "person:" + who.id);
+		m.set("intro", who.display_name);
+		m.set("items", items);
+		send_to(p.peer_id, m.stringify(), CH_EVENT);
+		return true;
+	}
+
+	/* A choice from that menu. Everything is re-checked here: the person has
+	 * to still be in reach, because a menu can be left open while they walk
+	 * away, and their own file still decides what they will do.
+	 */
+	private void do_menu_pick(connected_player@ p, json_object@ j) {
+		string menu = field_string(j, "menu");
+		if (handle_work_menu(p,menu,field_string(j,"res")) or handle_workshop_menu(p,menu,field_string(j,"res")) or handle_activity_menu(p,menu,field_string(j,"res")) or handle_ticket_menu(p,menu,field_string(j,"res")) or handle_policy_menu(p,menu,field_string(j,"res")) or handle_staff_menu(p,menu,field_string(j,"res")) or handle_animal_menu(p,menu,field_string(j,"res")) or handle_pet_menu(p,menu,field_string(j,"res"))) return;
+		if (!menu.starts_with("person:")) return;
+		string id = menu.substr(7);
+		npc@ who = npcs.by_id(id);
+		if (!person_in_reach(p,who)) {
+			notify(p.peer_id, "They have moved on.");
+			return;
+		}
+		string chose = field_string(j, "res");
+		if (chose == "talk") { speak_with_person(p,who); return; }
+		if (chose == "work") { do_job(p); return; }
+		if (chose == "trade") { do_trade(p,who); return; }
+		// Giving and bartering both need an item chosen, which is the client's
+		// bag screen; it sends the item back on its own action.
+		if (chose == "give" or chose == "barter") {
+			json_object o;
+			o.set("action", ACT_MENU);
+			o.set("menu",chose+":"+who.id);
+			o.set("intro", chose == "give"
+				? "Give " + who.display_name + " what?"
+				: "Offer " + who.display_name + " what?");
+			o.set("items", "");    // the client fills this from the bag it holds
+			send_to(p.peer_id, o.stringify(), CH_EVENT);
+			return;
+		}
+	}
+
+	/* Handing something over. Anyone will take anything; what they say about
+	 * it is theirs.
+	 */
+	private void do_give(connected_player@ p, json_object@ j) {
+		npc@ who=packet_person(p,j);
+		if(@who==null)return;
+		string item = field_string(j, "item").lower();
+		if (item.empty() or p.carrying.count_of(item) < 1) {
+			notify(p.peer_id, "You are not carrying that.");
+			return;
+		}
+		string before=p.npc_memories.serialise();
+		p.carrying.take(item,1);p.npc_memories.remember(who,true);
+		if(!persist(p)) {
+			p.carrying.add(item,1);p.npc_memories.load(before);p.account.npc_memory_data=before;
+			notify(p.peer_id,"The gift could not be saved. It is still in your bag.");return;
+		}
+		send_inventory(p);
+		string said;if(!who.lines.get("gift",said) or said.empty())said="Thank you.";
+		person_says(p,who,said);
+		notify(p.peer_id, "You give " + items.display_of(item) + " to " + who.display_name + ".",
+			"items/draw/" + item);
+		log("GIVE " + p.name + " gave " + item + " to " + who.id);
+	}
+
+	/* Offering something in exchange, and what they will give back.
+	 *
+	 * Read straight out of what they already buy and sell rather than from a
+	 * barter table of its own: if they will buy the thing you are holding,
+	 * they value it, and the best thing they stock that is worth no more than
+	 * that is what they will part with. Somebody who does not buy it says so.
+	 */
+	private void do_barter(connected_player@ p, json_object@ j) {
+		npc@ who=packet_person(p,j);
+		if(@who==null or !shop_open(p,who))return;
+		string item = field_string(j, "item").lower();
+		if (item.empty() or p.carrying.count_of(item) < 1) {
+			notify(p.peer_id, "You are not carrying that.");
+			return;
+		}
+		int worth = who.buy_price(item);
+		string said;
+		if (worth <= 0) {
+			said = "I do not need " + items.display_of(item) + ".";
+		} else {
+			// The most valuable thing they stock that this covers.
+			string[]@ stock = who.stock();
+			string best;
+			int best_price = 0;
+			for (uint i = 0; i < stock.length(); i++) {
+				if (stock[i] == item) continue;
+				int price = who.sell_price(stock[i]);
+				if (price <= 0 or price > worth) continue;
+				if (price <= best_price) continue;
+				best = stock[i];
+				best_price = price;
+			}
+			if (best.empty()) {
+				said = "I would take " + items.display_of(item)
+					+ ", but I have nothing worth it to give you.";
+			} else {
+				p.carrying.take(item, 1);
+					p.carrying.add(best,1);
+				if(!persist(p)) {
+					p.carrying.take(best,1);p.carrying.add(item,1);
+					notify(p.peer_id,"The exchange could not be saved. Nothing changed.");return;
+				}
+				send_inventory(p);
+				said = "I can give you " + items.display_of(best) + " for that.";
+				log("BARTER " + p.name + " swapped " + item + " for " + best + " with " + who.id);
+			}
+		}
+		json_object o;
+		o.set("action", ACT_SPOKE);
+		o.set("who", who.display_name);
+		o.set("text", said);
+		send_to(p.peer_id, o.stringify(), CH_EVENT);
+	}
+
+	private void do_talk(connected_player@ p, json_object@ j) {
+		npc@ who = nearest_person(p);
+		if (@who == null) return;
+		speak_with_person(p,who,field_string(j,"topic","default"));
+	}
+
+	/* Every ask is answered, including the ones with nothing to show.
+	 *
+	 * Not because the player would otherwise hear nothing -- nearest_person
+	 * already says "there is nobody here" -- but because the screen now opens
+	 * when its answer lands rather than after a fixed pause, and an ask with
+	 * no answer at all leaves the client waiting for one until it gives up and
+	 * blames the network. `why` is empty when something else has already said
+	 * it, so one press is never two sentences.
+	 */
+	private void offer_nothing(connected_player@ p, const string&in why) {
+		json_object o;
+		o.set("action", ACT_OFFER);
+		o.set("who", "");
+		o.set("sells", "");
+		o.set("buys", "");
+		o.set("text", why);
+		send_to(p.peer_id, o.stringify(), CH_EVENT);
+	}
+
+	private string shop_closed(npc@ who) {
+		return who.shop_is_open(game_hour(clock.tick_count))?"":who.display_name+" is closed. Opens at "+who.opens+":00.";
+	}
+	private bool shop_open(connected_player@ p,npc@ who) {
+		string reason=shop_closed(who);if(reason.empty())return true;
+		notify(p.peer_id,reason);return false;
+	}
+	private void do_trade(connected_player@ p,npc@ who=null) {
+		if(@who==null)@who=nearest_person(p);
+		// nearest_person has already said there is nobody here; this only
+		// releases the client, so it carries no words of its own.
+		if (@who == null) { offer_nothing(p, ""); return; }
+		if (!who.is_trader) {
+			offer_nothing(p, who.display_name + " does not trade.");
+			return;
+		}
+		string reason=shop_closed(who);if(!reason.empty()) { offer_nothing(p,reason);return; }
+		string sells, buys;
+		string[]@ stock = who.stock();
+		for (uint i = 0; i < stock.length(); i++) {
+			if (!sells.empty()) sells += ";";
+			sells += stock[i] + "," + who.sell_price(stock[i]);
+		}
+		string[]@ wanted = who.buys.get_keys();
+		for (uint i = 0; i < wanted.length(); i++) {
+			if (!buys.empty()) buys += ";";
+			buys += wanted[i] + "," + who.buy_price(wanted[i]);
+		}
+		json_object o;
+		o.set("action", ACT_OFFER);
+		o.set("who", who.display_name);
+		o.set("npc",who.id);
+		o.set("sells", sells);
+		o.set("buys", buys);
+		send_to(p.peer_id, o.stringify(), CH_EVENT);
+	}
+
+	/* Buying and selling.
+	 *
+	 * Every part of this is decided here. The client names an item and nothing
+	 * else -- it does not compute a price, does not check the balance, and its
+	 * opinion of either is never consulted. aidocks/05 section 6.
+	 */
+	private void do_buy(connected_player@ p, json_object@ j) {
+		npc@ who=packet_person(p,j);if(@who==null or !shop_open(p,who))return;
+		string item = field_string(j, "item").lower();
+		int price = who.sell_price(item);
+		if (price <= 0) {
+			notify(p.peer_id, who.display_name + " does not sell that.");
+			return;
+		}
+		if (p.money < price) {
+			notify(p.peer_id, "That costs " + price + " and you have " + p.money + ".");
+			return;
+		}
+		p.money-=price;p.carrying.add(item,1);
+		if(!persist(p)) {
+			p.money+=price;p.account.money=p.money;p.carrying.take(item,1);
+			notify(p.peer_id,"The purchase could not be saved. You were not charged.");return;
+		}
+		send_inventory(p);
+		notify(p.peer_id, "You buy " + items.display_of(item) + " for " + price
+			+ ". You have " + p.money + " left.", "ui/invposchange");
+		log("TRADE " + p.name + " bought " + item + " for " + price);
+	}
+
+	private void do_sell(connected_player@ p, json_object@ j) {
+		npc@ who=packet_person(p,j);if(@who==null or !shop_open(p,who))return;
+		string item = field_string(j, "item").lower();
+		int price = who.buy_price(item);
+		if (price <= 0) {
+			notify(p.peer_id, who.display_name + " does not want that.");
+			return;
+		}
+		if(int64(p.money)+price>2147483647) { notify(p.peer_id,"Spend some coins before selling more.");return; }
+		if (!p.carrying.take(item, 1)) {
+			notify(p.peer_id, "You are not carrying any.");
+			return;
+		}
+		p.money+=price;
+		if(!persist(p)) {
+			p.money-=price;p.account.money=p.money;p.carrying.add(item,1);
+			notify(p.peer_id,"The sale could not be saved. It is still in your bag.");return;
+		}
+		send_inventory(p);
+		notify(p.peer_id, "You sell " + items.display_of(item) + " for " + price
+			+ ". You have " + p.money + ".", "ui/invposchange");
+		log("TRADE " + p.name + " sold " + item + " for " + price);
+	}
+
+	/* Work.
+	 *
+	 * One key does the whole contract: with no job it asks the nearest person
+	 * for one and takes it; with a job and the goods in the bag it hands them
+	 * in and collects; with a job and not enough goods it says how far along
+	 * you are. The state lives on the server and persists with the account.
+	 */
+	private void do_job(connected_player@ p) {
+		npc@ who = nearest_person(p);
+		if (@who == null) return;
+
+		if (p.job_npc.empty()) {
+			if (@who.job == null) {
+				notify(p.peer_id, who.display_name + " has no work for you.");
+				return;
+			}
+			p.job_npc = who.id;
+			p.job_resource = who.job.resource;
+			p.job_count = who.job.count;
+			p.job_pay = who.job.pay;
+			json_object o;
+			o.set("action", ACT_SPOKE);
+			o.set("who", who.display_name);
+			o.set("text", who.job.pitch + " Bring me " + p.job_count + " "
+				+ p.job_resource + " and I will pay " + p.job_pay + ".");
+			send_to(p.peer_id, o.stringify(), CH_EVENT);
+			log("JOB " + p.name + " took " + p.job_resource + " x" + p.job_count + " from " + who.id);
+			return;
+		}
+
+		if (who.id != p.job_npc) {
+			npc@ boss = npcs.by_id(p.job_npc);
+			notify(p.peer_id, "You already have work for "
+				+ (@boss == null ? p.job_npc : boss.display_name) + ".");
+			return;
+		}
+		int have = p.carrying.count_of(p.job_resource);
+		if (have < p.job_count) {
+			notify(p.peer_id, "You have " + have + " of the " + p.job_count + " "
+				+ p.job_resource + " " + who.display_name + " asked for.");
+			return;
+		}
+		p.carrying.take(p.job_resource, p.job_count);
+		p.money += p.job_pay;
+		int paid = p.job_pay;
+		log("JOB " + p.name + " completed " + p.job_resource + " x" + p.job_count + " for " + paid);
+		p.job_npc = ""; p.job_resource = ""; p.job_count = 0; p.job_pay = 0;
+		notify(p.peer_id, who.display_name + " takes them and pays you " + paid
+			+ ". You have " + p.money + ".", "ui/invposchange");
+		send_inventory(p);
+	}
+
+}

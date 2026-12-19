@@ -1,0 +1,103 @@
+/* F6 landmarks are account-local notes about in-game coordinates. Getting
+ * directions does not change the player's position or ordinary tracking. */
+const uint LANDMARK_LIMIT=24;
+class saved_landmark { string name;int x,y,z; }
+string trim_landmark(const string&in raw) {
+    uint from=0,end=raw.length();
+    while(from<end and (raw.substr(from,1)==" " or raw.substr(from,1)=="\t"))from++;
+    while(end>from and (raw.substr(end-1,1)==" " or raw.substr(end-1,1)=="\t"))end--;
+    return raw.substr(from,end-from);
+}
+bool valid_landmark_name(const string&in text) {
+    if(text.empty() or text.length()>160)return false;
+    uint count=0,at=0;
+    while(at<text.length()) {
+        uint first=character_to_ascii(text.substr(at++,1))&255;uint length=0,value=first;
+        if(first>=0xc2 and first<=0xdf){length=1;value=first&31;}
+        else if(first>=0xe0 and first<=0xef){length=2;value=first&15;}
+        else if(first>=0xf0 and first<=0xf4){length=3;value=first&7;}
+        else if(first>=0x80)return false;
+        for(uint i=0;i<length;i++) {
+            if(at>=text.length())return false;
+            uint c=character_to_ascii(text.substr(at++,1))&255;if(c<0x80 or c>0xbf)return false;value=(value<<6)|(c&63);
+        }
+        if((length==2 and value<0x800) or (length==3 and value<0x10000) or value>0x10ffff
+            or (value>=0xd800 and value<=0xdfff) or value<32 or (value>=0x7f and value<=0x9f))return false;
+        count++;if(count>40)return false;
+    }
+    return true;
+}
+
+mixin class gs_landmarks {
+    private int landmark_index(const saved_landmark@[]&in rows,const string&in name) {
+        string key=name.lower();for(uint i=0;i<rows.length();i++)if(rows[i].name.lower()==key)return int(i);
+        return -1;
+    }
+    private string save_landmark_record(connected_player@ p) {
+        string result;
+        for(uint i=0;i<p.landmarks.length();i++) {
+            saved_landmark@ row=p.landmarks[i];if(i>0)result+=";";
+            result+=string_base64_encode(row.name)+","+row.x+","+row.y+","+row.z;
+        }
+        return result;
+    }
+    private bool restore_landmarks(connected_player@ p,const string&in raw) {
+        p.landmarks.resize(0);if(raw.empty())return true;
+        if(raw.length()>8000)return false;
+        try {
+            saved_landmark@[] next;string[]@ rows=raw.split(";");if(rows.length()>LANDMARK_LIMIT)return false;
+            for(uint i=0;i<rows.length();i++) {
+                string[]@ fields=rows[i].split(",");saved_landmark row;
+                if(fields.length()!=4 or !bounded_build_integer(fields[1],row.x) or !bounded_build_integer(fields[2],row.y)
+                    or !bounded_build_integer(fields[3],row.z))return false;
+                row.name=string_base64_decode(fields[0]);
+                if(!valid_landmark_name(row.name) or landmark_index(next,row.name)>=0)return false;
+                next.insert_last(@row);
+            }
+            p.landmarks=next;return true;
+        } catch { return false; }
+    }
+    private void list_landmarks(connected_player@ p) {
+        string[] names;
+        for(uint i=0;i<p.landmarks.length();i++) {
+            string name=p.landmarks[i].name;uint at=0;
+            while(at<names.length() and names[at].lower()<name.lower())at++;
+            names.insert_at(at,name);
+        }
+        string lines;
+        for(uint i=0;i<names.length();i++) { if(i>0)lines+=",";lines+=string_base64_encode(names[i]); }
+        json_object j;j.set("action",ACT_LANDMARK_LIST);j.set("names",lines);
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private void do_landmark(connected_player@ p,json_object@ j) {
+        if(p.landmarks_unreadable){notify(p.peer_id,"Your saved landmarks could not be read. Ask the host for help.");return;}
+        string op=field_string(j,"op");
+        if(op=="list"){list_landmarks(p);return;}
+        if(op!="save" and op!="guide" and op!="remove")return;
+        string name=trim_landmark(field_string(j,"name"));
+        if(!valid_landmark_name(name)){notify(p.peer_id,"Use a landmark name between 1 and 40 characters.");return;}
+        int index=landmark_index(p.landmarks,name);
+        if(op=="save") {
+            if(index>=0){notify(p.peer_id,"A landmark with that name already exists. Choose another name or remove the old one first.");return;}
+            if(p.landmarks.length()>=LANDMARK_LIMIT){notify(p.peer_id,"You can save up to "+LANDMARK_LIMIT+" landmarks. Remove one first.");return;}
+            if(p.airborne or (@p.ride!=null and p.ride.speed>0.15) or !w.passable(p.x,p.y,p.z)) {
+                notify(p.peer_id,"Stop on clear ground before saving this location.");return;
+            }
+            saved_landmark row;row.name=name;row.x=p.x;row.y=p.y;row.z=p.z;
+            string before=p.account.landmark_data;p.landmarks.insert_last(@row);
+            if(!persist(p)){p.landmarks.remove_last();p.account.landmark_data=before;notify(p.peer_id,"That landmark could not be saved. Try again.");return;}
+            notify(p.peer_id,"Saved landmark: "+name+".");return;
+        }
+        if(index<0){notify(p.peer_id,"You have no landmark by that name.");return;}
+        saved_landmark@ row=p.landmarks[uint(index)];
+        if(op=="remove") {
+            string before=p.account.landmark_data;p.landmarks.remove_at(uint(index));
+            if(!persist(p)){p.landmarks.insert_at(uint(index),row);p.account.landmark_data=before;notify(p.peer_id,"That landmark could not be removed. Try again.");return;}
+            notify(p.peer_id,"Removed landmark: "+row.name+".");return;
+        }
+        if(!w.inside_bounds(row.x,row.y,row.z)){notify(p.peer_id,row.name+" is outside the current map.");return;}
+        json_object reply;reply.set("action",ACT_LANDMARK_GUIDE);reply.set("name",row.name);
+        reply.set("dx",row.x-p.x);reply.set("dy",row.y-p.y);reply.set("dz",row.z-p.z);reply.set("facing",p.facing);
+        send_to(p.peer_id,reply.stringify(),CH_EVENT);
+    }
+}

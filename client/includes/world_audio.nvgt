@@ -1,0 +1,392 @@
+/* world_audio.nvgt - every sound the client makes, through one pool.
+ *
+ * Built on NVGT's bundled sound_pool.nvgt, as the project asked from the
+ * start. The pool owns the slots, simulates the listener -- so it rotates the
+ * sound field by the player's heading, which a bare sound_play never did --
+ * positions each sound relative to it through the engine's 3D path (HRTF
+ * applies, when the player has it on), and cleans up finished one-shots.
+ *
+ * Call sites name a logical sound and a place; nothing else. The file, the
+ * variant, the mixer and the listener are decided here, once.
+ *
+ * THIS IS WHERE UNITS BECOME METRES, AND THE ONLY PLACE THEY DO
+ * -------------------------------------------------------------
+ * Everything else in the client holds whole 50 cm units, because that is what
+ * the world is and what crosses the wire. The audio engine works in real
+ * metres and has to: HRTF, attenuation and the pool's own distance model are
+ * all built on them, and a listener snapped to a 50 cm grid would sound
+ * stepped rather than smooth.
+ *
+ * So every public entry point here takes units and converts on the way in.
+ * Callers never convert, which is what stops the two representations mixing --
+ * a position that has been through to_metres() twice is a sound at a quarter
+ * of its real distance, and that is exactly the sort of bug that gets heard
+ * long before it gets found.
+ *
+ * The engine's own listener stays at the origin: the pool positions sounds
+ * relative to the listener it is told about, so setting the engine's as well
+ * would offset everything twice.
+ */
+
+#include "sound_pool.nvgt"
+#include "sounds.nvgt"
+#include "mixers.nvgt"
+#include "../../shared/units.nvgt"
+#include "world_filter.nvgt"
+#include "../../shared/mathutil.nvgt"
+
+/* WITH THE POOL, OR WITHOUT IT
+ *
+ * The game crashed natively after every sound was routed through the pool,
+ * and this switch existed to test the pool against a plain path. The pool
+ * was innocent: the cause was sound_default_mixer being set (see
+ * mixers.nvgt), which the pooled path tripped and the plain path did not.
+ * The switch stays: two paths through the same calls is a cheap diagnostic
+ * to keep. Off, one-shots go straight to sound_play, loops to plain sound
+ * objects, and the engine's own listener is moved and turned.
+ */
+/* Breadcrumbs for a crash no script can catch.
+ *
+ * A native fault takes the process with it and leaves nothing. This keeps
+ * the last forty things the client did -- every sound started, every notice
+ * -- and writes them to trace.txt beside the game once a second, so after
+ * the next crash the file says what was happening. Cheap: a few lines a
+ * second, and only ever the last forty.
+ */
+class breadcrumbs {
+	private string[] lines;
+	private uint64 last_flush = 0;
+	void note(const string&in what) {
+		lines.insert_last(what);
+		if (lines.length() > 40) lines.remove_at(0);
+	}
+	void flush(uint64 tick) {
+		if (tick - last_flush < 60) return;
+		last_flush = tick;
+		file f;
+		if (!f.open("trace.txt", "wb")) return;
+		for (uint i = 0; i < lines.length(); i++) f.write(lines[i] + ascii_to_character(10));
+		f.close();
+	}
+}
+breadcrumbs trace;
+
+/* WHAT A WALL DOES TO A SOUND
+ * ---------------------------
+ * The server says how buried a sound is, 0 to 1 (world.nvgt's mass-law march).
+ * This turns that into what it should sound like, which is the client's half
+ * of the job -- the server has no idea what a filter is.
+ *
+ * Two things happen at once, and both are the mass law: transmission loss
+ * rises about 6 dB per doubling of frequency, so a wall takes the top off
+ * before it takes the level off. The cutoff falls a long way and the volume
+ * falls a little, because a muffled sound that was merely quiet would be
+ * indistinguishable from a distant one -- and telling "behind that wall" from
+ * "far away" is the whole point.
+ *
+ * The filter goes on the individual sound rather than on a mixer, because two
+ * things at the same moment can be buried differently: the footsteps next door
+ * and the fire in this room are not the same problem.
+ */
+const double OCCLUSION_OPEN_HZ = 22000.0;   // nothing in the way
+const double OCCLUSION_BURIED_HZ = 300.0;   // a wall you would have to shout through
+const double OCCLUSION_MAX_QUIETER = -9.0;  // dB taken off when fully buried
+const uint OCCLUSION_ORDER = 2;             // filter steepness; 2 is a gentle slope
+
+class world_audio {
+	sound_pool pool;
+	bool use_pool = true;
+	private sound_library@ library;
+	private double lx = 0.0, ly = 0.0, lz = 0.0, heading = 0.0;
+	// Loops on the no-pool path, by slot. Slots are never reused within a
+	// session, so a stale index cannot reach a different sound.
+	private sound@[] plain_loops;
+
+	void init(sound_library@ lib, bool with_pool = true) {
+		@library = @lib;
+		use_pool = with_pool;
+		pool.max_distance = 0;   // small maps: nothing is far enough to cull
+		sound_default_engine.set_listener_world_up(0, 0.0, 0.0, 1.0);
+	}
+
+	// A toggle, never a mandate: the player's setting, applied to the pool.
+	void set_hrtf(bool on) { pool.hrtf = on; }
+
+	/* Where the player's ears are and which way they face. Every positioned
+	 * sound is relative to this, so it is updated every iteration.
+	 */
+	void listener(int x_units, int y_units, int z_units, double facing) {
+		double x = to_metres(x_units), y = to_metres(y_units), z = to_metres(z_units);
+		lx = x; ly = y; lz = z; heading = facing;
+		if (use_pool) {
+			pool.update_listener_3d(float(x), float(y), float(z), facing);
+			return;
+		}
+		sound_set_listener_position(float(x), float(y), float(z));
+		double rad = to_radians(facing);
+		sound_default_engine.set_listener_direction(0, float(sin(rad)), float(cos(rad)), 0.0);
+	}
+
+	// A loop on the no-pool path: a sound object of our own in a new slot.
+	private int plain_loop(const string&in path, const string&in logical, double x, double y, double z,
+	                       bool positioned, double volume, double pitch) {
+		sound@ s = sound();
+		s.set_mixer(mixers.route(logical));
+		if (!s.load(path)) return -1;
+		s.volume = float(volume);
+		s.pitch = float(pitch);
+		s.spatialization_enabled=positioned;
+		if (positioned) s.set_position_3d(float(x), float(y), float(z));
+		s.play_looped();
+		plain_loops.insert_last(@s);
+		return int(plain_loops.length()) - 1;
+	}
+
+	bool has(const string&in logical) { return @library != null and library.has(logical); }
+
+	/* Per-thing sounds fall back to the generic one.
+	 *
+	 * The server names "items/get/pan" without knowing what was recorded; if
+	 * no such set exists the generic pick-up plays instead of silence, which
+	 * on a key that did something is the worst outcome.
+	 */
+	string with_fallback(const string&in logical) {
+		if (logical.empty() or has(logical)) return logical;
+		if (logical.starts_with("items/get/")) return "items/get";
+		if (logical.starts_with("items/draw/")) return "items/draw";
+		// A wall named door1 bumps like a door: the material without its number.
+		if (logical.starts_with("walls/")) {
+			string bare = logical;
+			while (bare.length() > 6 and bare[bare.length() - 1] >= "0" and bare[bare.length() - 1] <= "9")
+				bare = bare.substr(0, bare.length() - 1);
+			if (bare != logical and has(bare)) return bare;
+		}
+		if (logical.starts_with("tiles/") and logical.ends_with("/fall")) return "player/land";
+		return logical;
+	}
+
+	private string path_of(const string&in logical) {
+		if (@library == null) return "";
+		return library.resolve(with_fallback(logical));
+	}
+
+	/* Muffle one playing sound, by how much wall is in the way.
+	 *
+	 * The pool owns its sounds but does not hide them: `items[slot].handle` is
+	 * the real `sound`, and a `sound` has an effects chain of its own, so the
+	 * filter lands on exactly this source and nothing else.
+	 */
+	void muffle(int slot, double blockage) {
+		if (slot < 0 or blockage <= 0.0 or !use_pool) return;
+		if (blockage > 1.0) blockage = 1.0;
+		if (slot >= int(pool.items.length())) return;
+		sound@ s = pool.items[slot].handle;
+		if (@s == null or !s.active) return;
+		// Falls fast at first: the difference between clear and a little
+		// blocked is the one worth hearing, and past a certain thickness
+		// everything sounds equally buried anyway.
+		double cutoff = OCCLUSION_OPEN_HZ
+			+ (OCCLUSION_BURIED_HZ - OCCLUSION_OPEN_HZ) * sqrt(blockage);
+		s.effects_chain.add_node(audio_low_pass_filter(cutoff, OCCLUSION_ORDER));
+		s.volume = float(s.volume + OCCLUSION_MAX_QUIETER * blockage);
+	}
+
+	// Adjust a caller-owned filter on an existing loop instead of restarting it.
+	audio_low_pass_filter@ set_loop_blockage(int slot,double volume,double amount,audio_low_pass_filter@ node) {
+		if(slot<0)return null;
+		if(amount<0.0)amount=0.0;if(amount>1.0)amount=1.0;
+		set_loop(slot,volume+OCCLUSION_MAX_QUIETER*amount);
+		sound@ s=use_pool?(slot<int(pool.items.length())?pool.items[slot].handle:null):plain(slot);
+		if(@s==null or !s.active)return null;
+		if(amount<=0.001){if(@node!=null)s.effects_chain.remove_node(node);return null;}
+		double cutoff=OCCLUSION_OPEN_HZ+(OCCLUSION_BURIED_HZ-OCCLUSION_OPEN_HZ)*sqrt(amount);
+		if(@node==null){@node=audio_low_pass_filter(cutoff,OCCLUSION_ORDER);s.effects_chain.add_node(node);}
+		else node.cutoff_frequency=cutoff;
+		return node;
+	}
+
+	// A sound somewhere in the world. Returns the slot, or -1 if nothing played.
+	int play_at(const string&in logical, int x_units, int y_units, int z_units,
+	            double volume = 0.0, double pitch = 100.0, double blockage = 0.0) {
+		return play_at_rendered(logical, to_metres(x_units), to_metres(y_units),
+		                        to_metres(z_units), volume, pitch, blockage);
+	}
+
+	/* The same, for a position that is already in metres.
+	 *
+	 * Only one thing produces those: a remote body's interpolated rendering
+	 * position, which is deliberately fractional so that somebody walking past
+	 * does not jump between the discrete places they are reported at.
+	 *
+	 * Named apart from play_at rather than overloaded on the argument type,
+	 * because the two differ by a factor of two and nothing else. An overload
+	 * would have let a metres value bind to the units parameter in silence --
+	 * which is exactly what happened when play_at first took units, and what it
+	 * sounded like was every other player standing half as far away as they
+	 * really were.
+	 */
+	int play_at_rendered(const string&in logical, double x, double y, double z,
+	                     double volume = 0.0, double pitch = 100.0,
+	                     double blockage = 0.0) {
+		string path = path_of(logical);
+		if (path.empty()) return -1;
+		trace.note("play " + logical + " at " + x + "," + y + "," + z + (use_pool ? " (pool)" : ""));
+		if (!use_pool) {
+			// Without the pool there is no per-sound handle to filter, so a
+			// buried sound is only quieter. The pool is the default; this path
+			// exists to diagnose it.
+			sound_play(path, vector(float(x), float(y), float(z)),
+			           float(volume + OCCLUSION_MAX_QUIETER * blockage), 0.0,
+			           float(pitch), mixers.route(logical));
+			return -1;
+		}
+		int slot = pool.play_extended_3d(path, float(lx), float(ly), float(lz),
+			float(x), float(y), float(z), heading, 0, 0, 0, 0, 0, 0,
+			false, 0, 0, float(volume), float(pitch), false, mixers.route(logical));
+		muffle(slot, blockage);
+		return slot;
+	}
+
+	/* A door's sound, from its material.
+	 *
+	 * A door named door1 opens with dooropen1 and closes with doorclose1; a
+	 * door named heavy, with no such pair, plays heavy either way. Exact
+	 * names, like the walls: the map picks the sound, not chance.
+	 */
+	string door_sound(const string&in material, bool opened) {
+		string digits;
+		string stem = material;
+		while (stem.length() > 0 and stem[stem.length() - 1] >= "0" and stem[stem.length() - 1] <= "9") {
+			digits = stem.substr(stem.length() - 1) + digits;
+			stem = stem.substr(0, stem.length() - 1);
+		}
+		string paired = "doors/" + stem + (opened ? "open" : "close") + digits;
+		if (has(paired)) return paired;
+		if (has("doors/" + material)) return "doors/" + material;
+		return "doors/" + stem;
+	}
+
+	int play_here(const string&in logical, double volume = 0.0) {
+		return play_own(logical, volume);
+	}
+
+	/* A sound of your own body -- a jump, a grunt. Not positioned: it is you,
+	 * not a thing in the world. Other people's bodies are heard in 3D, at
+	 * them; see play_at.
+	 */
+	int play_own(const string&in logical, double volume = 0.0) { return play_ui(logical, volume); }
+
+	// Interface sounds: no position, optionally panned and pitched.
+	int play_ui(const string&in logical, double volume = 0.0, double pan = 0.0, double pitch = 100.0) {
+		string path = path_of(logical);
+		if (path.empty()) return -1;
+		trace.note("ui " + logical + (use_pool ? " (pool)" : ""));
+		if (!use_pool) {
+			play_plain_ui(path, logical, volume, pan, pitch);
+			return -1;
+		}
+		return pool.play_stationary_extended(path, false, 0, float(pan), float(volume),
+			float(pitch), false, mixers.route(logical));
+	}
+
+	// Omitting the position is intentional: a source placed at the listener's
+	// current coordinates would remain behind after the next step.
+	sound@ play_plain_ui(const string&in path, const string&in logical,
+	                     double volume, double pan, double pitch) {
+		return sound_play(path, volume = float(volume), pan = float(pan),
+		                  pitch = float(pitch), mix = mixers.route(logical));
+	}
+
+	/* A loop at a point, or filling a box.
+	 *
+	 * The ranges are how far the sound extends from its centre on each side,
+	 * in whole metres. Inside the box it is around you; outside, it is heard
+	 * from the nearest edge, which is how a room's tone reaches the doorway.
+	 */
+	int loop_at(const string&in logical, int x_units, int y_units, int z_units,
+	            double volume = 0.0,
+	            int left = 0, int right = 0, int back = 0, int forward = 0,
+	            int below = 0, int above = 0) {
+		double x = to_metres(x_units), y = to_metres(y_units), z = to_metres(z_units);
+		/* The ranges arrive in units too, and the pool wants whole metres.
+		 * Rounded up rather than down: a box that loses half a metre off each
+		 * side has a seam of silence around it, and a box half a metre too big
+		 * has none.
+		 */
+		left = (left + 1) / 2; right = (right + 1) / 2;
+		back = (back + 1) / 2; forward = (forward + 1) / 2;
+		below = (below + 1) / 2; above = (above + 1) / 2;
+		string path = path_of(logical);
+		if (path.empty()) return -1;
+		trace.note("loop " + logical + " at " + x + "," + y + "," + z);
+		// Without the pool we keep the position, but cannot represent a box.
+		if (!use_pool) return plain_loop(path,logical,x,y,z,true,volume,100.0);
+		return pool.play_extended_3d(path, float(lx), float(ly), float(lz),
+			float(x), float(y), float(z), heading, left, right, back, forward, below, above,
+			true, 0, 0, float(volume), 100, true, mixers.route(logical));
+	}
+
+	// A loop with no position: it moves with you.
+	int loop_here(const string&in logical, double volume = 0.0, double pitch = 100.0) {
+		string path = path_of(logical);
+		if (path.empty()) return -1;
+		if (!use_pool) return plain_loop(path, logical, 0, 0, 0, false, volume, pitch);
+		return pool.play_stationary_extended(path, true, 0, 0, float(volume),
+			float(pitch), true, mixers.route(logical));
+	}
+
+	private sound@ plain(int slot) {
+		if (slot < 0 or slot >= int(plain_loops.length())) return null;
+		return plain_loops[slot];
+	}
+
+	/* Move a loop that is already playing.
+	 *
+	 * The pool takes whole metres, which is all a thing you are walking
+	 * towards needs. Stopping and restarting the loop instead would click on
+	 * every update, and a beacon updates every time you ask where its thing
+	 * has got to.
+	 */
+	void move_loop(int slot, int x_units, int y_units, int z_units) {
+		if (slot < 0) return;
+		double x = to_metres(x_units), y = to_metres(y_units), z = to_metres(z_units);
+		if (use_pool) {
+			pool.update_sound_3d(slot, int(floor(x + 0.5)), int(floor(y + 0.5)),
+				int(floor(z + 0.5)));
+			return;
+		}
+		sound@ s = plain(slot);
+		if (@s != null and s.active) s.set_position_3d(float(x), float(y), float(z));
+	}
+
+	void set_loop(int slot, double volume, double pitch = 100.0) {
+		if (slot < 0) return;
+		if (use_pool) { pool.update_sound_start_values(slot, 0, float(volume), float(pitch)); return; }
+		sound@ s = plain(slot);
+		if (@s != null and s.active) { s.volume = float(volume); s.pitch = float(pitch); }
+	}
+
+	bool playing(int slot) {
+		if (slot < 0) return false;
+		if (use_pool) return pool.sound_is_active(slot);
+		sound@ s = plain(slot);
+		return @s != null and s.active;
+	}
+
+	void stop(int slot) {
+		if (slot < 0) return;
+		trace.note("stop slot " + slot);
+		if (use_pool) { pool.destroy_sound(slot); return; }
+		sound@ s = plain(slot);
+		if (@s != null and s.active) s.close();
+	}
+
+	void stop_all() {
+		pool.destroy_all();
+		for (uint i = 0; i < plain_loops.length(); i++)
+			if (plain_loops[i].active) plain_loops[i].close();
+		plain_loops.resize(0);
+	}
+}
+
+world_audio audio;

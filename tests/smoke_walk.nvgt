@@ -1,0 +1,103 @@
+// Integration: the M1 walking loop end to end -- world, movement, footsteps,
+// bumps and announcements -- without needing a window or a listener.
+#include "fixtures.nvgt"
+#include "../shared/tick.nvgt"
+#include "../shared/mathutil.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+/* A walker, modelled the way the game actually walks.
+ *
+ * This used to integrate a speed in metres a second and fire a footstep every
+ * 0.75 m of accumulated distance. Neither half of that is what happens any
+ * more: a body moves one whole tile at a time, on a cadence, and a footstep is
+ * a step rather than a distance. Simulating the old model here would have
+ * tested something the game no longer does.
+ *
+ * One tile every WALK_STEP_TICKS is 0.5 m every 250 ms, which is 2 m/s.
+ */
+class sim {
+	int x = 2, y = 1;
+	int facing = 0;
+	uint elapsed = 0;
+	int steps = 0, bumps = 0;
+	string last;
+	string[] announced;
+	world@ w;
+
+	void walk(uint ticks) {
+		for (uint i = 0; i < ticks; i++) {
+			elapsed++;
+			if (elapsed < WALK_STEP_TICKS) continue;
+			elapsed = 0;
+			move_result r = w.try_move(x, y, 0, heading_dx(facing), heading_dy(facing));
+			// A blocked step costs the same time as a taken one, which is what
+			// makes bumping a wall sound like walking rather than buzzing.
+			if (r.blocked) { bumps++; continue; }
+			x = r.x; y = r.y;
+			steps++;
+			string here = w.describe(x, y, 0);
+			if (here != last and !here.empty()) { announced.insert_last(here); last = here; }
+		}
+	}
+}
+
+void main() {
+	world w;
+	build_starting_room(@w);
+
+	tlog("-- walking north across the room --");
+	sim s; @s.w = @w;
+	s.facing = 0;
+	s.walk(60);   // one second: four steps of one tile
+	check("four tiles in one second, which is two metres a second",
+		s.y == 5, "y=" + s.y);
+	check("and one footstep per tile", s.steps == 4, "steps=" + s.steps);
+	tlog("");
+
+	tlog("-- two seconds gives twice as many --");
+	sim s2; @s2.w = @w;
+	s2.walk(120);
+	check("eight steps in two seconds", s2.steps == 8, "steps=" + s2.steps);
+	tlog("");
+
+	tlog("-- walking into the bed bumps and stops --");
+	sim s3; @s3.w = @w;
+	s3.x = 5; s3.y = 6; s3.facing = 90;   // face east, one tile short of the bed
+	s3.walk(120);
+	check("bumped", s3.bumps > 0, "bumps=" + s3.bumps);
+	// The bed's first tile is x 6, so a body stops on x 5 and stays there
+	// however long the key is held. Exactly one tile short, every time.
+	check("stopped on the tile before it", s3.x == 5, "x=" + s3.x);
+	tlog("");
+
+	tlog("-- announcements follow the player, and only on change --");
+	sim s4; @s4.w = @w;
+	s4.x = 2; s4.y = 1; s4.facing = 45;   // walk diagonally toward the bed
+	s4.walk(180);
+	check("announced at least twice", s4.announced.length() >= 2, "" + s4.announced.length());
+	bool repeats = false;
+	for (uint i = 1; i < s4.announced.length(); i++)
+		if (s4.announced[i] == s4.announced[i-1]) repeats = true;
+	check("never announced the same place twice running", !repeats);
+	string joined = "";
+	for (uint i = 0; i < s4.announced.length(); i++) joined += (i > 0 ? " then " : "") + s4.announced[i];
+	tlog("         heard: " + joined);
+	tlog("");
+
+	tlog("-- turning is 45 degree steps and wraps cleanly --");
+	double f = 0.0;
+	for (uint i = 0; i < 8; i++) f = normalise_angle(f + 45.0);
+	check("eight turns returns to north", f == 0.0, "" + f);
+	f = normalise_angle(0.0 - 45.0);
+	check("turning left from north gives 315", f == 315.0, "" + f);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

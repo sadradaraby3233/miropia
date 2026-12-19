@@ -1,0 +1,217 @@
+// M6's done-condition -- work a shift, get paid -- and M7's: burn something
+// by leaving it on too long, and hear it happening first.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37511;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+// Cooking is ticks over heat, so waits are in ticks (see smoke_ride).
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle) >= 0) return true;
+	return false;
+}
+/* Put n of an item into the bag by laying it down in reach, picking it up
+ * and stowing it.
+ *
+ * drop_in_front rather than a drop on the player's own feet: a thing is taken
+ * from the tile one step ahead now, so a thing underneath you is not something
+ * you can pick up.
+ */
+void stock(session@ a, const string&in item, int n) {
+	for (int i = 0; i < n; i++) {
+		srv.drop_in_front("worker", item);
+		a.pick_up(0); pump(a, 12);
+		a.use_hand(0, ""); pump(a, 12);
+	}
+}
+
+void main() {
+	tlog("== THE DATA ==");
+	npc_registry reg;
+	string[] problems;
+	load_npcs(@reg, "../server/npcs/", problems);
+	check("npcs load cleanly", problems.length() == 0, problems.length() > 0 ? problems[0] : "");
+	npc@ mara = reg.by_id("mara");
+	check("Mara offers a job", @mara.job != null);
+	check("for dirt", mara.job.resource == "dirt", mara.job.resource);
+	item_catalogue cat;
+	item_details det;
+	string[] ip;
+	load_item_files(@cat, @det, "../server/items/", ip);
+	check("items load cleanly", ip.length() == 0, ip.length() > 0 ? ip[0] : "");
+	// How a thing cooks is a property of the thing, so it comes off the egg's
+	// own file rather than a separate recipe list.
+	// Named rather than counted: every item that cooks adds one, so a count
+	// here would have to be edited every time anything new goes over heat.
+	check("a recipe was read", @cat.recipe_for_raw("egg") != null, "" + cat.recipe_count);
+	check("and water boils", @cat.recipe_for_raw("water") != null);
+	check("an egg cooks into a fried egg", cat.recipe_for_raw("egg").cooked == "fried_egg");
+	check("and a fried egg burns", cat.recipe_for_cooked("fried_egg").burnt == "burnt_egg");
+	tlog("");
+
+	string acct = "../server/players/worker.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "worker", "Hunter2!x", "w@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	int purse = a.money;
+	tlog("");
+
+	tlog("== A JOB ==");
+	npc@ boss = srv.npcs.by_id("mara");
+	boss.schedule.resize(0);
+	boss.x = a.x; boss.y = a.y;
+	a.notices.resize(0);
+	a.work();
+	pump(@a);
+	check("she offers the work", any_notice(@a, "bring me"), last_notice(@a));
+	check("with the count and the pay", any_notice(@a, "5 dirt") and any_notice(@a, "20"), last_notice(@a));
+	tlog("");
+
+	tlog("-- handing in early --");
+	boss.x = a.x; boss.y = a.y;
+	a.notices.resize(0);
+	a.work();
+	pump(@a);
+	check("told how far along you are", any_notice(@a, "0 of the 5"), last_notice(@a));
+	tlog("");
+
+	tlog("-- somebody else will not take it --");
+	npc@ other = srv.npcs.by_id("tomas");
+	boss.x = 100; boss.y = 100;
+	other.x = a.x; other.y = a.y;
+	a.notices.resize(0);
+	a.work();
+	pump(@a);
+	check("you already have work for Mara", any_notice(@a, "already have work"), last_notice(@a));
+	other.x = 200; other.y = 200;
+	tlog("");
+
+	tlog("-- get paid --");
+	srv.teleport("worker",24,20,90,0);pump(@a,8); // a clear tile away from the spawn book
+	stock(@a, "dirt", 5);
+	a.ask_inventory(); pump(@a, 20);
+	check("five dirt in the bag", a.carrying.find("dirt,5") >= 0, a.carrying);
+	boss.x = a.x; boss.y = a.y;
+	a.notices.resize(0);
+	a.work();
+	pump(@a);
+	check("paid", any_notice(@a, "pays you 20"), last_notice(@a));
+	check("the money arrived", a.money == purse + 20, purse + " -> " + a.money);
+	check("the dirt is gone", a.carrying.find("dirt") < 0, a.carrying);
+	tlog("");
+
+	tlog("-- the job persists across a sign out --");
+	boss.x = a.x; boss.y = a.y;
+	a.work(); pump(@a);                    // take another
+	a.leave();
+	for (uint i = 0; i < 60; i++) { srv.poll(); wait(5); }
+	session back;
+	back.sign_in("127.0.0.1", PORT, "worker", "Hunter2!x");
+	for (uint i = 0; i < 300 and !back.in_world; i++) { srv.poll(); back.poll(); wait(5); }
+	boss.x = back.x; boss.y = back.y;
+	back.notices.resize(0);
+	back.work();
+	pump(@back);
+	check("still on the job after signing back in", any_notice(@back, "of the 5"),
+		last_notice(@back));
+	tlog("");
+
+	tlog("== COOKING ==");
+	// A pan in the left hand, an egg in the right, the egg into the pan.
+	// Both go to the bag when picked up, so both are taken out into hands.
+	srv.drop_in_front("worker", "pan");
+	back.pick_up(0); pump(@back, 12);
+	back.use_hand(0, "pan"); pump(@back, 12);
+	srv.drop_in_front("worker", "egg");
+	back.pick_up(1); pump(@back, 12);
+	back.use_hand(1, "egg"); pump(@back, 12);
+	// T puts what is in one hand into the container in the other.
+	back.interact(); pump(@back, 12);
+	check("egg in the pan", back.right_hand.empty() and back.left_hand == "pan",
+		"[" + back.left_hand + "] [" + back.right_hand + "]");
+	tlog("");
+
+	tlog("-- nothing happens off the heat --");
+	back.notices.resize(0);
+	pump_ticks(@back, 40);
+	check("silent away from the stove", !any_notice(@back, "cook"), last_notice(@back));
+	tlog("");
+
+	tlog("-- at the stove, it starts --");
+	// Stand in the authored heat zone, at (13,15) in whole world tiles.
+	// Clear first: the notice arrives during the teleport's own pump, and a
+	// first version of this test wiped it before looking.
+	back.notices.resize(0);
+	connected_player_teleport(back, 13, 15);
+	pump_ticks(@back, 10);
+	check("you hear it start to cook", any_notice(@back, "starts to cook"), last_notice(@back));
+	tlog("");
+
+	tlog("-- and finishes --");
+	back.notices.resize(0);
+	pump_ticks(@back, 330);                 // past the 300 to cook, short of the 300 more to burn
+	check("it is done", any_notice(@back, "is done"), last_notice(@back));
+	// The warning that it is now overcooking follows on the very next tick,
+	// so it is checked in this same window rather than after a clear.
+	check("and warned that it is now catching", any_notice(@back, "starting to catch"),
+		last_notice(@back));
+	back.take_out(1, ""); pump(@back, 12);
+	// Spoken, so "fried egg" rather than the id it is stored under.
+	check("the pan now holds a fried egg", any_notice(@back, "fried egg"), last_notice(@back));
+	tlog("");
+
+	tlog("-- leave it on and it burns --");
+	back.notices.resize(0);
+	pump_ticks(@back, 330);
+	check("it burnt", any_notice(@back, "burnt"), last_notice(@back));
+	tlog("");
+
+	tlog("-- taking the pan off the heat pauses it --");
+	back.take_out(1,"burnt_egg");pump(@back,12);
+	back.use_hand(1,"");pump(@back,12);
+	srv.drop_in_front("worker", "egg");
+	back.pick_up(1); pump(@back, 12);
+	back.use_hand(1, "egg"); pump(@back, 12);
+	back.notices.resize(0);
+	back.interact(); pump(@back, 12);
+	pump_ticks(@back, 10);
+	check("a new egg really started to cook before moving off the heat",any_notice(@back,"starts to cook"),last_notice(@back));
+	connected_player_teleport(back, 4, 2);       // off the stove
+	back.notices.resize(0);
+	pump_ticks(@back, 400);
+	check("no progress off the heat", !any_notice(@back, "is done"), last_notice(@back));
+	tlog("");
+
+	back.leave(); srv.shutdown();
+	if(file_exists(acct))file_delete(acct);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}
+
+// Test-only: move the server's copy of a player, since walking to the stove
+// is not what is under test here.
+void connected_player_teleport(session@ s, int x, int y) {
+	srv.teleport(s.display_name, x, y);
+	pump(s, 6);
+}

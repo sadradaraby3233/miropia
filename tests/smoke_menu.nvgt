@@ -1,0 +1,68 @@
+// Regression: a menu must announce its first item on open, and pressing up
+// straight away must reach the last item.
+#include "../client/includes/ow_menu.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void build(ow_menu@ ui) {
+	ui.reset("openworld");
+	ui.add("Sign in", "signin");
+	ui.add("Create account", "create");
+	ui.add("Options", "options");
+	ui.add("Exit", "exit");
+}
+
+void main() {
+	show_window("menu regression");
+	config.open();
+
+	ow_menu ui;
+	build(@ui);
+
+	tlog("-- the first item is focused as the menu opens --");
+	check("something is focused, not -1", ui.m.focused_item >= 0, "" + ui.m.focused_item);
+	check("it is the first item", ui.m.focused_item == 0, "" + ui.m.focused_item);
+	check("which is the one we added first", ui.m.get_item_text(0) == "Sign in",
+		ui.m.get_item_text(0));
+	tlog("");
+
+	tlog("-- and it survives the intro --");
+	ui.m.intro();
+	check("still focused after intro", ui.m.focused_item == 0, "" + ui.m.focused_item);
+	tlog("");
+
+	tlog("-- being focused is what lets up reach the last item --");
+	// The wrap handler only fires at a boundary, and position -1 is not a
+	// boundary, so this is the precondition the bug removed.
+	check("focused at the top boundary", ui.m.focused_item == 0);
+	check("wrap is on by default", config.menu_wrap);
+	check("there is a last item to wrap to", ui.m.item_count == 4, "" + ui.m.item_count);
+	ui.m.focused_item = ui.m.item_count - 1;
+	check("the last item is Exit", ui.m.get_item_text(ui.m.focused_item) == "Exit",
+		ui.m.get_item_text(ui.m.focused_item));
+	tlog("");
+
+	tlog("-- rebuilding a menu re-focuses the first item --");
+	// The main menu is rebuilt every time it is shown, so this must hold each
+	// time and not only on the first open.
+	build(@ui);
+	check("focused again after rebuild", ui.m.focused_item == 0, "" + ui.m.focused_item);
+	tlog("");
+
+	tlog("-- settings are still honoured --");
+	config.menu_wrap = false;
+	ui.apply_settings();
+	check("wrap off is respected", !ui.m.wrap);
+	config.menu_wrap = true;
+	ui.apply_settings();
+	check("wrap on is respected", ui.m.wrap);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

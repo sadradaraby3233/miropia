@@ -1,0 +1,51 @@
+/* Ticket content uses a dedicated dialog, not the private-message/chat log. */
+bool help_desk_busy=false;
+
+void show_private_ticket_message() {
+    string text=link.ticket_text;
+    int id=link.ticket_text_id,page=link.ticket_text_page;
+    link.ticket_text_ready=false; link.ticket_text="";
+    help_desk_busy=true;
+    dlg(text,"",false);
+    help_desk_busy=false;
+    if (link.in_world and link.control_on("F11","tickets")) link.help_desk("read",id,0,page);
+}
+void help_desk_compose(int id,int revision) {
+    string subject;
+    bool accepted;
+    if (id==0) {
+        subject=ask_text_checked("Help Desk","Ticket subject.","",90,accepted);
+        if (!accepted or subject.empty()) return;
+    }
+    string text=ask_text_checked("Help Desk",id==0?"Message for staff. Do not include passwords or secrets.":"Reply to this ticket. Do not include passwords or secrets.","",600,accepted);
+    if (!accepted or text.empty()) return;
+    ui.reset(id==0?"File this ticket privately with staff?":"Send this reply to the ticket thread?");
+    ui.add("Cancel","no"); ui.add(id==0?"File ticket":"Send reply","yes");
+    if (ui.run(@clock)=="yes" and link.in_world) link.help_desk(id==0?"create":"reply",id,revision,0,subject,text);
+}
+void help_desk_rank() {
+    string name=ask_text("Staff role","Exact player account name.","",36);
+    if (name.empty()) return;
+    ui.reset("New rank for "+name);
+    ui.add("Player","normal");ui.add("Wayfinder","wayfinder");ui.add("Worldwright","worldwright");ui.add("Developer","developer");
+    string rank=ui.run(@clock);
+    if (rank.empty()) return;
+    ui.reset("Set "+name+" to "+rank+"?");
+    ui.add("Cancel","no");ui.add("Change rank","yes");
+    if (ui.run(@clock)=="yes" and link.in_world) link.help_desk("set_rank",0,0,0,"","",name,rank);
+}
+bool handle_help_desk_choice(const string&in choice) {
+    string[]@ op=choice.split(":"); if (op.length()==0) return false;
+    int id=op.length()>1?parse_int(op[1]):0, revision=op.length()>2?parse_int(op[2]):0;
+    if (op[0]!="new_form" and op[0]!="reply_form" and op[0]!="close" and op[0]!="rank_form") return false;
+    help_desk_busy=true;
+    if (op[0]=="new_form") help_desk_compose(0,0);
+    else if (op[0]=="reply_form" and id>0) help_desk_compose(id,revision);
+    else if (op[0]=="rank_form") help_desk_rank();
+    else if (op[0]=="close" and id>0) {
+        ui.reset("Close this ticket?"); ui.add("Keep open","no"); ui.add("Close","yes");
+        if (ui.run(@clock)=="yes" and link.in_world) link.help_desk("close",id,revision);
+    }
+    help_desk_busy=false;
+    return true;
+}

@@ -1,0 +1,124 @@
+/* F1 player settings and the shared delivery path for form messages, /pm,
+ * and /r. Account preferences persist; muted message bodies stay only in
+ * memory until delivered, discarded by a block, or the recipient signs out. */
+const uint SOCIAL_LIMIT=128, HELD_PM_LIMIT=100;
+class held_private_message { string from_id,from_display,text; }
+class social_preferences { string[] muted,blocked;int revision; }
+
+mixin class gs_social {
+    private bool read_social_ids(const string&in text,string[]&out target) {
+        target.resize(0);if(text.empty())return true;
+        string[]@ list=text.split(",");if(list.length()>SOCIAL_LIMIT)return false;
+        for(uint i=0;i<list.length();i++) {
+            string id=list[i];if(!playername_valid(id) or id!=playername_normalise(id) or target.find(id)>=0)return false;
+            target.insert_last(id);
+        }
+        return true;
+    }
+    private social_preferences@ read_social(const string&in text) {
+        social_preferences state;
+        if(text.empty())return @state;
+        if(text.length()>15000)return null;
+        try {
+            json_object@ j=parse_json(string_base64_decode(text));if(@j==null)return null;
+            state.revision=field_int(j,"revision");
+            if(state.revision<0 or state.revision>=2147483647 or !read_social_ids(field_string(j,"muted"),state.muted)
+                or !read_social_ids(field_string(j,"blocked"),state.blocked))return null;
+            return @state;
+        } catch { return null; }
+    }
+    private string social_csv(const string[]&in ids) {
+        string text;for(uint i=0;i<ids.length();i++) { if(i>0)text+=",";text+=ids[i]; }return text;
+    }
+    private string write_social(social_preferences@ state) {
+        if(@state==null or state.revision==0)return "";
+        json_object j;j.set("revision",state.revision);j.set("muted",social_csv(state.muted));j.set("blocked",social_csv(state.blocked));
+        return string_base64_encode(j.stringify());
+    }
+    private void pm_packet(connected_player@ p,const string&in who,const string&in text,bool outgoing) {
+        json_object j;j.set("action",ACT_TOLD);j.set("who",who);j.set("text",text);j.set("outgoing",outgoing);
+        send_to(p.peer_id,j.stringify(),CH_EVENT);
+    }
+    private bool deliver_private_message(connected_player@ from,connected_player@ to,const string&in text) {
+        if(@to.social==null) { notify(from.peer_id,"Private message could not be delivered. Try again later.");return true; }
+        if(to.social.blocked.find(from.name)>=0) {
+            notify(from.peer_id,"You have been blocked by "+to.account.display_name+".");return true;
+        }
+        bool mute=to.social.muted.find(from.name)>=0;
+        if(mute and to.held_private.length()>=HELD_PM_LIMIT) {
+            notify(from.peer_id,"Private message could not be delivered. Try again later.");return true;
+        }
+        // The sender hears the same acknowledgement whether the recipient is
+        // listening now or has chosen silent delivery for later.
+        pm_packet(from,to.account.display_name,text,true);
+        if(mute) {
+            held_private_message pending;pending.from_id=from.name;pending.from_display=from.account.display_name;pending.text=text;
+            to.held_private.insert_last(@pending);
+        } else {
+            pm_packet(to,from.account.display_name,text,false);to.last_pm_from=from.name;
+        }
+        log("PM "+from.name+" -> "+to.name);return true;
+    }
+    private void social_list(connected_player@ p) {
+        string data;p.social_names.resize(0);p.social_labels.resize(0);
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ person=players[i];if(!person.playing or person.peer_id==p.peer_id)continue;
+            string id=person.name,display=person.account.display_name;uint at=0;
+            while(at<p.social_names.length() and p.social_labels[at].lower()<display.lower())at++;
+            p.social_names.insert_at(at,id);p.social_labels.insert_at(at,display);
+        }
+        for(uint i=0;i<p.social_names.length();i++) {
+            string id=p.social_names[i];if(i>0)data+=";";
+            data+=id+","+string_base64_encode(p.social_labels[i])+","+(p.social.muted.find(id)>=0?"1":"0")+","+(p.social.blocked.find(id)>=0?"1":"0");
+        }
+        json_object reply;reply.set("action",ACT_SOCIAL_LIST);reply.set("list",data);reply.set("revision",p.social.revision);
+        send_to(p.peer_id,reply.stringify(),CH_EVENT);
+    }
+    private void settle_held_private(connected_player@ p,const string&in id,const string&in display,bool block,bool release) {
+        uint delivered=0;
+        for(uint i=0;i<p.held_private.length();) {
+            held_private_message@ pending=p.held_private[i];
+            if(pending.from_id!=id or (!block and !release)) { i++;continue; }
+            if(!block and release) {
+                pm_packet(p,pending.from_display,pending.text,false);p.last_pm_from=pending.from_id;delivered++;
+            }
+            p.held_private.remove_at(i);
+        }
+        if(delivered>0)notify(p.peer_id,delivered+(delivered==1?" held message":" held messages")+" from "+display+" arrived.");
+    }
+    private void do_social(connected_player@ p,json_object@ j) {
+        string op=field_string(j,"op"),id=playername_normalise(field_string(j,"name"));
+        if(@p.social==null) { notify(p.peer_id,"Your private message settings could not be read. Ask the host for help.");return; }
+        if(op=="list") { social_list(p);return; }
+        if(!playername_valid(id) or id==p.name)return;
+        if(op=="message") {
+            if(!feature_on("chat")) { notify(p.peer_id,"Chat is paused in this world.");return; }
+            string text=clamp_chat(field_string(j,"text"));if(text.empty())return;
+            connected_player@ to=find_name(id);if(@to==null) { notify(p.peer_id,id+" is not online.");return; }
+            if(!may_speak(p)) { notify(p.peer_id,"Wait a moment before sending something else.");return; }
+            mark_spoke(p);deliver_private_message(p,to,text);return;
+        }
+        if(op!="save")return;
+        int index=p.social_names.find(id);if(index<0){notify(p.peer_id,"That player is not on your current list. Open F1 again.");return;}
+        if(field_string(j,"revision")!=""+p.social.revision or p.social.revision>=2147483646) {
+            notify(p.peer_id,"Your player settings changed. Open F1 again.");return;
+        }
+        string mute_field=field_string(j,"mute"),block_field=field_string(j,"block");
+        if((mute_field!="1" and mute_field!="0") or (block_field!="1" and block_field!="0"))return;
+        bool mute=mute_field=="1",block=block_field=="1";
+        social_preferences@ old=p.social;social_preferences next;
+        next.muted=old.muted;next.blocked=old.blocked;next.revision=old.revision+1;
+        int old_mute=next.muted.find(id),old_block=next.blocked.find(id);
+        if((mute and old_mute<0 and next.muted.length()>=SOCIAL_LIMIT) or (block and old_block<0 and next.blocked.length()>=SOCIAL_LIMIT)) {
+            notify(p.peer_id,"Your private message settings have no more room. Remove an old entry first.");return;
+        }
+        if(mute and old_mute<0)next.muted.insert_last(id);else if(!mute and old_mute>=0)next.muted.remove_at(uint(old_mute));
+        if(block and old_block<0)next.blocked.insert_last(id);else if(!block and old_block>=0)next.blocked.remove_at(uint(old_block));
+        string previous=p.account.social_data;@p.social=@next;
+        if(!persist(p)) { @p.social=old;p.account.social_data=previous;notify(p.peer_id,"Player settings could not be saved. Nothing changed.");return; }
+        string display=p.social_labels[uint(index)];
+        notify(p.peer_id,block?display+" is blocked. They cannot send you private messages."
+               :(mute?display+" is muted. Their private messages will wait quietly.":display+" is neither muted nor blocked."));
+        settle_held_private(p,id,display,block,!mute and old_mute>=0);
+    }
+}

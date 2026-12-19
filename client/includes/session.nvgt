@@ -1,0 +1,836 @@
+/* session.nvgt - the client's connection to the world.
+ *
+ * A real socket now, not a function call. Single player is the same code path:
+ * the client starts a server in-process and connects to it over the loopback,
+ * so there is no offline branch to drift out of step with the online one
+ * (aidocks/05 section 1).
+ *
+ * SIGN-IN NEVER SENDS A PASSWORD
+ * ------------------------------
+ * hello {name} -> challenge {nonce, salt} -> auth {proof}, where the proof is
+ * sha256(hash + nonce) and the hash is derived locally from the password and
+ * the salt. The password does not cross the wire, the stored hash does not
+ * cross the wire, and a captured proof is bound to a nonce that is never
+ * issued twice.
+ *
+ * Registration sends the salt and hash the client computed, so the server
+ * stores credentials it has never seen the plaintext of.
+ */
+
+#include "../../shared/net_protocol.nvgt"
+#include "../../shared/vehicle.nvgt"
+#include "../../shared/tick.nvgt"
+#include "../../server/includes/game_server.nvgt"
+#include "output.nvgt"
+#include "remote_player.nvgt"
+#include "session_intents.nvgt"
+
+enum session_state {
+	SESSION_OFFLINE = 0,
+	SESSION_CONNECTING,
+	SESSION_AUTHENTICATING,
+	SESSION_IN_WORLD,
+	SESSION_FAILED
+}
+
+string session_state_name(session_state s) {
+	switch (s) {
+		case SESSION_OFFLINE: return "offline";
+		case SESSION_CONNECTING: return "connecting";
+		case SESSION_AUTHENTICATING: return "signing in";
+		case SESSION_IN_WORLD: return "in world";
+		case SESSION_FAILED: return "failed";
+	}
+	return "unknown";
+}
+
+/* A placeholder for an empty field in a delimited line, and its undoing.
+ *
+ * string::split drops empty fields, so every optional field in a packed line
+ * needs one or the fields after it shift up. The same trap the account record
+ * documents.
+ */
+string dash(const string&in v) { return v.empty() ? "-" : v; }
+string undash(const string&in v) { return v == "-" ? "" : v; }
+
+class session : session_intents {
+	private session_state link_state = SESSION_OFFLINE;
+	private network net;
+	private uint64 server_peer = 0;
+
+	// Credentials held only for the length of the handshake.
+	private string pending_name;
+	private string pending_password;
+	// A stored credential: the hash for a known salt, used instead of a
+	// password when the server's challenge carries that same salt.
+	private string stored_hash;
+	private string stored_salt;
+	/* The credential that got us in, for the client to save.
+	 *
+	 * Set when a sign-in or registration succeeds, from whatever answered
+	 * the challenge -- so a first sign-in with a typed password leaves behind
+	 * exactly what the next sign-in needs, and the password can be dropped.
+	 */
+	string credential_hash;
+	string credential_salt;
+	// True when a stored credential was refused, so the caller can forget it
+	// and fall back to asking.
+	bool stored_credential_rejected = false;
+	private bool registering = false;
+	private string register_email;
+	private int reg_year = 0, reg_month = 0, reg_day = 0;
+
+	// Filled in as the world answers.
+	string motd;
+	string display_name;
+	// Whole 50 cm units, as the world is. See shared/units.nvgt.
+	int x = 0, y = 0, z = 0;
+	double facing = 0.0;
+	string surface = "carpet";
+	string place;
+	string failure;
+	remote_player@[] others;
+	json_object@[] npc_speech_events;
+	string weather_kind="clear",weather_roof,weather_season,weather_announce;
+	double weather_walk=1.0;
+	string[] landmark_names;
+	string[] social_rows;
+	bool social_fresh;
+	uint64 active_balance;
+	string[] balance_events;
+	json_object@ server_stats;
+	bool ping_pending,ping_fresh;
+	uint ping_measured_ms;
+	private int ping_request=0;
+	private timer ping_timer;
+	int social_revision;
+	bool landmarks_fresh;
+	json_object@ landmark_direction;
+	private remote_player@[] known;   // survives snapshots, so history is kept
+	uint64 sample_tick = 0;           // set by the client from its own clock
+	int online = 0;                       // whole server, not just those in earshot
+	/* Left empty rather than initialised from DEFAULT_CHANNEL.
+	 *
+	 * A global `session` is constructed during global-variable initialisation,
+	 * and AngelScript does not guarantee that a const string in another file is
+	 * ready by then -- so reading one here threw "Null pointer access" in the
+	 * constructor and the client would not start at all. Only the global path
+	 * hit it, which is why every test passed: they all declare a session as a
+	 * local, constructed long after globals are up.
+	 *
+	 * Empty means "not chosen yet"; effective_channel resolves it.
+	 */
+	string channel;
+	// Set whenever the bag list arrives, so the screen can open on the answer
+	// rather than on a guess about how long the answer takes.
+	bool carrying_fresh = false;
+	string carrying = "";        // "item,count;item,count"
+	string carrying_text = "";   // already phrased for speech by the server
+	private string[] disabled_world_keys, disabled_world_systems;
+	bool control_on(const string&in key,const string&in system="") {
+		return disabled_world_keys.find(key)<0 and disabled_world_systems.find(system)<0;
+	}
+	string left_hand = "";
+	string right_hand = "";
+	// What those are called, from the server, for speech.
+	string left_hand_name = "";
+	string right_hand_name = "";
+	int money = 0;
+	// What the two hands weigh, as the server last said. The cadence rule is
+	// in shared/movement.nvgt and both halves run it; only the number crosses,
+	// because the item catalogue never does.
+	double hands_kg = 0.0;
+	bool carrying_patient = false;
+	// The body, as last reported. Every notice carries both.
+	int health = 100;
+	bool leg_broken = false;
+	bool ribs_fractured = false;
+	double thirst = 0.0;
+	double hunger = 0.0;
+	double dirtiness = 0.0;
+	double wetness = 0.0;
+	// The last trader spoken to: what they sell, what they buy, and who.
+	string trader_name = "";
+	string trader_npc;
+	string trader_sells = "";
+	string trader_buys = "";
+	// What to say when there is nothing to trade: nobody here, or somebody who
+	// does not. Empty when there is a real offer to show.
+	string trader_text = "";
+	bool trader_fresh = false;
+	// The world as sent on join: doors with positions, their states, the
+	// ambience boxes, and the map's music. See ACT_WORLD.
+	string door_positions = "";
+	string door_states = "";
+	string ambiences = "";
+	// "logical,volume,pitch" for the map's own track, and
+	// "minx,maxx,miny,maxy,minz,maxz,logical,volume,pitch;..." for its zones.
+	string music = "";
+	string music_zones = "";
+	bool world_fresh = false;
+	/* Every fire alight, as the server last said: "id,x,y,z,state;...".
+	 * Replaced whole rather than accumulated, because it is the whole answer
+	 * each time and a diff the client keeps would drift from it.
+	 */
+	string fires = "";
+	bool fires_fresh = false;
+	// "name,open,x,y,z,material" per door event since last drained.
+	string[] door_events;
+	// "x,y,z,kind,name,sound" per camera answer since last drained.
+	string[] peeks;
+	// "name,kind,metres,x,y,z;..." from the last look, and whether it is new.
+	string looked = "";
+	bool looked_fresh = false;
+	// A menu the server built: which one, what it is called, and its items as
+	// "label|id" lines. See ACT_MENU.
+	string menu_name = "";
+	string menu_intro = "";
+	string menu_items = "";
+	bool menu_fresh = false;
+	/* What we are following, as the server last answered.
+	 * "mode,tracking,kind,x,y,z,name" -- the name last, so one with a comma
+	 * in it survives the split.
+	 */
+	string[] tracked;
+	// "kind,list" from the last trackables answer, for the menu to offer.
+	string trackables_kind = "";
+	string trackables = "";
+	bool trackables_fresh = false;
+	json_object@ forward_spire;
+	// "x,y,z,name;..." from the last nearby answer.
+	string nearby = "";
+	bool nearby_fresh = false;
+	// "ok,problem,statement" per build answer. Statement last, same reason.
+	string[] builds;
+	int build_preview_request,content_request;
+	bool content_ready;
+	string content_phase,content_title,content_first,content_second,content_number,content_token;
+	bool build_preview_ready,ticket_text_ready;
+	json_object@ workshop_form_data;
+	int ticket_text_id,ticket_text_page;
+	string ticket_text;
+	string build_preview_token,build_preview_statement,build_preview_problem;
+	// "sound,x,y,z" per thing somebody else did, since last drained.
+	string[] heard;
+
+	// Drained by the client each iteration.
+	string[] chat_lines;
+	/* Private messages, kept apart from chat_lines because they are filed in
+	 * a different buffer. "who,outgoing,text" -- the text last, so a message
+	 * containing commas survives the split.
+	 */
+	string[] private_lines;
+	string[] notices;
+	// Parallel to notices: a logical sound name, or "" for silence. Kept
+	// alongside rather than inside the string so the text stays speakable.
+	string[] notice_sounds;
+	bool blocked_this_tick = false;
+	string blocker_material;
+	int blocker_x = 0, blocker_y = 0;
+	int travelled = 0;   // units moved by the last step
+	bool landed_this_tick = false;
+	// Riding. The server says whether we are on something, how fast, whether
+	// a stroke is driving the wheel, and what the bike just did -- a mask of
+	// bike_event, drained by the client after it has made the sounds.
+	// Posture and dragging, as the server last said. seated_this_tick and
+	// falling_this_tick are one-iteration flags for sounds.
+	bool sitting = false;
+	bool showering;
+	string dragging = "";
+	bool seated_this_tick = false;
+	bool falling_this_tick = false;
+	// Which hand the player last chose with 1 or 2, or put something into
+	// from the bag. Client-side only: it decides which hand space means.
+	int active_hand = 0;
+	bool riding = false;
+	bool bike_airborne;
+	string vehicle_kind = "";       // what we are on: names its sound folder
+	double bike_speed = 0.0;
+	double bike_top_speed = BIKE_MAX_SPEED;
+	// How far ahead the way is clear, in metres, or -1 for nothing in range.
+	// The radar's whole input; see bike_audio.
+	double bike_clear = -1.0;
+	bool bike_pedalling = false;
+	int bike_events = 0;
+
+	session_state get_state() const property { return link_state; }
+	bool get_in_world() const property { return link_state == SESSION_IN_WORLD; }
+	bool get_connecting() const property {
+		return link_state == SESSION_CONNECTING or link_state == SESSION_AUTHENTICATING;
+	}
+
+	private void send(const string&in message, uint8 channel = CH_CONTROL) {
+		if (server_peer == 0) return;
+		net.send(server_peer, message, channel, channel == CH_CONTROL or channel == CH_EVENT);
+	}
+
+	private bool open_socket(const string&in host, uint16 port) {
+		if (!net.setup_client(8, 1)) {
+			failure = "Could not open a network socket.";
+			link_state = SESSION_FAILED;
+			return false;
+		}
+		server_peer = net.connect(host, port);
+		if (server_peer == 0) {
+			failure = "Could not reach " + host + ".";
+			link_state = SESSION_FAILED;
+			return false;
+		}
+		link_state = SESSION_CONNECTING;
+		return true;
+	}
+
+	bool sign_in(const string&in host, uint16 port, const string&in name,
+	             const string&in password) {
+		reset();
+		pending_name = name;
+		pending_password = password;
+		stored_hash = ""; stored_salt = "";
+		registering = false;
+		return open_socket(host, port);
+	}
+
+	// Sign in with a saved credential and no password at all.
+	bool sign_in_stored(const string&in host, uint16 port, const string&in name,
+	                    const string&in hash, const string&in salt) {
+		reset();
+		pending_name = name;
+		pending_password = "";
+		stored_hash = hash;
+		stored_salt = salt;
+		registering = false;
+		return open_socket(host, port);
+	}
+
+	bool create_account(const string&in host, uint16 port, const string&in name,
+	                    const string&in password, const string&in email,
+	                    int by, int bm, int bd) {
+		reset();
+		pending_name = name;
+		pending_password = password;
+		register_email = email;
+		reg_year = by; reg_month = bm; reg_day = bd;
+		registering = true;
+		return open_socket(host, port);
+	}
+
+	// The channel actually in use. Never reads a global at construction time.
+	string get_effective_channel() const property {
+		return channel.empty() ? DEFAULT_CHANNEL : channel;
+	}
+
+	private void reset() {
+		motd = ""; place = ""; failure = ""; display_name = "";
+		fires="";fires_fresh=false;ambiences="";music="";music_zones="";world_fresh=false;
+		credential_hash = ""; credential_salt = ""; stored_credential_rejected = false;
+		channel = DEFAULT_CHANNEL;
+		// `known` too, not just `others`: it is the one that survives a
+		// snapshot on purpose, so without this a face from the last session
+		// came back into the next one and was heard walking about.
+		known.resize(0);@forward_spire=null;
+		others.resize(0); chat_lines.resize(0); door_events.resize(0); peeks.resize(0); heard.resize(0);
+		private_lines.resize(0); tracked.resize(0); builds.resize(0); npc_speech_events.resize(0);weather_kind="clear";weather_roof="";weather_season="";weather_announce="";weather_walk=1.0;wetness=0.0; landmarks_fresh=false;landmark_names.resize(0);@landmark_direction=null;social_rows.resize(0);social_fresh=false;social_revision=0;active_balance=0;balance_events.resize(0);@server_stats=null;ping_pending=false;ping_fresh=false;
+		build_preview_ready=false; build_preview_token="";
+		content_ready=false; content_token="";
+		ticket_text_ready=false; ticket_text=""; @workshop_form_data=null;
+		notices.resize(0); notice_sounds.resize(0);
+		blocked_this_tick = false; landed_this_tick = false; travelled = 0;
+		riding = false;bike_airborne=false; bike_speed = 0.0; bike_pedalling = false; bike_events = 0;
+		bike_clear = -1.0;
+		sitting = false;showering=false; dragging = ""; active_hand = 0; hands_kg = 0.0; carrying_patient=false;
+	}
+
+	/* Drain everything queued, not one event per call.
+	 *
+	 * Taken from the reference implementation, whose netloop notes that
+	 * handling a single event per frame let voice packets pile up and arrive
+	 * irregularly. A burst of chat or a pile of snapshots after a stall has the
+	 * same problem.
+	 */
+	void poll() {
+		if (link_state == SESSION_OFFLINE) return;
+		blocked_this_tick = false;
+		landed_this_tick = false;
+		seated_this_tick = false;
+		falling_this_tick = false;
+		travelled = 0.0;
+		while (true) {
+			const network_event@ e = net.request(0);
+			if (e.type == event_none) break;
+			if (e.type == event_connect) on_connected();
+			else if (e.type == event_disconnect or e.type == event_disconnect_timeout)
+				on_dropped();
+			else if (e.type == event_receive) on_message(e.message);
+		}
+	}
+
+	private void on_connected() {
+		link_state = SESSION_AUTHENTICATING;
+		if (registering) {
+			// First: is the name free? The server answers, and only then is the
+			// account made. Creating one always means connecting.
+			json_object q;
+			q.set("action", ACT_EXISTS);
+			q.set("name", pending_name);
+			send(q.stringify());
+			return;
+		}
+		json_object j;
+		j.set("action", ACT_HELLO);
+		j.set("name", pending_name);
+		send(j.stringify());
+	}
+
+	// The name is free: register. The server never sees the password; the
+	// salt and hash are made here.
+	private void send_registration() {
+		string salt = string_base64_encode(random_bytes(16));
+		credential_salt = salt;
+		credential_hash = string_hash_sha256(salt + pending_password);
+		json_object j;
+		j.set("action", ACT_REGISTER);
+		j.set("name", pending_name);
+		j.set("email", register_email);
+		j.set("salt", salt);
+		j.set("hash", credential_hash);
+		j.set("birth_year", reg_year);
+		j.set("birth_month", reg_month);
+		j.set("birth_day", reg_day);
+		send(j.stringify());
+	}
+
+	private void on_dropped() {
+		if (link_state == SESSION_IN_WORLD) notices.insert_last("The connection was lost.");
+		else if (failure.empty()) failure = "The server closed the connection.";
+		link_state = SESSION_OFFLINE;
+		server_peer = 0;
+	}
+
+	private void on_message(const string&in raw) {
+		json_object@ j = decode(raw);
+		if (@j == null) return;
+		string action = action_of(j);
+
+		if (action == ACT_CHALLENGE) {
+			// Answer without ever sending the password or the stored hash.
+			string salt = field_string(j, "salt");
+			string nonce = field_string(j, "nonce");
+			string hash;
+			if (!stored_hash.empty() and stored_salt == salt) {
+				// The saved credential fits this account's salt: no password
+				// was typed and none is needed.
+				hash = stored_hash;
+			} else if (!pending_password.empty()) {
+				hash = string_hash_sha256(salt + pending_password);
+			} else {
+				// A saved credential for a different salt, or nothing at all.
+				failure = "The saved sign-in no longer matches. Enter your password.";
+				stored_credential_rejected = true;
+				link_state = SESSION_FAILED;
+				return;
+			}
+			credential_hash = hash;
+			credential_salt = salt;
+			json_object a;
+			a.set("action", ACT_AUTH);
+			a.set("proof", string_hash_sha256(hash + "|" + nonce));
+			send(a.stringify());
+			return;
+		}
+		if (action == ACT_EXISTS_REPLY) {
+			if (!registering) return;
+			if (field_bool(j, "exists")) {
+				failure = "There is already an account called " + field_string(j, "name") + ". Choose another name, or set that account in the options if it is yours.";
+				link_state = SESSION_FAILED;
+				pending_password = "";
+				return;
+			}
+			send_registration();
+			return;
+		}
+		if (action == ACT_JOINED) {
+			disabled_world_keys=field_string(j,"disabled_keys").split(",");
+			disabled_world_systems=field_string(j,"disabled_systems").split(",");
+			motd = field_string(j, "motd");
+			display_name = field_string(j, "name");
+			x = field_int(j, "x"); y = field_int(j, "y"); z = field_int(j, "z");
+			facing = field_double(j, "facing");
+			surface = field_string(j, "surface", surface);
+			place = field_string(j, "place");
+			carrying = field_string(j, "carrying");
+			money = field_int(j, "money", money);
+			hands_kg = field_double(j,"hands_kg");
+			weather_walk=field_double(j,"weather_walk",1.0);wetness=field_double(j,"wetness",0.0);showering=field_bool(j,"shower");
+			health = field_int(j, "health", health);
+			leg_broken = field_bool(j, "leg");
+			ribs_fractured = field_bool(j, "ribs");
+			pending_password = "";   // no reason to keep it in memory
+			link_state = SESSION_IN_WORLD;
+			return;
+		}
+		if (action == ACT_CONTROL_FLAGS) {
+			disabled_world_keys=field_string(j,"keys").split(",");
+			disabled_world_systems=field_string(j,"systems").split(",");
+			return;
+		}
+		if (action == ACT_DENIED) {
+			failure = field_string(j, "reason", "The server refused the connection.");
+			// A refusal of a saved credential means it is stale: the password
+			// changed, or the account was recreated. Say so, so the caller
+			// forgets it rather than failing the same way forever.
+			if (!stored_hash.empty()) stored_credential_rejected = true;
+			link_state = SESSION_FAILED;
+			pending_password = "";
+			return;
+		}
+		if (action == ACT_STATE) {
+			x = field_double(j, "x", x); y = field_double(j, "y", y);
+			z = field_double(j, "z", z); facing = field_double(j, "facing", facing);
+			surface = field_string(j, "surface", surface);
+			place = field_string(j, "place", place);
+			travelled += field_double(j, "travelled");
+			if (field_bool(j, "landed")) landed_this_tick = true;
+			if (field_bool(j, "seated")) seated_this_tick = true;
+			if (field_bool(j, "falling")) falling_this_tick = true;
+			if (j.exists("sitting")) sitting = field_bool(j, "sitting");
+			hands_kg = field_double(j, "hands_kg", hands_kg);
+			if (j.exists("dragging")) dragging = field_string(j, "dragging");
+			if(j.exists("carrying_patient")) carrying_patient=field_bool(j,"carrying_patient");
+			weather_walk=field_double(j,"weather_walk",weather_walk);wetness=field_double(j,"wetness",wetness);showering=field_bool(j,"shower",showering);
+			// Only a rider's state carries these; a walking state leaves the
+			// ride flag to the riding packet that ended it.
+			if (j.exists("riding")) {
+				riding = field_bool(j, "riding");
+				vehicle_kind = field_string(j, "vehicle", vehicle_kind);
+				bike_airborne=field_bool(j,"bike_airborne",bike_airborne);
+				bike_speed = field_double(j, "speed", bike_speed);
+				bike_top_speed = field_double(j, "top_speed", bike_top_speed);
+				bike_pedalling = field_bool(j, "pedalling");
+				bike_clear = field_double(j, "clear", -1.0);
+			}
+			if (field_bool(j, "blocked")) {
+				blocked_this_tick = true;
+				blocker_material = field_string(j, "material", "standard");
+				blocker_x = field_int(j, "bx");
+				blocker_y = field_int(j, "by");
+			}
+			string msg = field_string(j, "message");
+			if (!msg.empty()) notices.insert_last(msg);
+			return;
+		}
+		if (action == ACT_PEERS) {
+			// "name,x,y,z,surface;..." -- see the server's note on why this is
+			// not nested JSON.
+			online = field_int(j, "online", online);
+			string[] seen;
+			string list = field_string(j, "list");
+			/* An empty list is an answer, not a reason to skip the pass.
+			 *
+			 * It is how the last person in earshot walking away arrives, and
+			 * returning early here left them in `known` for ever: their
+			 * beacon went on sounding at the spot they were last heard at,
+			 * and F1 disagreed with what the room sounded like. The pruning
+			 * loop below is exactly what has to run when the list is empty,
+			 * so the split() is skipped and nothing else is.
+			 */
+			string[] entries;
+			if (!list.empty()) entries = list.split(";");
+			for (uint i = 0; i < entries.length(); i++) {
+				string[]@ f = entries[i].split(",");
+				if (f.length() < 4) continue;
+				string surf = f.length() > 4 ? f[4] : "";
+				// Keep the existing object where we can, so its interpolation
+				// history and footstep accumulator survive the update.
+				remote_player@ existing = null;
+				for (uint k = 0; k < known.length(); k++)
+					if (known[k].name == f[0]) { @existing = @known[k]; break; }
+				if (@existing == null) {
+					remote_player fresh;
+					fresh.name = f[0];
+					known.insert_last(@fresh);
+					@existing = @known[known.length() - 1];
+				}
+				existing.sample(parse_int(f[1]), parse_int(f[2]),
+				                parse_int(f[3]), surf, sample_tick);
+				existing.riding = f.length() > 5 and f[5] == "bike";
+				if (f.length() > 6) existing.beacon_pitch = parse_int(f[6]);
+				existing.blocked = f.length() > 7 ? parse_double(f[7]) : 0.0;
+				seen.insert_last(f[0]);
+			}
+			// Anyone not in this snapshot has gone out of range or left.
+			for (int k = int(known.length()) - 1; k >= 0; k--)
+				if (seen.find(known[k].name) < 0) known.remove_at(k);
+			others = known;
+			return;
+		}
+		if (action == ACT_HANDS) {
+			left_hand = field_string(j, "left");
+			right_hand = field_string(j, "right");
+			left_hand_name = field_string(j, "left_name");
+			right_hand_name = field_string(j, "right_name");
+			hands_kg = field_double(j, "hands_kg", hands_kg);
+			// A hands packet with no text is an answer to "what am I holding",
+			// which the client phrases itself; one with text is an event.
+			string said = field_string(j, "text");
+			if (!said.empty()) {
+				notices.insert_last(said);
+				notice_sounds.insert_last(field_string(j, "sound"));
+			} else if (!field_string(j, "sound").empty()) {
+				notices.insert_last("");
+				notice_sounds.insert_last(field_string(j, "sound"));
+			}
+			return;
+		}
+		if (action == ACT_WORLD) {
+			door_positions = field_string(j, "doors");
+			door_states = field_string(j, "states");
+			ambiences = field_string(j, "ambiences");
+			music = field_string(j, "music");
+			music_zones = field_string(j, "music_zones");
+			world_fresh = true;
+			return;
+		}
+		if (action == ACT_FIRES) {
+			fires = field_string(j, "list");
+			fires_fresh = true;
+			return;
+		}
+		if (action == ACT_DOOR_UPDATE) {
+			door_events.insert_last(field_string(j, "name") + ","
+				+ (field_bool(j, "open") ? "open" : "closed") + ","
+				+ field_int(j, "x") + "," + field_int(j, "y") + ","
+				+ field_int(j, "z") + "," + field_string(j, "material", "door")
+				+ "," + field_double(j, "blocked"));
+			return;
+		}
+		if(action==ACT_BALANCE_CUE) {
+			string outcome=field_string(j,"outcome");uint64 token=uint64(field_double(j,"id"));
+			if(outcome=="start" and token!=0){active_balance=token;balance_events.insert_last(outcome);}
+			else if(active_balance!=0 and token==active_balance){active_balance=0;balance_events.insert_last(outcome);}
+			return;
+		}
+		if(action==ACT_SERVER_STATS_REPLY) { @server_stats=j;return; }
+		if(action==ACT_PONG) {
+			if(ping_pending and field_int(j,"id")==ping_request) { ping_measured_ms=uint(ping_timer.elapsed);ping_pending=false;ping_fresh=true; }
+			return;
+		}
+		if(action==ACT_SOCIAL_LIST) {
+			social_rows.resize(0);string packed=field_string(j,"list");
+			if(!packed.empty() and packed.length()<20000)social_rows=packed.split(";");
+			social_revision=field_int(j,"revision");social_fresh=true;return;
+		}
+		if(action==ACT_LANDMARK_LIST) {
+			landmark_names.resize(0);string names=field_string(j,"names");
+			if(!names.empty() and names.length()<8000) {
+				string[]@ rows=names.split(",");
+				for(uint i=0;i<rows.length() and i<24;i++) {
+					try { string label=string_base64_decode(rows[i]);if(!label.empty())landmark_names.insert_last(label); } catch { }
+				}
+			}
+			landmarks_fresh=true;return;
+		}
+		if(action==ACT_LANDMARK_GUIDE) { @landmark_direction=j;return; }
+		if(action==ACT_WEATHER_STATE) {
+			weather_kind=field_string(j,"kind","clear");weather_roof=field_string(j,"roof");weather_season=field_string(j,"season");
+			string report=field_string(j,"announce");if(!report.empty() or weather_season.empty())weather_announce=report;
+			surface=field_string(j,"surface",surface);weather_walk=field_double(j,"weather_walk",1.0);return;
+		}
+		if(action==ACT_NPC_AMBIENT) {
+			if(npc_speech_events.length()>=64)npc_speech_events.remove_at(0);
+			npc_speech_events.insert_last(j);return;
+		}
+		if (action == ACT_SPOKE) {
+			// Somebody talking is not a system notice, so it reads as speech
+			// with their name on it rather than as a message from the game.
+			notices.insert_last(field_string(j, "who") + " says, " + field_string(j, "text"));
+			notice_sounds.insert_last("");
+			return;
+		}
+		if (action == ACT_HEARD) {
+			heard.insert_last(field_string(j, "sound") + "," + field_int(j, "x") + ","
+				+ field_int(j, "y") + "," + field_int(j, "z") + ","
+				+ field_double(j, "blocked"));
+			return;
+		}
+		if(action==ACT_SPIRE_REPLY){@forward_spire=j;return;}
+		if (action == ACT_LOOKED) {
+			looked = field_string(j, "list");
+			looked_fresh = true;
+			return;
+		}
+		if (action == ACT_MENU) {
+			menu_name = field_string(j, "menu");
+			menu_intro = field_string(j, "intro");
+			menu_items = field_string(j, "items");
+			menu_fresh = true;
+			return;
+		}
+		if (action == ACT_PEEKED) {
+			// The purpose goes last: the camera plays these and the spire
+			// says them, and the client cannot tell which is which from the
+			// point alone.
+			peeks.insert_last(field_int(j, "x") + "," + field_int(j, "y") + ","
+				+ field_int(j, "z") + "," + field_string(j, "kind") + ","
+				+ field_string(j, "name") + "," + field_string(j, "sound") + ","
+				+ field_string(j, "purpose", "camera"));
+			return;
+		}
+		if (action == ACT_TRACKABLES) {
+			trackables_kind = field_string(j, "kind");
+			trackables = field_string(j, "list");
+			trackables_fresh = true;
+			return;
+		}
+		if (action == ACT_NEARBY_REPLY) {
+			nearby = field_string(j, "list");
+			nearby_fresh = true;
+			return;
+		}
+		if (action == ACT_TRACKED) {
+			/* Empty fields are written as "-", never as nothing.
+			 *
+			 * string::split drops empty fields whatever its second argument
+			 * says, so "a,,b" has two elements. An answer that says nothing is
+			 * being followed carries no name and no kind, and without the
+			 * placeholder it arrived two fields short and was skipped as
+			 * malformed -- so the one case this exists to report, the player
+			 * pressing the distance key before choosing anything, was the one
+			 * case that said nothing at all.
+			 */
+			tracked.insert_last(field_string(j, "mode") + ","
+				+ (field_bool(j, "tracking") ? "1" : "0") + ","
+				+ dash(field_string(j, "kind")) + "," + field_int(j, "x") + ","
+				+ field_int(j, "y") + "," + field_int(j, "z") + ","
+				+ dash(field_string(j, "name")));
+			return;
+		}
+        if (action==ACT_TICKET_TEXT) {
+            ticket_text_id=field_int(j,"id"); ticket_text_page=field_int(j,"page");
+            ticket_text=field_string(j,"text"); ticket_text_ready=true; return;
+        }
+		if (action==ACT_WORKSHOP_FORM) { @workshop_form_data=j; return; }
+		if (action==ACT_CONTENT_REPLY) {
+			if (field_int(j,"request")!=content_request) return;
+			content_phase=field_string(j,"phase"); content_title=field_string(j,"title");
+			content_first=field_string(j,"first"); content_second=field_string(j,"second");
+			content_number=field_string(j,"number"); content_token=field_string(j,"token");
+			content_ready=true;
+			return;
+		}
+		if (action==ACT_BUILD_PREVIEW) {
+			if (field_int(j,"request")!=build_preview_request) return;
+			build_preview_token=field_string(j,"token");
+			build_preview_statement=field_string(j,"statement");
+			build_preview_problem=field_string(j,"problem");
+			build_preview_ready=true;
+			return;
+		}
+		if (action == ACT_BUILT) {
+			// Same placeholder, same reason: a build that worked carries no
+			// problem, and a refusal before parsing carries no statement.
+			builds.insert_last((field_bool(j, "ok") ? "1" : "0") + ","
+				+ dash(field_string(j, "problem")) + ","
+				+ dash(field_string(j, "statement")));
+			return;
+		}
+		if (action == ACT_TOLD) {
+			// Who it is with, rather than who sent it: for a message you sent,
+			// the useful name is the person you sent it to.
+			private_lines.insert_last(field_string(j, "who") + ","
+				+ (field_bool(j, "outgoing") ? "1" : "0") + ","
+				+ field_string(j, "text"));
+			return;
+		}
+		if (action == ACT_RIDING) {
+			riding = field_bool(j, "on", riding);
+			vehicle_kind = field_string(j, "vehicle", vehicle_kind);
+			bike_events |= field_int(j, "events");
+			bike_speed = field_double(j, "speed", bike_speed);
+			bike_top_speed = field_double(j, "top_speed", bike_top_speed);
+			if (!riding) { bike_airborne=false;bike_pedalling = false; bike_speed = 0.0; bike_clear = -1.0; }
+			return;
+		}
+		if (action == ACT_OFFER) {
+			trader_name = field_string(j, "who");
+			trader_npc=field_string(j,"npc");
+			trader_sells = field_string(j, "sells");
+			trader_buys = field_string(j, "buys");
+			trader_text = field_string(j, "text");
+			trader_fresh = true;
+			return;
+		}
+		if (action == ACT_CARRYING) {
+			/* An answer, not an event: stored, never spoken and never sounded.
+			 *
+			 * This used to queue a notice with the bag-open sound on it, which
+			 * meant opening the bag played that sound twice and read the whole
+			 * bag out over the item the screen was announcing -- and every
+			 * pickup, drop and gather recited the entire bag on top of its own
+			 * line. Whoever asked for the list is the one who presents it.
+			 */
+			carrying = field_string(j, "list");
+			carrying_text = field_string(j, "text");
+			carrying_fresh = true;
+			return;
+		}
+		if (action == ACT_SAID) {
+			chat_lines.insert_last(field_string(j, "who") + " says, " + field_string(j, "text"));
+			return;
+		}
+		if (action == ACT_NOTICE) {
+			notices.insert_last(field_string(j, "text"));
+			notice_sounds.insert_last(field_string(j, "sound"));
+			// Notices carry the purse, so it never drifts from the server's.
+			if (j.exists("money")) money = field_int(j, "money", money);
+			if (j.exists("health")) health = field_int(j, "health", health);
+			if (j.exists("leg")) leg_broken = field_bool(j, "leg");
+			if (j.exists("ribs")) ribs_fractured = field_bool(j, "ribs");
+			return;
+		}
+	}
+
+	bool get_hands_empty() const property {
+		return left_hand.empty() and right_hand.empty();
+	}
+
+	// The client hands us its tick so samples can be timestamped without this
+	// class owning a clock of its own.
+	void set_tick(uint64 t) { sample_tick = t; }
+
+	/* Round trip time to the server, in milliseconds.
+	 *
+	 * Read straight from ENet rather than timed by us: it already tracks a
+	 * running average per peer, and a ping the game measures itself would only
+	 * be measuring its own loop.
+	 */
+	uint get_ping() const property {
+		if (server_peer == 0) return 0;
+		return net.get_peer_average_round_trip_time(server_peer);
+	}
+
+	void set_channel(const string&in language) {
+		channel = channel_is_known(language) ? language.lower() : DEFAULT_CHANNEL;
+		json_object j;
+		j.set("action", ACT_CHANNEL);
+		j.set("language", channel);
+		send(j.stringify());
+	}
+
+	void say_to_world(const string&in text) {
+		json_object j;
+		j.set("action", ACT_CHAT);
+		j.set("text", clamp_chat(text));
+		// The language switch and the next line must arrive in order.
+		j.set("language",effective_channel);
+		send(j.stringify(), CH_CONTROL);
+	}
+
+	void leave() {
+		if (link_state == SESSION_OFFLINE) return;
+		send(packet(ACT_BYE));
+		net.destroy(true);
+		link_state = SESSION_OFFLINE;
+		server_peer = 0;
+		riding = false;bike_airborne=false; bike_speed = 0.0; bike_events = 0;
+	}
+}

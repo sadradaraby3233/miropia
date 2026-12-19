@@ -1,0 +1,135 @@
+// Private messages: /pm reaches one person and nobody else, /r answers the
+// last one, and both arrive marked as private so the client can file them
+// somewhere other than public chat.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37521;
+
+void pump(session@ a, session@ b, uint n = 60) {
+	for (uint i = 0; i < n; i++) {
+		srv.poll();
+		srv.broadcast_snapshots();
+		a.poll();
+		if (@b != null) b.poll();
+		wait(5);
+	}
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_private(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.private_lines.length(); i++)
+		if (s.private_lines[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+// The chat cooldown is enforced on private messages too, so a test that sends
+// two in a row has to let it pass or the second is refused.
+void pass_cooldown(session@ a, session@ b) {
+	uint64 until = srv.tick + 60;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(5); }
+}
+
+void main() {
+	string[] accounts = {"../server/players/alice.plinfo", "../server/players/bob.plinfo"};
+	for (uint i = 0; i < accounts.length(); i++)
+		if (file_exists(accounts[i])) file_delete(accounts[i]);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+
+	session a, b;
+	a.create_account("127.0.0.1", PORT, "alice", "Hunter2!x", "a@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	b.create_account("127.0.0.1", PORT, "bob", "Hunter2!x", "b@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !b.in_world; i++) { srv.poll(); a.poll(); b.poll(); wait(5); }
+	check("both signed in", a.in_world and b.in_world, a.failure + " / " + b.failure);
+	tlog("");
+
+	tlog("== A PRIVATE MESSAGE ==");
+	a.private_lines.resize(0); b.private_lines.resize(0);
+	b.chat_lines.resize(0);
+	a.say_to_world("/pm bob are you there");
+	pump(@a, @b);
+	check("bob is told", any_private(@b, "are you there"),
+		b.private_lines.length() == 0 ? "(nothing)" : b.private_lines[0]);
+	check("marked as coming from alice", any_private(@b, "alice,0,"),
+		b.private_lines.length() == 0 ? "(nothing)" : b.private_lines[0]);
+	check("alice hears her own, marked outgoing", any_private(@a, "bob,1,"),
+		a.private_lines.length() == 0 ? "(nothing)" : a.private_lines[0]);
+	// The whole point of a separate packet: it must not look like public chat,
+	// or the client files it in the wrong buffer.
+	check("it never went out as public chat", b.chat_lines.length() == 0,
+		"" + b.chat_lines.length());
+	tlog("");
+
+	tlog("== REPLYING ==");
+	pass_cooldown(@a, @b);
+	a.private_lines.resize(0); b.private_lines.resize(0);
+	b.say_to_world("/r yes, over here");
+	pump(@a, @b);
+	check("slash r answers whoever wrote last", any_private(@a, "over here"),
+		a.private_lines.length() == 0 ? "(nothing)" : a.private_lines[0]);
+	check("and it is from bob", any_private(@a, "bob,0,"),
+		a.private_lines.length() == 0 ? "(nothing)" : a.private_lines[0]);
+	tlog("");
+
+	tlog("== WHAT IS REFUSED ==");
+	pass_cooldown(@a, @b);
+	a.notices.resize(0); a.private_lines.resize(0);
+	a.say_to_world("/pm nobody hello");
+	pump(@a, @b);
+	check("an offline name is said to be offline",
+		last_notice(@a).find("not online") >= 0, last_notice(@a));
+	check("and nothing was sent", a.private_lines.length() == 0,
+		"" + a.private_lines.length());
+
+	pass_cooldown(@a, @b);
+	a.notices.resize(0);
+	a.say_to_world("/pm bob");
+	pump(@a, @b);
+	check("a message with no text is refused", last_notice(@a).find("Say who and what") >= 0,
+		last_notice(@a));
+
+	pass_cooldown(@a, @b);
+	a.notices.resize(0);
+	a.say_to_world("/pm alice talking to myself");
+	pump(@a, @b);
+	check("you cannot message yourself", last_notice(@a).find("yourself") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("== NAMES MATCH CASE INSENSITIVELY ==");
+	pass_cooldown(@a, @b);
+	b.private_lines.resize(0);
+	a.say_to_world("/pm BOB shouting your name");
+	pump(@a, @b);
+	check("BOB reaches bob", any_private(@b, "shouting your name"),
+		b.private_lines.length() == 0 ? "(nothing)" : b.private_lines[0]);
+	tlog("");
+
+	tlog("== A REPLY WITH NOBODY TO REPLY TO ==");
+	// A fresh account has had no private messages, so /r has no target.
+	string acct = "../server/players/carol.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	session c;
+	c.create_account("127.0.0.1", PORT, "carol", "Hunter2!x", "c@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !c.in_world; i++) { srv.poll(); a.poll(); c.poll(); wait(5); }
+	c.notices.resize(0);
+	c.say_to_world("/r hello?");
+	for (uint i = 0; i < 60; i++) { srv.poll(); srv.broadcast_snapshots(); c.poll(); wait(5); }
+	check("slash r with nobody to answer says so",
+		last_notice(@c).find("Nobody has sent you") >= 0, last_notice(@c));
+	c.leave();
+	tlog("");
+
+	a.leave();
+	b.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+}

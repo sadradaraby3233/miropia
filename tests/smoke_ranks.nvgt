@@ -1,0 +1,77 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37541;
+const string KEY="staff-fixture-key", PASS="Fixture7!x";
+const string BOSS="rankkeystone", DEV="rankdeveloper", PLAYER="rankplayer", OTHER="rankspectator";
+game_server srv;
+session boss,dev,player,other;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); boss.poll(); dev.poll(); player.poll(); other.poll(); wait(4); } }
+bool said(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+bool seed(const string&in name,const string&in rank) {
+    stored_account r;
+    string salt=string_base64_encode(random_bytes(16));
+    validation made=srv.accounts.register(name,name+"@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,r);
+    r.rank=rank;
+    return made.ok and srv.accounts.save(r);
+}
+string rank(const string&in name) { stored_account r; return srv.accounts.load(name,r) ? r.rank : ""; }
+void clean() {
+    string[] accounts={BOSS,DEV,PLAYER,OTHER};
+    for (uint i=0;i<accounts.length();i++) {
+        string path="../server/players/"+accounts[i]+".plinfo";
+        if (file_exists(path)) file_delete(path);
+    }
+}
+void main() {
+    clean();
+    check("server starts",srv.start(PORT,KEY,true)); srv.set_quiet();
+    check("legacy admin and Developer fixtures seed without implicit grants",seed(BOSS,"admin") and seed(DEV,"developer"));
+    boss.sign_in("127.0.0.1",PORT,BOSS,PASS);
+    dev.sign_in("127.0.0.1",PORT,DEV,PASS);
+    player.create_account("127.0.0.1",PORT,PLAYER,PASS,PLAYER+"@example.com",1994,4,4);
+    other.create_account("127.0.0.1",PORT,OTHER,PASS,OTHER+"@example.com",1994,4,4);
+    for (uint i=0;i<400 and (!boss.in_world or !dev.in_world or !player.in_world or !other.in_world);i++) pump(1);
+    check("all four clients joined",boss.in_world and dev.in_world and player.in_world and other.in_world);
+    boss.ask_menu("developer"); dev.ask_menu("developer"); player.ask_menu("developer"); pump();
+    check("legacy admin sees Keystone authority and Developer sees staff controls",boss.menu_intro.find("Keystone")>=0 and dev.menu_items.find("Staff roles|ranks")>=0);
+    check("source-run server does not grant builders to ordinary network accounts",said(@player,"do not have access") and rank(PLAYER)=="normal");
+    player.pick_menu("staff:rank:"+PLAYER,"developer"); pump();
+    check("a direct forged rank action cannot grant authority",rank(PLAYER)=="normal");
+    boss.pick_menu("developer","ranks"); pump();
+    check("Keystone can browse eligible signed-in accounts",boss.menu_name=="staff:choose" and boss.menu_items.find(PLAYER)>=0 and boss.menu_items.find(BOSS)<0);
+    boss.pick_menu("staff:choose",PLAYER); pump();
+    check("role form offers Developer but never Keystone",boss.menu_name=="staff:rank:"+PLAYER and boss.menu_items.find("Developer|developer")>=0 and boss.menu_items.find("Keystone")<0);
+    dev.pick_menu("staff:rank:"+PLAYER,"developer"); pump();
+    check("only Keystone can appoint Developer",said(@dev,"Only a Keystone can appoint") and rank(PLAYER)=="normal");
+    boss.pick_menu("staff:rank:"+PLAYER,"wayfinder"); pump(); player.ask_menu("developer"); pump();
+    check("Wayfinder rank saves but does not open Builder",rank(PLAYER)=="wayfinder" and said(@player,"Your rank is now Wayfinder") and player.menu_name!="developer");
+    dev.pick_menu("staff:rank:"+PLAYER,"worldwright"); pump(); player.ask_menu("developer"); pump();
+    check("Worldwright sees Builder and structured editing without operator controls",rank(PLAYER)=="worldwright" and player.menu_items=="Builder|builder\nLive editor|live_editor\nActivity workshop|workshop");
+    player.ask_menu("builder"); pump();
+    check("Worldwright is allowed into the real server builder",player.menu_name=="builder" and player.menu_items.find("wall")>=0);
+    boss.pick_menu("staff:rank:"+PLAYER,"developer"); pump();
+    dev.pick_menu("staff:rank:"+PLAYER,"normal"); pump();
+    check("a Developer cannot remove someone else's Developer rank",rank(PLAYER)=="developer" and said(@dev,"Only a Keystone can change"));
+    boss.pick_menu("staff:rank:"+BOSS,"normal"); pump();
+    check("a Keystone cannot change their own rank in game",rank(BOSS)=="admin" and said(@boss,"cannot change a Keystone or your own rank"));
+    string path="../server/players/"+PLAYER+".plinfo.tmp";
+    bool blocked=directory_create(path);
+    boss.pick_menu("staff:rank:"+PLAYER,"normal"); pump();
+    player.ask_menu("developer"); pump();
+    check("a failed save leaves both live privileges and the file unchanged",blocked and rank(PLAYER)=="developer" and said(@boss,"could not be saved") and player.menu_items.find("Staff roles")>=0);
+    if (blocked) directory_delete(path);
+    boss.pick_menu("staff:rank:"+PLAYER,"normal"); pump();
+    check("Keystone can remove a Developer rank after a real save",rank(PLAYER)=="normal");
+    srv.set_solo_builder(PLAYER);
+    player.ask_menu("developer"); other.ask_menu("developer"); pump();
+    check("a solo builder grant applies to one selected account, not its client peers",player.menu_name=="developer" and player.menu_items=="Builder|builder\nLive editor|live_editor\nActivity workshop|workshop" and said(@other,"do not have access"));
+    player.pick_menu("staff:rank:"+OTHER,"wayfinder"); pump();
+    check("solo builder never confers saved staff privileges or the right to assign them",rank(PLAYER)=="normal" and rank(OTHER)=="normal");
+    srv.shutdown(); clean();
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

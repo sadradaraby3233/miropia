@@ -1,0 +1,31 @@
+#include "harness.nvgt"
+#include "../client/includes/mobile_form_keyboard.nvgt"
+int failures=0;
+void check(const string&in name,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+name);if(!ok)failures++;}
+void main(){
+    mobile_keyboard_model keys;keys.enable(true);
+    check("the lower keyboard has digits and a stable alphabet layout",mobile_key_at(0.02,0.40)=="1" and mobile_key_at(0.02,0.51)=="q" and mobile_key_at(0.02,0.65)=="a");
+    check("there is no key above the form keyboard or outside the screen",mobile_key_at(0.5,0.30).empty() and mobile_key_at(-0.1,0.6).empty());
+    keys.down(1,0.02,0.51);check("touch-down speaks a key but does not type",keys.take_announcement()=="q" and keys.take_commit().empty());
+    keys.move(1,0.12,0.51);check("sliding previews the new key without pressing the old one",keys.take_announcement()=="w" and keys.take_commit().empty());
+    keys.up(1,0.12,0.51);check("lifting over a key types only the release key",keys.take_commit()=="w" and keys.take_commit().empty());
+    keys.down(1,0.04,0.51);keys.up(1,0.4,0.28);check("lifting above the keyboard cancels rather than typing",keys.take_commit().empty());
+    keys.down(1,0.14,0.97);keys.up(1,0.14,0.97);keys.down(2,0.02,0.51);keys.up(2,0.02,0.51);
+    check("Shift applies to one typed letter",keys.take_commit()=="Q" and !keys.upper);
+    keys.down(1,0.02,0.98);keys.up(1,0.02,0.98);keys.down(2,0.02,0.51);keys.up(2,0.02,0.51);
+    check("symbol page makes password punctuation available",keys.take_commit()=="!" and keys.symbols);
+    keys.down(1,0.02,0.51);keys.down(2,0.52,0.51);keys.up(2,0.52,0.51);keys.up(1,0.02,0.51);
+    check("overlapping touches do not type from either finger",keys.take_commit().empty());
+    keys.down(1,0.02,0.51);keys.reset();keys.up(1,0.02,0.51);
+    check("mode change or focus loss cancels a pending key",keys.take_commit().empty());
+
+    audio_form f;f.create_window("Private keyboard fixture",false,true);
+    int field=f.create_input_box("Name","ad","",4),masked=f.create_input_box("Password","","*",8);
+    f.focus(field);f.set_line(field,1,2,false);
+    check("touch insertion uses the live field and its caret",apply_mobile_character(f,field,"b") and f.get_text(field)=="abd");
+    check("the caret advances to insert the next character",apply_mobile_character(f,field,"c") and f.get_text(field)=="abcd");
+    check("the underlying form's max length still wins",!apply_mobile_character(f,field,"e") and f.get_text(field)=="abcd");
+    f.focus(masked);check("a masked form stays masked and accepts one fixture character",apply_mobile_character(f,masked,"7") and f.get_password_mask(masked)=="*" and f.get_text(masked)=="7");
+    f.reset();
+    tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

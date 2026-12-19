@@ -1,0 +1,274 @@
+/* gs_crafting.nvgt - T: doing something with what is in both hands.
+ *
+ * One key, and what it does follows from what you are holding -- the same
+ * shape as space. In order:
+ *
+ *   two things a recipe knows        make the thing the recipe makes
+ *   a container and something else   put it in
+ *   a sealed thing and an empty hand open it
+ *   a container and an empty hand    say what is inside
+ *   anything else                    say what is missing
+ *
+ * Everything here is about *combining* two hands. Using one thing on its own
+ * -- drinking from a bottle, eating a tin, swinging a knife -- is space, and
+ * lives in gs_water.nvgt with the rest of the one-handed verbs.
+ *
+ * Recipes are checked before containers because a recipe is something somebody
+ * wrote down on purpose, and a container holding a thing is the fallback.
+ *
+ * OPENING, AND WHY WATER IS COUNTED RATHER THAN CARRIED
+ * ----------------------------------------------------
+ * A sealed water bottle opens into three things: the opened bottle, the water
+ * that was in it, and the cap. The water is a counted resource in the bag, not
+ * an object, because a mouthful is not a thing you can hold.
+ *
+ * What stops you carrying an ocean of it is that every opened bottle *holds*
+ * fifty, and the bag will not take more of a held resource than the things you
+ * are carrying can hold. So one open bottle is fifty, two is a hundred, and
+ * the limit falls back out of the objects rather than being a number somebody
+ * had to remember to write on the player.
+ *
+ * The client sends no hands. It sends "I pressed the key" and the server reads
+ * its own copy of what is held -- the same reason gathering checks the
+ * server's hands rather than a flag (aidocks/05 section 6).
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+const string CRAFTING_BOOK_KIND = "crafting_book";
+
+// Recipes use the existing one-line menu transport; content must never insert
+// separators or new menu items of its own.
+string recipe_menu_text(const string&in value) {
+	string clean;
+	for (uint i = 0; i < value.length(); i++) {
+		string c = value.substr(i, 1);
+		if (c == "|" or c < " ") clean += " ";
+		else clean += c;
+	}
+	return clean;
+}
+
+mixin class gs_crafting {
+	private void show_crafting_book(connected_player@ p) {
+		if(!feature_on("craft")){notify(p.peer_id,"Crafting is paused in this world.");return;}
+		string entries;
+		for (uint i = 0; i < recipes.count; i++) {
+			crafting_recipe@ r = recipes.entry(i);
+			if (@r == null or r.needs.length() != 2) continue;
+			string first = items.display_of(r.needs[0]);
+			string needs = r.needs[0] == r.needs[1] ? "2 " + first
+				: first + " and " + items.display_of(r.needs[1]);
+			string label = r.category + ": " + (r.makes > 1 ? r.makes + " " : "")
+				+ items.display_of(r.result) + ". Requires " + needs + ".";
+			if (!entries.empty()) entries += ascii_to_character(10);
+			entries += recipe_menu_text(label) + "|" + i;
+		}
+		if (entries.empty()) { notify(p.peer_id, "The crafting book has no recipes."); return; }
+		json_object packet;
+		packet.set("action", ACT_MENU);
+		packet.set("menu", CRAFTING_BOOK_KIND);
+		packet.set("intro", "Crafting book. Read-only recipes. Press Escape to close.");
+		packet.set("items", entries);
+		send_to(p.peer_id, packet.stringify(), CH_EVENT);
+	}
+
+	private bool try_read_ground_book(connected_player@ p) {
+		world_item@ ahead = reachable_item(p);
+		if (@ahead != null and ahead.kind == CRAFTING_BOOK_KIND and ahead.z == p.z
+			and !w.try_move(p.x, p.y, p.z, ahead.x - p.x, ahead.y - p.y).blocked) {
+			show_crafting_book(p);
+			return true;
+		}
+		world_item@[]@ ground = items.underfoot(p.x, p.y, p.z);
+		for (uint i = 0; i < ground.length(); i++) {
+			if (ground[i].kind != CRAFTING_BOOK_KIND) continue;
+			show_crafting_book(p);
+			return true;
+		}
+		return false;
+	}
+
+	/* Make something out of what is held.
+	 *
+	 * Both hands are emptied and the result goes into the left, because after
+	 * making something you are holding the thing you made -- putting it
+	 * straight into the bag would mean fishing it back out to use it.
+	 */
+	private bool try_craft(connected_player@ p) {
+		crafting_recipe@ r = recipes.match(p.left_hand, p.right_hand);
+		if (@r == null) return false;
+		if(!feature_on("craft")){notify(p.peer_id,"Crafting is paused in this world.");return true;}
+		for (int hand = 0; hand < 2; hand++) {
+			string kind = held(p, hand);
+			if (hand_has_contents(p, hand)) {
+				notify(p.peer_id, "Empty your " + items.display_of(kind) + " before crafting.");
+				return true;
+			}
+		}
+		set_held(p, 0, r.result);
+		set_held(p, 1, "");
+		// More than one goes to the bag, since a hand holds one thing.
+		if (r.makes > 1) p.carrying.add(r.result, r.makes - 1);
+		mark_dirty(p);
+		string made = items.display_of(r.result);
+		send_hands(p, "You make " + made
+			+ (r.makes > 1 ? ", and " + (r.makes - 1) + " more into your bag" : "")
+			+ ".", "ui/notify");
+		if (r.makes > 1) send_inventory(p);
+		heard_by_others(p, "ui/notify");
+		log("CRAFT " + p.name + " made " + r.result + " x" + r.makes);
+		return true;
+	}
+
+	// Which hand holds a container, or -1.
+	private int container_hand(connected_player@ p) {
+		if (!p.left_hand.empty() and items.kind_of(p.left_hand).containing) return 0;
+		if (!p.right_hand.empty() and items.kind_of(p.right_hand).containing) return 1;
+		return -1;
+	}
+
+	// Put what is in one hand into a container held in the other. Both hands
+	// full, so it is decided before opening or drinking, which need one free.
+	private bool try_put_in_full(connected_player@ p) {
+		int vessel_hand = container_hand(p);
+		if (vessel_hand < 0) return false;
+		int other = vessel_hand == 0 ? 1 : 0;
+		string what = held(p, other);
+		if (what.empty()) return false;
+		if (hand_has_contents(p, other)) {
+			send_hands(p, "Empty " + items.display_of(what) + " before putting it inside another container.");
+			return true;
+		}
+		string vessel = held(p, vessel_hand);
+		world_item@ box = items.held_container(p.peer_id, vessel_hand, vessel);
+		box.contents.add(what, 1);
+		set_held(p, other, "");
+		send_hands(p, "You put " + items.display_of(what) + " into "
+			+ items.display_of(vessel) + ".");
+		return true;
+	}
+
+	// A container and a free hand, and nothing better to do with it: say what
+	// is inside. The last thing tried, because opening and drinking are what
+	// somebody holding a bottle actually meant.
+	private bool try_put_in(connected_player@ p) {
+		int vessel_hand = container_hand(p);
+		if (vessel_hand < 0) return false;
+		if (!held(p, vessel_hand == 0 ? 1 : 0).empty()) return false;
+		string vessel = held(p, vessel_hand);
+		world_item@ box = items.held_container(p.peer_id, vessel_hand, vessel);
+		send_hands(p, items.display_of(vessel) + ". " + box.describe_contents(@items));
+		return true;
+	}
+
+	/* How much of a counted resource this player can hold.
+	 *
+	 * Summed over everything they have that says it holds some -- in the bag
+	 * and in both hands -- so opening a second bottle raises the ceiling by
+	 * itself, with nothing anywhere keeping a running total.
+	 */
+	int capacity_for(connected_player@ p, const string&in resource) {
+		int total = 0;
+		string[]@ carried = p.carrying.names_list();
+		for (uint i = 0; i < carried.length(); i++) {
+			item_detail@ d = details.get(carried[i]);
+			if (@d == null) continue;
+			total += d.holds_of(resource) * p.carrying.count_of(carried[i]);
+		}
+		for (int hand = 0; hand < 2; hand++) {
+			string what = held(p, hand);
+			if (what.empty()) continue;
+			item_detail@ d = details.get(what);
+			if (@d != null) total += d.holds_of(resource);
+		}
+		return total;
+	}
+
+	/* Add as much of a counted resource as there is room for.
+	 *
+	 * Returns how much would not fit, so the caller can say so rather than
+	 * quietly pouring it away.
+	 */
+	private int add_within_capacity(connected_player@ p, const string&in resource, int amount) {
+		int room = capacity_for(p, resource) - p.carrying.count_of(resource);
+		if (room <= 0) return amount;
+		int fits = amount > room ? room : amount;
+		p.carrying.add(resource, fits);
+		return amount - fits;
+	}
+
+	/* Open a sealed thing.
+	 *
+	 * It becomes its opened self in the same hand, and what was inside goes to
+	 * the bag. The opened thing is what raises the ceiling for the resource,
+	 * so it has to be in hand before the water is added or the first bottle
+	 * would have nowhere to put its own contents.
+	 */
+	private bool try_open(connected_player@ p) {
+		for (int hand = 0; hand < 2; hand++) {
+			string what = held(p, hand);
+			if (what.empty()) continue;
+			if (!held(p, hand == 0 ? 1 : 0).empty()) continue;   // needs a free hand
+			item_detail@ d = details.get(what);
+			if (@d == null or !d.opens) continue;
+			set_held(p, hand, d.becomes);
+			string got;
+			int spilled = 0;
+			string spilled_kind;
+			for (uint i = 0; i < d.gives_kinds.length(); i++) {
+				string kind = d.gives_kinds[i];
+				int count = d.gives_counts[i];
+				// A resource with a ceiling is capped; a plain thing is not.
+				item_detail@ gd = details.get(kind);
+				bool counted = capacity_for(p, kind) > 0;
+				int over = counted ? add_within_capacity(p, kind, count) : 0;
+				if (!counted) p.carrying.add(kind, count);
+				if (over > 0) { spilled = over; spilled_kind = kind; }
+				if (!got.empty()) got += ", and ";
+				got += (count - over) + " " + items.display_of(kind);
+			}
+			string said = "You open " + items.display_of(what) + ". You have " + got + ".";
+			if (spilled > 0)
+				said += " " + spilled + " " + items.display_of(spilled_kind)
+					+ " would not fit and is lost.";
+			send_hands(p, said, "items/get/" + d.becomes);
+			heard_by_others(p, "items/get/" + d.becomes);
+			send_inventory(p);
+			log("OPEN " + p.name + " opened " + what);
+			return true;
+		}
+		return false;
+	}
+
+	private void do_interact(connected_player@ p) {
+		if (refuse_if_down(p)) return;
+		if (p.left_hand.empty() and p.right_hand.empty()) {
+			notify(p.peer_id, "Your hands are empty.");
+			return;
+		}
+		if (p.left_hand == CRAFTING_BOOK_KIND or p.right_hand == CRAFTING_BOOK_KIND) {
+			if (p.left_hand.empty() or p.right_hand.empty()) show_crafting_book(p);
+			else notify(p.peer_id, "Free your other hand to open the crafting book.");
+			return;
+		}
+		if (try_craft(p)) return;
+		// A match and its box is the most obvious pair of things in the game.
+		if (try_light_with_both(p)) return;
+		if (try_put_in_full(p)) return;
+		if (try_open(p)) return;
+		if (try_put_in(p)) return;
+		if (p.left_hand.empty() or p.right_hand.empty()) {
+			notify(p.peer_id, "You need something in both hands to combine.");
+			return;
+		}
+		/* Say what those two things are, rather than "nothing happens".
+		 *
+		 * A key that sometimes does nothing and never says why is
+		 * indistinguishable from a key that is not bound, and the player has
+		 * no way to see what they are holding.
+		 */
+		notify(p.peer_id, items.display_of(p.left_hand) + " and "
+			+ items.display_of(p.right_hand) + " do not go together.");
+	}
+}

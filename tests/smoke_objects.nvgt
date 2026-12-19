@@ -1,0 +1,220 @@
+// M2: items, hands, picking up, putting down and throwing.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+game_server srv;
+const uint16 PORT = 37444;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+
+void main() {
+	tlog("== THE ITEM FILES ==");
+	item_catalogue cat;
+	item_details det;
+	string[] problems;
+	uint n = load_item_files(@cat, @det, "../server/items/", problems);
+	check("kinds defined", n >= 5, "" + n);
+	check("no problems", problems.length() == 0,
+		problems.length() > 0 ? problems[0] : "");
+	check("names are for speaking", cat.display_of("dirt") == "dirt",
+		cat.display_of("dirt"));
+	// Underscores become spaces, since this text is only ever heard.
+	check("and underscores are spaces",
+		cat.display_of("water_bottle") == "water bottle",
+		cat.display_of("water_bottle"));
+	// Flags come from the file now, not from a second text file beside it.
+	check("flags come with them",
+		cat.is_throwable("dirt") and cat.kind_of("bike").has(ITEM_RIDEABLE));
+	tlog("");
+
+	tlog("-- flags are affordances, not categories --");
+	check("a bike can be ridden", cat.kind_of("bike").has(ITEM_RIDEABLE));
+	check("dirt cannot", !cat.kind_of("dirt").has(ITEM_RIDEABLE));
+	check("dirt can be thrown", cat.is_throwable("dirt"));
+	check("a bike cannot", !cat.is_throwable("bike"));
+	check("a stone is heavy", cat.kind_of("stone").has(ITEM_HEAVY));
+	/* No flag says a thing will not go in a bag. Everything does, so a size
+	 * that refused would be a second rule for where a pickup lands.
+	 */
+	check("a pan is heatable", cat.kind_of("pan").has(ITEM_HEATABLE));
+	tlog("");
+
+	tlog("-- an unknown item still works --");
+	// The file adds detail; it must not gate existence, or gathering a
+	// resource nobody wrote down would fail rather than just be plain.
+	check("describes itself", cat.display_of("gizmo") == "gizmo", cat.display_of("gizmo"));
+	check("and has no flags",
+		!cat.is_throwable("gizmo") and !cat.kind_of("gizmo").has(ITEM_RIDEABLE));
+	tlog("");
+
+	tlog("-- loose items lie where they are dropped --");
+	item_catalogue ground;
+	ground.drop("mug", 20, 20, 0, 1);
+	ground.drop("book", 23, 20, 0, 1);
+	ground.drop("stone", 100, 100, 0, 1);
+	check("three on the ground", ground.loose_count == 3, "" + ground.loose_count);
+	// A tile nearer the mug than the book, so "nearest" has an answer that
+	// differs from "first in the list".
+	world_item@ near = ground.nearest_within(21, 20, 0, 4);
+	check("reaching gets the nearest, not the first", @near != null and near.kind == "mug",
+		@near == null ? "(none)" : near.kind);
+	check("nothing far away is in reach",
+		@ground.nearest_within(0.0, 0.0, 0.0, 1.5) == null);
+	tlog("");
+
+	tlog("== OVER THE WIRE ==");
+	string acct = "../server/players/handy.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "handy", "Hunter2!x", "h@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	check("hands start empty", a.hands_empty);
+	// The new stock book occupies the tile in front of spawn.
+	srv.teleport("handy", 42, 16, 0.0); pump(@a, 12);
+	/* The world is not empty any more -- the map lays things about (see the
+	 * item statements in starting.map) -- so what is on the ground is counted
+	 * against what was already there rather than against zero.
+	 */
+	uint base = srv.items.loose_count;
+	tlog("");
+
+	tlog("-- taking from an empty bag --");
+	a.notices.resize(0);
+	a.use_hand(0, "mug");
+	pump(@a);
+	check("refused, nothing carried", last_notice(@a).find("not carrying") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("-- picking up from the ground --");
+	a.notices.resize(0);
+	a.pick_up(0);
+	pump(@a);
+	check("nothing there to take", last_notice(@a).find("nothing in front of you") >= 0,
+		last_notice(@a));
+	// Put a mug at the player's feet and try again.
+	srv.drop_in_front("handy", "mug");
+	a.notices.resize(0);
+	a.pick_up(0);
+	pump(@a);
+	// Heard, not said: the pickup sound and the bag are the whole of it.
+	check("picked it up", a.carrying.find("mug") >= 0, a.carrying);
+	/* Into the bag, not into a hand. Hands are for the thing you are using;
+	 * picking up into one cost you half your hands every time and had to be
+	 * put away by hand afterwards.
+	 */
+	check("hands are still empty", a.hands_empty,
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	check("and it is in the bag", a.carrying.find("mug") >= 0, a.carrying);
+	check("and it is gone from the ground", srv.items.loose_count == base,
+		srv.items.loose_count + " of " + base);
+	tlog("");
+
+	tlog("-- a thing you would walk into goes to a hand, never to the bag --");
+	/* Size answers this too. A bicycle is a metre tall, so there is no way to
+	 * pocket one, and it stays a thing in the world for the whole of its life.
+	 * Unlike everything small, this pickup can be refused -- for want of a
+	 * hand, which is a reason the player already understands.
+	 */
+	srv.drop_in_front("handy", "bike");
+	a.notices.resize(0);
+	a.pick_up(0);
+	pump(@a);
+	check("the bike went to a hand", a.left_hand == "bike" or a.right_hand == "bike",
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	check("and never into the bag", a.carrying.find("bike") < 0, a.carrying);
+	check("and is gone from the ground", srv.items.loose_count == base,
+		srv.items.loose_count + " of " + base);
+
+	// With both hands full there is nowhere for another one to go.
+	a.use_hand(1, "mug"); pump(@a, 12);
+	srv.drop_in_front("handy", "box");
+	a.notices.resize(0);
+	a.pick_up(0);
+	pump(@a);
+	check("with no hand free it is refused, and says why",
+		any_notice(@a, "hand free"), last_notice(@a));
+	check("and it is still lying there", srv.items.loose_count == base + 1,
+		srv.items.loose_count + " of " + base);
+	tlog("");
+
+	tlog("-- putting away, and taking back out --");
+	/* A double tap on the hand key. The small thing goes in the bag; the thing
+	 * you would walk into is set down where it can stand, which is how a
+	 * bicycle is left somewhere rather than pocketed.
+	 */
+	a.notices.resize(0);
+	a.use_hand(0, ""); pump(@a, 12);
+	check("the bike was set down, not put away", a.carrying.find("bike") < 0
+		and a.left_hand.empty(), a.carrying + " [" + a.left_hand + "]");
+	check("and it is a thing in the world again", srv.items.loose_count >= base + 2,
+		srv.items.loose_count + " of " + base);
+	a.notices.resize(0);
+	a.use_hand(1, "");
+	pump(@a);
+	check("and the mug went in the bag", a.carrying.find("mug") >= 0, a.carrying);
+	check("hands empty again", a.hands_empty,
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	a.notices.resize(0);
+	a.use_hand(1, "mug");
+	pump(@a);
+	check("taken out into the other hand", a.right_hand == "mug", "[" + a.right_hand + "]");
+	tlog("");
+
+	tlog("-- throwing --");
+	a.notices.resize(0);
+	a.throw_it(1);
+	pump(@a);
+	check("thrown", last_notice(@a).find("throw") >= 0, last_notice(@a));
+	check("hand is empty", a.right_hand.empty());
+	check("and it landed somewhere real", srv.items.loose_count >= base + 3,
+		srv.items.loose_count + " of " + base);
+	world_item@ landed = srv.items.nearest_within(a.x, a.y, a.z, 50.0);
+	check("away from the thrower", @landed != null, "(none)");
+	tlog("");
+
+	tlog("-- a bike cannot be thrown --");
+	/* Picked up off the ground rather than taken out of the bag, because it was
+	 * never in one. Both hands are emptied first so the pickup has somewhere to
+	 * put it -- a thing you would walk into needs a hand free.
+	 */
+	a.use_hand(0, ""); pump(@a, 20);
+	a.use_hand(1, ""); pump(@a, 20);
+	// Somewhere clear: the crate refused above is still lying in front, and a
+	// pickup takes the nearest thing in the tile ahead whatever it is.
+	srv.teleport("handy", 28.0, 28.0, 0.0);
+	pump(@a, 12);
+	srv.drop_in_front("handy", "bike");
+	a.pick_up(0);
+	pump(@a, 20);
+	check("bike in hand for the throw", a.left_hand == "bike",
+		"[" + a.left_hand + "][" + a.right_hand + "]");
+	a.notices.resize(0);
+	a.throw_it(0);
+	pump(@a);
+	check("refused", last_notice(@a).find("cannot throw") >= 0, last_notice(@a));
+	check("still holding it", a.left_hand == "bike", "[" + a.left_hand + "]");
+	tlog("");
+
+	a.leave(); srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

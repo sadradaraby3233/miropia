@@ -1,0 +1,288 @@
+/* settings_store.nvgt - every player-facing preference, persisted.
+ *
+ * Wraps NVGT's settings.nvgt. One place defines the keys and their defaults, so
+ * a setting cannot be read under one name and written under another.
+ *
+ * These are per-machine, not per-character: they stay local even though the
+ * character lives on the server (aidocks/05, section 8).
+ *
+ * See aidocks/02-input-and-menus.md, section 6.
+ */
+
+#include "settings.nvgt"
+#include "android_preview.nvgt"
+#include "output.nvgt"
+#include "../../shared/measure.nvgt"
+#include "../../shared/private_qa_profile.nvgt"
+
+// The restored preview uses disposable development settings. Never write
+// over the old NVGT per-user preferences or the C# profile.
+const string SETTINGS_COMPANY = "Miropia";
+const string SETTINGS_PRODUCT = "Openworld-NVGT-Port";
+
+/* Read the data key.
+ *
+ * NVGT sets the working directory to the running script's folder, so a client
+ * launched from client/ finds the repo root one level up. A built game has the
+ * key beside the executable.
+ *
+ * Shipping the key as a loose file is fine for development and wrong for a
+ * release, where it belongs inside the binary or the pack. It is obfuscation
+ * either way -- see tools/generate_key.py.
+ */
+string load_data_key() {
+	if(!android_path_root.empty())return stock_read(android_path_root+"datakey.txt");
+	string[] candidates = {"datakey.txt", "../datakey.txt", "../../datakey.txt"};
+	for (uint i = 0; i < candidates.length(); i++) {
+		file f;
+		if (!f.open(candidates[i], "rb")) continue;
+		string k = f.read();
+		f.close();
+		while (k.length() > 0 and k[k.length() - 1] <= " ") k = k.substr(0, k.length() - 1);
+		if (!k.empty()) return k;
+	}
+	return "";
+}
+
+class settings_store {
+	settings store;
+	private bool ready = false;
+
+	// --- General ---
+	int turn_degrees = 45;          // Q/E granularity; 45 = eight compass points
+	bool turn_while_walking = false; // community thread #7: this divides players
+	bool confirm_on_exit = true;
+
+	// --- Speech ---
+	bool use_screen_reader = true;
+	int verbosity = VERBOSITY_NORMAL;
+	string voice_config = "";        // opaque, from tts_dump_config()
+	// Remembered so a returning player types a password and nothing else.
+	// Only the name -- never the password, which is not stored anywhere.
+	string last_account = "";
+	// Heard as a repeating tone at each nearby player's position.
+	bool player_beacons = false;
+	bool keyboard_sounds = true;
+	string chat_channel = "english";
+	/* The saved sign-in.
+	 *
+	 * The reference keeps player_name and password in its encrypted data file
+	 * and logs in with them directly, so a returning player presses one key.
+	 * Ours does the same, with one difference: what is kept is the hash the
+	 * challenge-response actually needs -- sha256(salt + password) -- and the
+	 * salt it goes with, never the password itself. The settings file is
+	 * AES-encrypted with a key that ships in the game, which stops a casual
+	 * look and nothing more; if it leaks, this gives up the game account and
+	 * not a password somebody also uses for their email.
+	 */
+	string saved_hash = "";
+	string saved_salt = "";
+
+	bool get_has_saved_signin() const property {
+		return !last_account.empty() and !saved_hash.empty() and !saved_salt.empty();
+	}
+	void forget_signin() { saved_hash = ""; saved_salt = ""; }
+
+	/* --- Values ---
+	 *
+	 * How sizes, distances and weights are said. They change the sentence and
+	 * nothing else: the world is whole 50 cm units whatever is chosen here,
+	 * and a weight is kilograms whatever is chosen here. See shared/measure.
+	 */
+	int sizing_metric = SIZING_METRES;
+	int weight_metric = WEIGHT_KILOGRAMS;
+
+	// --- Menu ---
+	bool menu_wrap = true;
+	bool menu_first_letter_nav = true;
+	bool menu_repeat_boundary = false;
+
+	// --- Sound ---
+	// Volumes are decibels, 0 loudest, -100 silent -- NVGT's own scale.
+	double volume_master = 0;
+	double volume_speech = 0;
+	double volume_sfx = 0;
+	double volume_ambience = -10;
+	double volume_music = -15;
+	double volume_ui = 0;
+	// Defaults on. A toggle, not a mandate -- aidocks/06, section 1.
+	bool hrtf = true;
+	// Route sounds through the sound pool. On: the crash it was blamed for
+	// was the default mixer's reference count, fixed in mixers.nvgt. The
+	// switch stays as a diagnostic.
+	bool audio_pool = true;
+
+	string data_key;
+
+	/* True when a settings file exists on disk but opened with nothing in it.
+	 *
+	 * That is what a wrong or missing key looks like: settings.nvgt decrypts
+	 * with the key it was given, gets nonsense, and reports an empty store. It
+	 * is indistinguishable from a first run unless the file is checked, and it
+	 * silently loses every saved account -- which is exactly the shape of "it
+	 * did not remember my account".
+	 */
+	bool key_mismatch = false;
+
+	bool open() {
+		ready=false;key_mismatch=false;
+		// Set before setup(): settings.nvgt turns encryption on when the key is
+		// non-empty, and the file holds account records as well as preferences.
+		data_key = load_data_key();
+		if (data_key.empty()) {
+			// Running unencrypted over an encrypted file would read nothing and
+			// then overwrite it. Refuse loudly instead.
+			alert("openworld",
+				"datakey.txt could not be found, so saved settings and accounts " +
+				"cannot be read. Generate one with tools/generate_key.py, or " +
+				"place the existing key beside the game.");
+			return false;
+		}
+		store.encryption_key = data_key;
+		store.instant_save=false;
+		// Each packaged world keeps its settings next to its own key. The
+		// portable preview must not use a different world's per-user profile.
+		bool packaged=private_qa_package();
+		string folder=packaged?SETTINGS_COMPANY+"/"+SETTINGS_PRODUCT:get_preferences_path(SETTINGS_COMPANY,SETTINGS_PRODUCT);
+		string path=folder+"/settings.ini",backup=path+".nvgt-bak";
+		if(!file_exists(path) and file_exists(backup)) {
+			if(directory_exists(path) or !file_move(backup,path))return false;
+		}
+		ready=store.setup(SETTINGS_COMPANY,SETTINGS_PRODUCT,packaged);
+		if(file_exists(path))key_mismatch=!ready or (store.keys().length()==0 and read_settings_bytes(path).length()>0);
+		if(key_mismatch){ready=false;return false;}
+		if(ready)load();
+		return ready;
+	}
+
+	bool get_encrypted() const property { return !data_key.empty(); }
+
+	// Account records live in this same file, so they share its key.
+	settings@ get_backing() property { return @store; }
+
+	bool get_active() const property { return ready; }
+
+	void load() {
+		if (!ready) return;
+		turn_degrees = int(read_number("turn_degrees", turn_degrees));
+		turn_while_walking = read_bool("turn_while_walking", turn_while_walking);
+		confirm_on_exit = read_bool("confirm_on_exit", confirm_on_exit);
+
+		use_screen_reader = read_bool("use_screen_reader", use_screen_reader);
+		verbosity = int(read_number("verbosity", verbosity));
+		voice_config = read_string("voice_config", voice_config);
+		last_account = read_string("last_account", last_account);
+		player_beacons = read_bool("player_beacons", player_beacons);
+		keyboard_sounds=read_bool("keyboard_sounds",keyboard_sounds);
+		chat_channel = read_string("chat_channel", chat_channel);
+		saved_hash = read_string("saved_hash", saved_hash);
+		saved_salt = read_string("saved_salt", saved_salt);
+
+		sizing_metric = int(read_number("sizing_metric", sizing_metric));
+		weight_metric = int(read_number("weight_metric", weight_metric));
+
+		menu_wrap = read_bool("menu_wrap", menu_wrap);
+		menu_first_letter_nav = read_bool("menu_first_letter_nav", menu_first_letter_nav);
+		menu_repeat_boundary = read_bool("menu_repeat_boundary", menu_repeat_boundary);
+
+		volume_master = read_number("volume_master", volume_master);
+		volume_speech = read_number("volume_speech", volume_speech);
+		volume_sfx = read_number("volume_sfx", volume_sfx);
+		volume_ambience = read_number("volume_ambience", volume_ambience);
+		volume_music = read_number("volume_music", volume_music);
+		volume_ui = read_number("volume_ui", volume_ui);
+		hrtf = read_bool("hrtf", hrtf);
+		audio_pool = read_bool("audio_pool", audio_pool);
+	}
+
+	bool save() {
+		if (!ready or key_mismatch or data_key.empty()) return false;
+		// Batch changes so NVGT only attempts one disk write per options save.
+		bool previous_instant = store.instant_save;
+		store.instant_save = false;
+		bool staged = true;
+		staged = store.write_number("turn_degrees", turn_degrees) and staged;
+		staged = store.write_bool("turn_while_walking", turn_while_walking) and staged;
+		staged = store.write_bool("confirm_on_exit", confirm_on_exit) and staged;
+
+		staged = store.write_bool("use_screen_reader", use_screen_reader) and staged;
+		staged = store.write_number("verbosity", verbosity) and staged;
+		staged = store.write_string("voice_config", voice_config) and staged;
+		staged = store.write_string("last_account", last_account) and staged;
+		staged = store.write_bool("player_beacons", player_beacons) and staged;
+		staged=store.write_bool("keyboard_sounds",keyboard_sounds) and staged;
+		staged = store.write_string("chat_channel", chat_channel) and staged;
+		staged = store.write_string("saved_hash", saved_hash) and staged;
+		staged = store.write_string("saved_salt", saved_salt) and staged;
+
+		staged = store.write_number("sizing_metric", sizing_metric) and staged;
+		staged = store.write_number("weight_metric", weight_metric) and staged;
+
+		staged = store.write_bool("menu_wrap", menu_wrap) and staged;
+		staged = store.write_bool("menu_first_letter_nav", menu_first_letter_nav) and staged;
+		staged = store.write_bool("menu_repeat_boundary", menu_repeat_boundary) and staged;
+
+		staged = store.write_number("volume_master", volume_master) and staged;
+		staged = store.write_number("volume_speech", volume_speech) and staged;
+		staged = store.write_number("volume_sfx", volume_sfx) and staged;
+		staged = store.write_number("volume_ambience", volume_ambience) and staged;
+		staged = store.write_number("volume_music", volume_music) and staged;
+		staged = store.write_number("volume_ui", volume_ui) and staged;
+		staged = store.write_bool("hrtf", hrtf) and staged;
+		staged = store.write_bool("audio_pool", audio_pool) and staged;
+		store.instant_save = previous_instant;
+		return staged and write_settings_atomically(store.data_helper.get_data_path());
+	}
+
+	private string read_settings_bytes(const string&in path) {
+		file f;if(!f.open(path,"rb"))return "";
+		string raw=f.read();f.close();return raw;
+	}
+
+	private bool write_settings_atomically(const string&in path) {
+		if(directory_exists(path))return false;
+		string stage=path+".nvgt-stage",backup=path+".nvgt-bak";
+		string plain=store.get_raw_dump(),cipher=string_aes_encrypt(plain,data_key);
+		if(cipher.empty() or string_aes_decrypt(cipher,data_key)!=plain)return false;
+		file f;if(!f.open(stage,"wb"))return false;
+		uint size=f.write(cipher);f.close();
+		if(size!=cipher.length() or read_settings_bytes(stage)!=cipher){file_delete(stage);return false;}
+		if(file_exists(path)) {
+			if((file_exists(backup) and !file_delete(backup)) or !file_move(path,backup)){file_delete(stage);return false;}
+		}
+		if(!file_move(stage,path)) {
+			file_delete(stage);
+			if(!file_exists(path) and file_exists(backup))file_move(backup,path);
+			return false;
+		}
+		if(file_exists(backup))file_delete(backup);
+		return true;
+	}
+
+	/* Push the loaded values into the engine. Called after load() and again
+	 * whenever the player saves the options screen.
+	 */
+	void apply() {
+		set_sound_global_hrtf(hrtf);
+		set_sound_master_volume(volume_master);
+		use_sr = use_screen_reader;
+		output.verbosity = verbosity_level(verbosity);
+		if (!voice_config.empty()) output.load_voice_config(voice_config);
+	}
+
+	// Capture the current engine-side voice settings before saving, so the
+	// voice picker in speech.nvgt stays the single source of truth for them.
+	void capture_voice() { voice_config = output.dump_voice_config(); }
+
+	private double read_number(const string&in key, double fallback) {
+		return store.exists(key) ? store.read_number(key) : fallback;
+	}
+	private bool read_bool(const string&in key, bool fallback) {
+		return store.exists(key) ? store.read_bool(key) : fallback;
+	}
+	private string read_string(const string&in key, const string&in fallback) {
+		return store.exists(key) ? store.read_string(key) : fallback;
+	}
+}
+
+settings_store config;

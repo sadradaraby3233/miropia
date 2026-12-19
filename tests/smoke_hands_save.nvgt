@@ -1,0 +1,69 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const string USER="handsfixture", PASS="Fixture7!x", KEY="hands-fixture-key";
+const uint16 PORT=37535;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(game_server@ srv,session@ a,uint n=22) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(4); } }
+void ticks(game_server@ srv,session@ a,uint64 n) { uint64 end=srv.tick+n; while (srv.tick<end) pump(srv,a,1); pump(srv,a,6); }
+bool said(session@ a,const string&in text) {
+    for (uint i=0;i<a.notices.length();i++) if (a.notices[i].find(text)>=0) return true;
+    return false;
+}
+void main() {
+    string path="../server/players/"+USER+".plinfo";
+    if (file_exists(path)) file_delete(path);
+    game_server first;
+    check("first server starts", first.start(PORT,KEY,true)); first.set_quiet();
+    session a;
+    a.create_account("127.0.0.1",PORT,USER,PASS,"hands@example.com",1994,4,4);
+    for (uint i=0;i<300 and !a.in_world;i++) pump(@first,@a,1);
+    check("a private fixture account joined",a.in_world);
+    check("fresh accounts start with empty hands",a.hands_empty);
+    first.give(USER,"pan",2); first.give(USER,"book"); first.give(USER,"egg");
+    a.use_hand(0,"pan"); a.use_hand(1,"egg"); pump(@first,@a);
+    a.interact(); pump(@first,@a);
+    check("the egg is physically inside the left pan",a.left_hand=="pan" and a.right_hand.empty() and said(@a,"put egg into pan"));
+    a.use_hand(0); pump(@first,@a);
+    check("cannot stow a filled container and lose its contents",a.left_hand=="pan" and said(@a,"Empty it first"));
+    a.take_out(1,"egg"); pump(@first,@a);
+    a.use_hand(0); a.use_hand(1); a.use_hand(1,"pan"); a.use_hand(0,"egg"); a.interact(); pump(@first,@a);
+    a.use_hand(0,"pan"); a.interact(); pump(@first,@a);
+    check("cannot nest a filled container in an empty one",a.left_hand=="pan" and a.right_hand=="pan" and said(@a,"before putting it inside another container"));
+    a.use_hand(0); a.take_out(0,"egg"); a.use_hand(1); a.use_hand(1,"pan"); a.interact(); pump(@first,@a);
+    a.take_out(0,"egg"); a.use_hand(1); a.use_hand(0); a.use_hand(0,"pan"); a.use_hand(1,"egg"); a.interact(); a.use_hand(1,"book"); pump(@first,@a);
+    first.teleport(USER,12,15,90,0); ticks(@first,@a,132);
+    check("the egg starts to cook but remains raw",said(@a,"egg starts to cook") and !said(@a,"egg is done"));
+    first.teleport(USER,25,25,90,0); pump(@first,@a);
+    stored_account record;
+    check("held state and cooking progress reached encrypted account before disconnect",first.accounts.load(USER,record) and !record.hands_data.empty());
+    a.leave(); pump(@first,@a,35); first.shutdown();
+    check("the finished account still contains the hand snapshot",first.accounts.load(USER,record) and !record.hands_data.empty());
+    json_object@ doc=parse_json(string_base64_decode(record.hands_data));
+    json_object@ left=@doc==null ? null : parse_json(field_string(doc,"left"));
+    int saved_heat=@left==null ? 0 : field_int(left,"heat");
+    check("snapshot names exactly one egg and partial heat",@left!=null and field_string(left,"contents")=="egg,1" and saved_heat>=120 and saved_heat<300);
+    game_server second;
+    check("fresh server starts",second.start(PORT+1,KEY,true)); second.set_quiet();
+    session b;
+    b.sign_in("127.0.0.1",PORT+1,USER,PASS);
+    for (uint i=0;i<300 and !b.in_world;i++) pump(@second,@b,1);
+    pump(@second,@b);
+    check("both hands and their spoken description return after cold restart",b.in_world and b.left_hand=="pan" and b.right_hand=="book" and said(@b,"left holds pan, right holds book"));
+    check("held objects do not duplicate into the bag",b.carrying.find("book,")<0 and b.carrying.find("egg,")<0);
+    b.use_hand(1); pump(@second,@b);
+    b.interact(); pump(@second,@b);
+    check("pan still contains the raw egg",said(@b,"pan. You are carrying 1 egg."));
+    second.teleport(USER,12,15,90,0); ticks(@second,@b,uint64(315-saved_heat));
+    check("cooking resumes at saved heat and finishes when due",said(@b,"egg is done"));
+    second.teleport(USER,25,25,90,0); pump(@second,@b);
+    b.take_out(1,"fried_egg"); pump(@second,@b);
+    check("cooked egg can be removed into the free hand",b.right_hand=="fried_egg");
+    b.use_hand(0); b.use_hand(0,"pan"); pump(@second,@b);
+    b.use_hand(1); pump(@second,@b);
+    b.notices.resize(0); b.interact(); pump(@second,@b);
+    check("drawing another pan does not inherit contents or heat",b.left_hand=="pan" and said(@b,"It is empty."));
+    second.shutdown();
+    if (file_exists(path)) file_delete(path);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

@@ -1,0 +1,32 @@
+#include "harness.nvgt"
+#include "../client/includes/ambience.nvgt"
+#include "../client/includes/music.nvgt"
+int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+sound@ first_voice(){for(uint i=0;i<audio.pool.items.length();i++)if(audio.playing(int(i)))return audio.pool.items[i].handle;return null;}
+void main(){
+    sound_library lib;lib.scan("../client/sounds/");mixers.init();audio.init(@lib);audio.listener(4,4,0,0);
+    ambience_player rooms;
+    string initial="0,7,0,7,0,1,ambiences/field,-15";
+    rooms.load(initial);sound@ first=first_voice();
+    check("ambient boxes identify the room and open a real voice",rooms.count==1 and rooms.inside(4,4,0)=="ambiences/field" and @first!=null);
+    rooms.load(initial);check("unrelated world refresh keeps the same ambience voice",@first!=null and first.active and first_voice() is first);
+    rooms.load("0,7,0,7,0,1,ambiences/inside,-15");
+    check("an edited room updates the sound without rejoining",rooms.inside(4,4,0)=="ambiences/inside" and @first!=null and !first.active and @first_voice()!=null);
+    rooms.load("");check("deleting the last ambience clears it",rooms.count==0 and @first_voice()==null);
+    rooms.load("8,0,0,7,0,1,ambiences/field,-15");check("backward authoring bounds are ignored",rooms.count==0);
+    music_player music;music.init(@lib);
+    const string theme="music/menuloop",second="ambiences/field";
+    const string zones="0,7,0,7,0,1,"+theme+",-11,100;8,15,0,7,0,1,"+theme+",-20,115;16,23,0,7,0,1,"+second+",-9,100";
+    music.load(zones,"");music.update(4,4,0);
+    check("first zone plays a real track at its authored level",music.sounding and music.current==theme and abs(music.track.volume+11)<0.1);
+    music.track.seek_in_milliseconds(1900);uint64 mark=music.track.position_in_milliseconds;
+    music.update(10,4,0);
+    check("same track across a seam applies different levels and pitch without restarting",music.current==theme and mark>1500 and music.track.position_in_milliseconds>1500 and abs(music.track.volume+20)<0.1 and abs(music.track.pitch-115)<0.1);
+    music.load(zones,"");music.update(10,4,0);
+    check("identical world metadata does not restart a song",music.track.position_in_milliseconds>1500);
+    music.update(20,4,0);check("different zone switches to its own track",music.sounding and music.current==second);
+    music.update(4,4,0);check("returning to a track resumes the saved position",music.sounding and music.current==theme and music.track.position_in_milliseconds>1500);
+    music.update(30,4,0);check("no zone and no map track are silent",!music.sounding and music.current.empty());
+    music.clear();rooms.clear();audio.stop_all();tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

@@ -1,0 +1,182 @@
+/* gs_senses.nvgt - the camera and the spire: learning a place without walking it.
+ *
+ * Audio games have a "camera": a point you move around from where you stand,
+ * hearing what is there. The spire is the same probe read out in words rather
+ * than played as a sound. Both are one question -- "what is at this point" --
+ * so both are answered by do_peek, and the `purpose` the asker sent comes back
+ * with the answer so the client knows whether to play it or say it.
+ *
+ * THE SPIRE SWEEPS. IT IS NOT A CURSOR YOU WALK.
+ * ----------------------------------------------
+ * This file used to claim that SimpleFighter's spier is a cursor stepped one
+ * press at a time. It is not, and reading `spier.nvgt` settles it: `spy()`
+ * takes a direction, walks outward a step at a time to its range collecting
+ * "<what>: <n> feet" as it goes, breaks at the first thing that blocks, and
+ * speaks the lot. One press, one look.
+ *
+ * That is the right model because it is what looking *is*. You do not move
+ * your eyes a metre at a time and ask what is at each point; you look one way
+ * and take in everything out to as far as you can see, nearer things first,
+ * with whatever is solid ending the view. The cursor version made the player
+ * do the sweeping by hand, one keypress per metre, to assemble by memory what
+ * a single look should have handed them.
+ *
+ * So the sweep is one question with one answer, and it belongs on the server:
+ * twenty round trips to walk a line would be twenty chances to be out of date
+ * and twenty packets where one will do.
+ *
+ * Answered from the server's map, since the client does not have one. Part of
+ * game_server; see game_server.nvgt.
+ */
+
+/* How close a thing must be to the camera point to count, in units.
+ *
+ * One tile: the point is a tile, and what is on that tile is what is there.
+ */
+const int PEEK_REACH = 1;
+
+/* How far a look reaches, and how finely it is walked.
+ *
+ * Twenty metres is far enough to cross a room and see the far wall, and short
+ * enough that the answer is a sentence rather than an inventory.
+ *
+ * The step is a quarter of a metre, not a metre, for the reason the bike's
+ * radar steps finely: the west wall of the starting map is 0.4 m thick, and a
+ * one-metre stride walks straight over it and reports what is behind. A look
+ * that misses a wall is worse than no look at all -- it is a wrong answer,
+ * given confidently. Distances are still spoken in whole metres; the fine step
+ * is about not tunnelling, not about precision.
+ */
+/* How far the sweep reaches, and how big a step it takes, in units.
+ *
+ * Forty units is twenty metres, as it always was. The step is one tile,
+ * because a tile is the resolution the world has -- there is nothing thinner
+ * than one for the sweep to miss, and a quarter-tile step would ask the same
+ * question four times.
+ */
+const int SPIRE_RANGE = 40;
+const int SPIRE_STEP = 1;
+
+mixin class gs_senses {
+	/* What is at a point: the edge, a solid, a person, a thing, heat, air,
+	 * or the ground. In that order, because a wall is what you would hit
+	 * first and the ground is what is left when nothing else is.
+	 */
+	private void describe_point(connected_player@ asker, int x, int y, int z,
+	                            string&out kind, string&out name, string&out cue) {
+		if (!w.inside_bounds(x, y, z)) {
+			kind = "edge"; name = "the edge of the world"; cue = "ui/menuedge"; return;
+		}
+		/* Solid, but not necessarily a wall.
+		 *
+		 * A thing big enough to walk into is in the coordinate map alongside
+		 * the walls, so this is where a dropped bicycle turns up. It is called
+		 * a thing rather than a wall, which matters twice over: it gets the
+		 * thing's own sound, and the sweep below does not stop at it, because
+		 * you can see past a bicycle and not past a wall.
+		 */
+		coordinate_map_area@ solid = w.solid_at(x, y, z);
+		if (@solid != null) {
+			bool is_thing = (solid.flags & AREA_ITEM) != 0;
+			kind = is_thing ? "item" : "wall";
+			name = solid.data1;
+			cue = is_thing ? "ui/item" : "walls/" + solid.data2;
+			return;
+		}
+		// People and things are found in three dimensions, so a point above
+		// somebody's head is air, and never the asker: you are not "there".
+		for (uint i = 0; i < players.length(); i++) {
+			if (!players[i].playing or players[i].peer_id == asker.peer_id) continue;
+			if (!players[i].within_3d(x, y, z, PEEK_REACH)) continue;
+			kind = "person"; name = players[i].display_name; cue = "ui/playerbeacon"; return;
+		}
+		for(uint i=0;i<npcs.all.length();i++) {
+			npc@ who=npcs.all[i];
+			if(!who.policy_hidden and who.within_3d(x,y,z,PEEK_REACH)){kind="person";name=who.display_name;cue="ui/playerbeacon";return;}
+		}
+		world_item@ it = items.nearest_within(x, y, z, PEEK_REACH);
+		if (@it != null) { kind = "item"; name = it.describe(); cue = "ui/item"; return; }
+		string heat = w.heat_at(x, y, z);
+		if (!heat.empty()) { kind = "hazard"; name = heat; cue = "fire/burn"; return; }
+		if (z > GROUND_Z + 0.5) { kind = "air"; name = "air"; cue = "ui/air"; return; }
+		kind = "surface"; name = w.surface_at(x, y, z); cue = "tiles/" + name;
+	}
+
+	/* One point, described. The camera plays the answer where it is; the
+	 * spire says it. Which of those happens is the client's business, so the
+	 * purpose it asked with is handed straight back rather than branched on
+	 * here -- the server has no reason to know what a key sounds like.
+	 */
+	/* A look: everything along one line, nearest first, and what stopped it.
+	 *
+	 * Two rules make the answer short enough to be worth hearing. The same
+	 * thing is not named twice running -- a wall four metres wide is one wall,
+	 * not four -- and the ground is only mentioned where it *changes*, because
+	 * "concrete, concrete, concrete" is not information; the surface you are
+	 * standing on is what the change is measured against. Air is never
+	 * mentioned at all: it is the absence of an answer, not an answer.
+	 *
+	 * Anything solid ends the sweep, as does the edge of the world. You cannot
+	 * see through a wall, and a look that reported what was behind one would be
+	 * telling the player something they have no way to know.
+	 */
+	private void do_look(connected_player@ p, json_object@ j) {
+		int dx = field_int(j, "dx"), dy = field_int(j, "dy"), dz = field_int(j, "dz");
+		if(abs(dx)>1 or abs(dy)>1 or abs(dz)>1 or (dx==0 and dy==0 and dz==0))return;
+		string here = w.surface_at(p.x, p.y, p.z);
+		string list;
+		string last_named = here;
+		for (int d = SPIRE_STEP; d <= SPIRE_RANGE; d += SPIRE_STEP) {
+			int x = p.x + dx * d, y = p.y + dy * d, z = p.z + dz * d;
+			string kind, name, cue;
+			describe_point(p, x, y, z, kind, name, cue);
+			bool blocks = kind == "wall" or kind == "edge";
+			bool worth_saying = kind != "air" and name != last_named;
+			if (worth_saying) {
+				last_named = name;
+				if (!list.empty()) list += ";";
+				list += name + "," + kind + "," + d + ","
+					+ x + "," + y + "," + z;
+			}
+			if (blocks) break;
+		}
+		json_object o;
+		o.set("action", ACT_LOOKED);
+		o.set("list", list);
+		send_to(p.peer_id, o.stringify(), CH_EVENT);
+	}
+
+    private void do_forward_spire(connected_player@ p) {
+        int course=stride_heading(p.facing,1,0),dx=heading_dx(course),dy=heading_dy(course);
+        string name="";int distance=SPIRE_RANGE;
+        for(int d=1;d<=SPIRE_RANGE;d++) {
+            int x=p.x+dx*d,y=p.y+dy*d;
+            if(!w.inside_bounds(x,y,p.z)){name="The edge of the world";distance=d;break;}
+            coordinate_map_area@ wall=w.solid_at(x,y,p.z);
+            if(@wall!=null and (wall.flags&AREA_ITEM)==0){name=wall.data1;distance=d;break;}
+            world_item@ item=items.exactly_at(x,y,p.z);
+            if(@item!=null){name=item.describe();distance=d;break;}
+            if(@wall!=null){name=wall.data1;distance=d;break;}
+            for(uint i=0;i<players.length();i++) {
+                connected_player@ other=players[i];if(other is p or !other.playing or other.x!=x or other.y!=y or other.z!=p.z)continue;
+                name=other.display_name;break;
+            }
+            if(!name.empty()){distance=d;break;}
+        }
+        json_object o;o.set("action",ACT_SPIRE_REPLY);o.set("name",name);o.set("distance",distance);
+        send_to(p.peer_id,o.stringify(),CH_EVENT);
+    }
+
+	private void do_peek(connected_player@ p, json_object@ j) {
+		int x = field_int(j, "x", p.x), y = field_int(j, "y", p.y), z = field_int(j, "z", p.z);
+		string kind, name, cue;
+		describe_point(p, x, y, z, kind, name, cue);
+		json_object o;
+		o.set("action", ACT_PEEKED);
+		o.set("x", x); o.set("y", y); o.set("z", z);
+		o.set("kind", kind); o.set("name", name); o.set("sound", cue);
+		o.set("purpose", field_string(j, "purpose", "camera"));
+		send_to(p.peer_id, o.stringify(), CH_EVENT);
+	}
+
+}

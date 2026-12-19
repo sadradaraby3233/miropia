@@ -1,0 +1,258 @@
+/* Animal controls, routed through the same NVGT menu pump as the rest of
+ * the game. Every submitted identity and supply is rechecked on the server. */
+mixin class gs_animal_controls {
+    private bool animal_in_reach(npc@ n, connected_player@ p) {
+        return n.z==p.z and n.within(p.x,p.y,ANIMAL_REACH) and w.blockage_between(n.x,n.y,n.z,p.x,p.y,p.z)<0.001;
+    }
+    private npc@[]@ nearby_animals(connected_player@ p, int range) {
+        npc@[] found;
+        for (uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i]; if (n.policy_hidden) continue;
+            if (@n.animal==null or abs(n.z-p.z)>1 or !n.within(p.x,p.y,range)) continue;
+            uint k=0;
+            while (k<found.length() and found[k].distance_to(p.x,p.y)<=n.distance_to(p.x,p.y)) k++;
+            found.insert_at(k,@n);
+        }
+        return found;
+    }
+    private string animal_position(npc@ n, connected_player@ p) {
+        const string[] direction={"ahead","ahead right","right","behind right","behind","behind left","left","ahead left"};
+        int distance=n.distance_to(p.x,p.y);
+        if (distance==0) return n.z==p.z ? "here" : (n.z>p.z ? "above" : "below");
+        int facing = int(floor(p.facing/45.0+0.5))*45;
+        int bearing = (heading_towards(n.x-p.x,n.y-p.y)-facing+720)%360;
+        return direction[uint(bearing/45)] + ", " + (double(distance)*UNIT_M) + " metres";
+    }
+    private string animal_condition(npc@ n) {
+        animal_state@ a=n.animal;
+        string health=a.health==0 ? "recovering" : (a.health<65 ? "hurt" : "healthy");
+        string hunger=a.hunger>=ANIMAL_SEEK_FOOD ? "hungry" : "not hungry";
+        string thirst=a.thirst>=90 ? "very thirsty" : (a.thirst>=ANIMAL_SEEK_WATER ? "thirsty" : "not thirsty");
+        string mood=!a.threatened ? "calm" : (a.can_defend ? "defensive" : "frightened");
+        return health+", "+hunger+", "+thirst+", "+mood+". "+a.activity+".";
+    }
+    private void report_animal_locator(connected_player@ p, bool first) {
+        if (!first and p.x==p.last_animal_x and p.y==p.last_animal_y and p.z==p.last_animal_z) return;
+        p.last_animal_x=p.x; p.last_animal_y=p.y; p.last_animal_z=p.z;
+        npc@[]@ found=nearby_animals(p,ANIMAL_SURVEY_RANGE);
+        if (found.is_empty()) { if (first) notify(p.peer_id,"No animals nearby. The locator will listen as you walk."); return; }
+        string msg;
+        for (uint i=0;i<found.length() and i<2;i++) {
+            npc@ n=found[i]; animal_state@ a=n.animal;
+            string state=a.thirst>=ANIMAL_SEEK_WATER ? "Thirsty " : (a.hunger>=ANIMAL_SEEK_FOOD ? "Hungry " : (a.health<65 ? "Hurt " : ""));
+            msg+=state+n.display_name+", "+animal_position(n,p)+". ";
+        }
+        if (animal_in_reach(found[0],p)) { p.animal_survey=false; msg+="Animal within reach. Locator off."; }
+        notify(p.peer_id,msg);
+    }
+    private void step_animal_locators() {
+        if (clock.tick_count<next_animal_locators) return;
+        next_animal_locators=clock.tick_count+120;
+        for (uint i=0;i<players.length();i++) if (players[i].playing and players[i].animal_survey) report_animal_locator(players[i],false);
+    }
+    private void animal_menu(connected_player@ p,const string&in name,const string&in intro,const string&in options) {
+        json_object m;
+        m.set("action",ACT_MENU); m.set("menu",name); m.set("intro",intro); m.set("items",options);
+        send_to(p.peer_id,m.stringify(),CH_EVENT);
+    }
+    private void begin_animal_track(connected_player@ p,npc@ n) {
+        p.animal_survey=false; p.track_kind="animal"; p.track_person=n.id;
+        p.track_item=0; p.track_place=""; p.last_track_ping=clock.tick_count;
+        send_tracked(p,"start",true,n.display_name,"animal",n.x,n.y,n.z);
+    }
+    private void open_animals(connected_player@ p,bool tracking) {
+        npc@[]@ found=nearby_animals(p,ANIMAL_SURVEY_RANGE);
+        if (found.is_empty()) { notify(p.peer_id,"No animals nearby."); return; }
+        string lines;
+        for (uint i=0;i<found.length() and i<20;i++) {
+            if (!lines.empty()) lines+="\n";
+            lines+=recipe_menu_text(found[i].display_name+", "+animal_position(found[i],p)+". "+found[i].animal.activity)+"|"+found[i].id;
+        }
+        animal_menu(p,tracking?"animal:track":"animal:list",tracking?"Choose an animal to follow.":"Nearby animals.",lines);
+    }
+    private void do_animal(connected_player@ p,json_object@ j) {
+        string op=field_string(j,"op");
+        if (op=="survey") {
+            p.animal_survey=!p.animal_survey;
+            if (p.animal_survey) report_animal_locator(p,true);
+            else notify(p.peer_id,"Animal locator off.");
+        } else if (op=="track_list" or op=="list") open_animals(p,op=="track_list");
+    }
+    private npc@ offered_animal(connected_player@ p,const string&in id) {
+        npc@ n=npcs.by_id(id);
+        if (@n==null or n.policy_hidden or @n.animal==null or abs(n.z-p.z)>1 or !n.within(p.x,p.y,ANIMAL_SURVEY_RANGE)) {
+            notify(p.peer_id,"That animal is no longer close enough."); return null;
+        }
+        return n;
+    }
+    private bool animal_supply_ok(npc@ n,const string&in item,bool water) {
+        if (!details.has(item)) return false;
+        if (water) return item=="water_bottle" or item=="opened_water_bottle" or item=="water" or item=="stored_water" or item=="boiled_water";
+        return item=="carrot" or item=="bread" or (item=="tuna_can" and (n.animal.species=="dog" or n.animal.species=="boar"));
+    }
+    private bool animal_empty_supply_container(connected_player@ p,int hand,const string&in item) {
+        return !items.kind_of(item).containing or items.held_container(p.peer_id,hand,item).contents.total==0;
+    }
+    private void open_animal_supplies(connected_player@ p,npc@ n,bool water) {
+        string lines;
+        for (int h=0;h<2;h++) {
+            string item=held(p,h);
+            if (!animal_supply_ok(n,item,water) or !animal_empty_supply_container(p,h,item)) continue;
+            if (!lines.empty()) lines+="\n";
+            lines+=recipe_menu_text(items.display_of(item))+(h==0?", left hand|left:":", right hand|right:")+item;
+        }
+        string[]@ names=p.carrying.names_list();
+        for (uint i=0;i<names.length() and i<32;i++) if (animal_supply_ok(n,names[i],water)) {
+            if (!lines.empty()) lines+="\n";
+            lines+=recipe_menu_text(items.display_of(names[i]))+", from bag|bag:"+names[i];
+        }
+        if (lines.empty()) { notify(p.peer_id,water?"You have nothing suitable to offer for water.":"You have no suitable food to offer."); return; }
+        animal_menu(p,(water?"animal:water:":"animal:feed:")+n.id,water?"Offer water.":"Offer food.",lines);
+    }
+    private void feed_animal(connected_player@ p,npc@ n,const string&in choice,bool water) {
+        animal_state@ a=n.animal;
+        int cut=choice.find(":"); if (cut<=0) return;
+        string from=choice.substr(0,cut), item=choice.substr(cut+1);
+        if (a.threatened and a.health>0) { notify(p.peer_id,n.display_name+" is upset. Give it room to calm down first."); return; }
+        if ((water?a.thirst:a.hunger)<10) { notify(p.peer_id,n.display_name+" does not need "+(water?"water":"food")+" right now."); return; }
+        bool used=false;
+        string left=p.left_hand, right=p.right_hand;
+        double old_hunger=a.hunger, old_thirst=a.thirst;
+        if (animal_supply_ok(n,item,water)) {
+            if (from=="bag") used=p.carrying.take(item);
+            else if (from=="left" or from=="right") {
+                int hand=from=="left"?0:1;
+                if (held(p,hand)==item and animal_empty_supply_container(p,hand,item)) { set_held(p,hand,""); used=true; }
+            }
+        }
+        if (!used) { notify(p.peer_id,"You no longer have that suitable item there."); return; }
+        if (water) { double amount=(item=="water_bottle" or item=="opened_water_bottle")?64:26; a.thirst=a.thirst>amount?a.thirst-amount:0; }
+        else { double amount=details.get(item).hunger_restore; amount=amount<16?16:(amount>50?50:amount); a.hunger=a.hunger>amount?a.hunger-amount:0; }
+        if (@pet_of(n)!=null and !persist(p)) {
+            p.left_hand=left; p.right_hand=right;
+            a.hunger=old_hunger; a.thirst=old_thirst;
+            if (from=="bag") p.carrying.add(item);
+            notify(p.peer_id,"Pet care could not be saved. Nothing was spent."); return;
+        }
+        mark_dirty(p); send_hands(p); send_inventory(p);
+        notify(p.peer_id,water?n.display_name+" drinks the water you offer.":n.display_name+" eats the "+items.display_of(item)+" you offer.");
+    }
+    private void hit_animal(connected_player@ p,npc@ n) {
+        animal_state@ a=n.animal;
+        if (p.sitting or is_down(p) or p.dragging!=0 or p.balance_until!=0) { notify(p.peer_id,"Get to your feet and let go before doing that."); return; }
+        uint64 now=clock.tick_count;
+        if (now<p.next_animal_action or a.health==0) return;
+        p.next_animal_action=now+55;
+        apply_animal_damage(p,n,p.arm_mend_at!=0?8:16);
+    }
+    private void impact_animal(connected_player@ p,npc@ n,double force) {
+        animal_state@ a=n.animal;if(a.health==0)return;
+        int damage=int(force<6.0?6.0:(force>45.0?45.0:force));
+        pet_state@ pet=pet_of(n);
+        if(@pet!=null) {
+            a.health=a.health-damage<10?10:a.health-damage;
+            connected_player@ owner=find_name(pet.owner);if(@owner!=null)mark_dirty(owner);
+            notify(p.peer_id,n.display_name+" was startled and hurt. Give the dog room to rest.");return;
+        }
+        apply_animal_damage(p,n,damage);
+    }
+    private void apply_animal_damage(connected_player@ p,npc@ n,int damage) {
+        animal_state@ a=n.animal;uint64 now=clock.tick_count;
+        a.health=a.health>damage?a.health-damage:0;
+        bool same=a.threatened and a.threat_peer==p.peer_id and now<a.upset_until;
+        a.threatened=a.health>0; a.threat_peer=p.peer_id; a.upset_until=now+18*TICK_RATE;
+        if (!same) { a.defenses_left=2; a.next_defend=now+40; }
+        a.called=false; a.clear_route();
+        if (a.health==0) { a.recover_at=now+35*TICK_RATE; a.activity="recovering"; }
+        else a.activity=a.can_defend?"defensive":"fleeing";
+        notify(p.peer_id,n.display_name+(a.health==0?" goes down and needs time to recover.":a.can_defend?" is hurt and gets defensive.":" is hurt and tries to flee."));
+    }
+    private bool handle_animal_menu(connected_player@ p,const string&in menu,const string&in choice) {
+        if (!menu.starts_with("animal:")) return false;
+        if (menu=="animal:track" or menu=="animal:list") {
+            npc@ n=offered_animal(p,choice); if (@n==null) return true;
+            if (menu=="animal:track") begin_animal_track(p,n);
+            else {
+                pet_state@ pet=pet_of(n);
+                string actions="Inspect|inspect\nFollow|track";
+                if (@pet==null) actions+="\nOffer food|feed\nOffer water|water\nAttack|attack";
+                else if (pet.owner==p.name) actions+="\nOffer food|feed";
+                if (can_adopt(p,n)) actions+="\nAdopt|adopt";
+                animal_menu(p,"animal:actions:"+n.id,recipe_menu_text(n.display_name)+". "+animal_condition(n),actions);
+            }
+            return true;
+        }
+        string[]@ parts=menu.split(":"); if (parts.length()!=3) return true;
+        npc@ n=offered_animal(p,parts[2]); if (@n==null) return true;
+        if (parts[1]=="actions" and choice=="inspect") { notify(p.peer_id,n.display_name+": "+animal_condition(n)); return true; }
+        if (parts[1]=="actions" and choice=="track") { begin_animal_track(p,n); return true; }
+        if (parts[1]=="actions" and choice=="adopt") { adopt_dog(p,n); return true; }
+        pet_state@ pet=pet_of(n);
+        if (@pet!=null) {
+            if (pet.owner!=p.name or choice=="attack") { notify(p.peer_id,"This dog is someone's pet. Leave its care to its owner."); return true; }
+            if (parts[1]=="water" or choice=="water") { notify(p.peer_id,"Lead your dog to water. Adopted dogs drink from a source rather than a direct offer."); return true; }
+        }
+        if (!animal_in_reach(n,p) or p.airborne or p.riding or !p.patient.empty()) {
+            notify(p.peer_id,"Get beside the animal on foot, with nothing in the way."); return true;
+        }
+        if (parts[1]=="feed" or parts[1]=="water") feed_animal(p,n,choice,parts[1]=="water");
+        else if (parts[1]=="actions" and choice=="attack") hit_animal(p,n);
+        else if (parts[1]=="actions" and (choice=="water" or choice=="feed")) open_animal_supplies(p,n,choice=="water");
+        return true;
+    }
+    private bool approach_animal_target(npc@ n,connected_player@ p) {
+        const int[] dx={0,1,0,-1},dy={1,0,-1,0};
+        int best=-1,dist=1000000;
+        for (uint i=0;i<dx.length();i++) {
+            int x=p.x+dx[i],y=p.y+dy[i];
+            if (!animal_tile_free(n,x,y) or w.try_move(x,y,n.z,0,0).blocked) continue;
+            int d=n.distance_to(x,y); if (d<dist) { best=int(i); dist=d; }
+        }
+        return best>=0 and move_animal(n,p.x+dx[best],p.y+dy[best]);
+    }
+    private void call_nearby_dog(connected_player@ p) {
+        if (p.airborne or p.riding or whistle_owned_dog(p)) return;
+        npc@[]@ dogs=nearby_animals(p,ANIMAL_CALL_RANGE);
+        for (uint i=0;i<dogs.length();i++) {
+            npc@ n=dogs[i]; animal_state@ a=n.animal;
+            if (@pet_of(n)!=null or a.species!="dog" or a.health<20 or a.threatened or a.thirst>=ANIMAL_SEEK_WATER or (a.called and a.caller_peer!=p.peer_id)) continue;
+            if (n.within(p.x,p.y,2) and animal_in_reach(n,p)) { notify(p.peer_id,n.display_name+" is already beside you."); return; }
+            if (!approach_animal_target(n,p)) continue;
+            a.called=true; a.caller_peer=p.peer_id; a.call_until=clock.tick_count+45*TICK_RATE; a.activity="coming to the whistle";
+            notify(p.peer_id,n.display_name+" heard your whistle and is coming."); return;
+        }
+    }
+    private bool step_animal_threat(npc@ n) {
+        animal_state@ a=n.animal;
+        if (!a.threatened) return false;
+        connected_player@ p=find_peer(a.threat_peer); uint64 now=clock.tick_count;
+        if (now>=a.upset_until or @p==null or !p.playing or !n.within_3d(p.x,p.y,p.z,20)) { a.threatened=false; a.clear_route(); return false; }
+        if (a.can_defend and a.defenses_left>0 and a.health>=20 and a.thirst<90 and n.within_3d(p.x,p.y,p.z,8)) {
+            a.activity="defensive";
+            if (animal_in_reach(n,p)) {
+                if (!p.airborne and now>=a.next_defend) {
+                    int harm=a.species=="boar"?70:40;
+                    p.health=p.health>harm?p.health-harm:1;
+                    mark_dirty(p); a.defenses_left--; a.next_defend=now+100;
+                    notify(p.peer_id,n.display_name+" lunges at you. Back away.");
+                }
+            } else approach_animal_target(n,p);
+        } else {
+            a.activity="fleeing";
+            if (n.within_3d(p.x,p.y,p.z,10)) {
+                int dx=n.x==p.x?0:(n.x>p.x?1:-1),dy=n.y==p.y?0:(n.y>p.y?1:-1);
+                if (dx==0 and dy==0) dx=1;
+                if (!move_animal(n,n.x+dx*3,n.y+dy*3)) move_animal(n,n.x-dy*3,n.y+dx*3);
+            }
+        }
+        return true;
+    }
+    private bool step_animal_call(npc@ n) {
+        animal_state@ a=n.animal;
+        if (!a.called) return false;
+        connected_player@ p=find_peer(a.caller_peer);
+        if (clock.tick_count>=a.call_until or @p==null or !p.playing or !n.within_3d(p.x,p.y,p.z,ANIMAL_CALL_RANGE+8)) { a.called=false; a.clear_route(); return false; }
+        if (n.within(p.x,p.y,2) and animal_in_reach(n,p)) { a.activity="beside the caller"; return true; }
+        a.activity="coming to the whistle"; approach_animal_target(n,p); return true;
+    }
+}

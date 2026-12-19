@@ -1,0 +1,44 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37614;
+const string A="propsalpha", B="propsbravo", PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;
+void check(const string&in label,bool pass) { tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++; }
+void pump() {srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);}
+void ticks(uint64 count) {uint64 until=srv.tick+count;while(srv.tick<until)pump();}
+void clean() {string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}}
+bool heard(session@ s,const string&in clue) {for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(clue+","))return true;return false;}
+bool said(session@ s,const string&in clue) {for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(clue)>=0)return true;return false;}
+world_item@ drop(const string&in kind,int x,int y) {return srv.items.by_id(srv.items.drop(kind,x,y,0,srv.tick));}
+void face_prop(int x,int y) {srv.teleport(A,x-1,y,90,0);ticks(17);}
+void main() {
+    clean();check("server starts",srv.start(PORT,"loose-props-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();
+    check("two players enter",a.in_world and b.in_world);
+    srv.w.add("concrete test lane",60,77,48,53,0,0,95,AREA_ZONE,"standard","concrete");
+    srv.w.add("grass test lane",60,77,54,58,0,0,95,AREA_ZONE,"standard","grass");
+    check("two authored surfaces reach the simulation",srv.w.surface_at(63,51,0)=="concrete" and srv.w.surface_at(63,56,0)=="grass");
+    srv.teleport(B,63,49,0,0);face_prop(63,51);world_item@ concrete=drop("box",63,51);concrete.contents.add("stone");
+    a.move(1,0,false,false);ticks(95);
+    int hard_distance=concrete.x-63;
+    check("a walking push carries the same crate, its contents and its footprint",hard_distance>0 and concrete.contents.count_of("stone")==1 and srv.items.by_id(concrete.id) is concrete and srv.w.passable(63,51,0) and !srv.w.passable(concrete.x,51,0));
+    check("the witness hears the physical crate shift, not a bike",heard(@b,"player/drag") and !heard(@b,"vehicles/bike/bikemove"));
+    check("ordinary walking contact doesn't trip or hurt the actor",!said(@a,"trip over") and a.health==HEALTH_MAX);
+    face_prop(63,56);world_item@ grass=drop("box",63,56);grass.contents.add("stone");a.move(1,0,false,false);ticks(95);
+    check("the same push and weight travel less on grass than concrete",grass.x>=63 and grass.x-63<hard_distance);
+    face_prop(63,53);world_item@ weighted=drop("box",63,53);weighted.contents.add("stone",20);a.move(1,0,false,false);ticks(90);
+    check("a heavily loaded crate travels less under an identical push",weighted.x-63<hard_distance and weighted.contents.count_of("stone")==20);
+    srv.teleport(B,65,52,0,0);face_prop(63,52);world_item@ sack=drop("sack",63,52);a.move(1,0,true,false);ticks(92);a.ask_health();ticks(8);
+    check("a running player can trip on a sack without taking rigid impact damage",said(@a,"trip over sack and catch yourself") and a.health==HEALTH_MAX);
+    check("the moving sack stops rather than overlapping the player",sack.x==64 and b.x==65 and b.health==HEALTH_MAX);
+    srv.w.add_solid_ref("loose prop backstop",65,65,54,54,0,3,"brick");
+    face_prop(63,54);world_item@ blocked=drop("sack",63,54);a.move(1,0,true,false);ticks(115);
+    check("the backstop stops a sliding object at the last clear tile",blocked.x==64 and !srv.w.passable(65,54,0));
+    face_prop(63,50);world_item@ egg=drop("egg",63,50);a.move(1,0,false,false);ticks(13);a.move(-1,0,false,false);ticks(34);
+    check("a quick step over an egg leaves it intact",egg.kind=="egg");
+    a.move(1,0,false,false);ticks(39);
+    check("staying long enough applies one authored crush and no physical push",egg.kind=="broken_egg" and egg.x==63 and heard(@b,"walls/broken_glass"));
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

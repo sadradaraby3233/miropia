@@ -1,0 +1,327 @@
+/* accounts.nvgt - accounts, owned by the server.
+ *
+ * This is the change that makes the server mean something. Accounts used to
+ * live in the client's settings file, which is fine for one machine and
+ * meaningless the moment two people connect: an account nobody but you can see
+ * is not an identity, it is a preference.
+ *
+ * One <name>.plinfo per player under server/players/, encrypted, exactly as
+ * server/players/README.md describes.
+ *
+ * THE PASSWORD NEVER CROSSES THE WIRE
+ * -----------------------------------
+ * Registration sends a salt and a hash the client computed; the server stores
+ * them and never learns the password. Sign-in is challenge-response: the server
+ * sends a nonce and the account's salt, the client answers with
+ * sha256(hash + nonce), and the server checks it against the same computation.
+ *
+ * That means a captured packet is useless twice over -- it contains neither the
+ * password nor the stored hash, and the proof it does contain is bound to a
+ * nonce that will never be issued again.
+ *
+ * An unknown name still gets a challenge, with a salt derived from the name
+ * rather than randomly, so it stays the same across attempts. Answering
+ * "no such account" at challenge time would let anyone enumerate who plays here.
+ */
+
+#include "playername.nvgt"
+#include "../../shared/secure_store.nvgt"
+#include "../../shared/account_rules.nvgt"
+
+const string PLAYERS_DIR = "players/";
+const string PLINFO_EXT = ".plinfo";
+
+class stored_account {
+	string name;
+	string display_name;
+	string email;
+	string salt;
+	string password_hash;
+	int birth_year = 0, birth_month = 0, birth_day = 0;
+	string rank = "normal";
+	// Where they were when they last left, so logging back in resumes.
+	double x = 2.0, y = 1.0, z = 0.0, facing = 0.0;
+	// "item,count;item,count" -- flat because it goes in one field of a flat
+	// record, and because a player's pockets are a list, not a tree.
+	string inventory = "";
+	int money = 20;      // enough to buy something on the first day
+	string job = "";    // "npc,resource,count,pay" or empty
+	int health = 1000;   // HEALTH_MAX; see gs_body.nvgt
+	// Ticks left before a broken leg mends, as a remaining count rather than
+	// a tick number: the tick clock restarts with the server.
+	int bone_ticks = 0;
+	int arm_ticks = 0, rib_ticks = 0, skull_ticks = 0;
+	string pet_data; // base64 JSON; empty for accounts from before adoption
+	string hands_data; // base64 JSON; appended after all historical fields
+	string activity_data;
+	string work_data;
+	string care_data;
+	string npc_memory_data;
+	string landmark_data;
+	string social_data;
+	double thirst = 0.0;
+	double hunger = 0.0;
+	double dirtiness = 0.0;
+	double wetness = 0.0;
+
+	/* Empty fields are written as "-", never as nothing.
+	 *
+	 * NVGT's string::split drops empty fields whatever its second argument
+	 * says, so "a||c" splits into two, not three. A record with an empty
+	 * inventory therefore shifted every later field: the job landed in the
+	 * money slot and the job slot read past the end. Found when a job vanished
+	 * across a sign-out; it would have taken money with it whenever the bag was
+	 * empty. A placeholder keeps every field where it belongs.
+	 */
+	private string field(const string&in v) const { return v.empty() ? "-" : v; }
+	private string unfield(const string&in v) const { return v == "-" ? "" : v; }
+
+	string serialise() const {
+		return display_name + "|" + email + "|" + salt + "|" + password_hash + "|"
+			+ birth_year + "|" + birth_month + "|" + birth_day + "|" + rank + "|"
+			+ x + "|" + y + "|" + z + "|" + facing + "|" + field(inventory) + "|" + money
+			+ "|" + field(job) + "|" + health + "|" + bone_ticks
+			+ "|" + thirst + "|" + hunger
+			+ "|" + dirtiness + "|" + wetness
+			+ "|" + arm_ticks + "|" + rib_ticks + "|" + skull_ticks + "|" + field(pet_data) + "|" + field(hands_data) + "|" + field(activity_data) + "|" + field(work_data) + "|" + field(care_data) + "|" + field(npc_memory_data) + "|" + field(landmark_data) + "|" + field(social_data);
+	}
+
+	bool deserialise(const string&in blob) {
+		string[]@ p = blob.split("|");
+		if (p.length() < 12) return false;
+		display_name = p[0];
+		name = display_name.lower();
+		email = p[1];
+		salt = p[2];
+		password_hash = p[3];
+		birth_year = parse_int(p[4]);
+		birth_month = parse_int(p[5]);
+		birth_day = parse_int(p[6]);
+		rank = p[7];
+		x = parse_double(p[8]);
+		y = parse_double(p[9]);
+		z = parse_double(p[10]);
+		facing = parse_double(p[11]);
+		// Older records predate the inventory field, so its absence is normal
+		// rather than an error.
+		inventory = p.length() > 12 ? unfield(p[12]) : "";
+		// Records written before money existed start with the default rather
+		// than with nothing, so an old account is not silently destitute.
+		money = p.length() > 13 ? parse_int(p[13]) : 20;
+		job = p.length() > 14 ? unfield(p[14]) : "";
+		health = p.length() > 15 ? parse_int(p[15]) : 100;
+		bone_ticks = p.length() > 16 ? parse_int(p[16]) : 0;
+		// Older records predate hunger and thirst.
+		thirst = p.length() > 17 ? parse_double(p[17]) : 0.0;
+		hunger = p.length() > 18 ? parse_double(p[18]) : 0.0;
+		// Older records predate dirtiness and wetness.
+		dirtiness = p.length() > 19 ? parse_double(p[19]) : 0.0;
+		wetness = p.length() > 20 ? parse_double(p[20]) : 0.0;
+		arm_ticks = p.length() > 21 ? parse_int(p[21]) : 0;
+		rib_ticks = p.length() > 22 ? parse_int(p[22]) : 0;
+		skull_ticks = p.length() > 23 ? parse_int(p[23]) : 0;
+		pet_data = p.length() > 24 ? unfield(p[24]) : "";
+		hands_data = p.length() > 25 ? unfield(p[25]) : "";
+		activity_data = p.length() > 26 ? unfield(p[26]) : "";
+		work_data = p.length() > 27 ? unfield(p[27]) : "";
+		care_data = p.length() > 28 ? unfield(p[28]) : "";
+		npc_memory_data = p.length() > 29 ? unfield(p[29]) : "";
+		landmark_data = p.length() > 30 ? unfield(p[30]) : "";
+		social_data = p.length() > 31 ? unfield(p[31]) : "";
+		return true;
+	}
+
+	bool get_is_admin() const property { return rank == "admin" or rank == "keystone" or rank == "developer"; }
+}
+
+class account_registry {
+	private string key;
+	private string dir;
+
+	void init(const string&in encryption_key, const string&in players_dir = PLAYERS_DIR) {
+		key = encryption_key;
+		dir = players_dir;
+		if (!dir.ends_with("/")) dir += "/";
+	}
+
+	/* The only place a name becomes a path.
+	 *
+	 * Returns "" for anything that did not validate, so a caller who forgets to
+	 * check still cannot write outside the directory.
+	 */
+	string path_for(const string&in name) {
+		if (!playername_valid(name)) return "";
+		return dir + playername_normalise(name) + PLINFO_EXT;
+	}
+
+	bool exists(const string&in name) {
+		string p = path_for(name);
+		return !p.empty() and (file_exists(p) or file_exists(p+".tmp") or file_exists(p+".bak"));
+	}
+
+	private string read_record(const string&in path) {
+		file f;
+		if (!f.open(path,"rb")) return "";
+		string raw=f.read(); f.close(); return raw;
+	}
+
+	string[]@ saved_names() {
+		string[] names;
+		string[]@ files = find_files(dir + "*.plinfo*");
+		for (uint i=0;i<files.length();i++) {
+			int at=files[i].find(".plinfo"); if (at<=0) continue;
+			string suffix=files[i].substr(at);
+			if (suffix!=".plinfo" and suffix!=".plinfo.bak" and suffix!=".plinfo.tmp") continue;
+			string name=files[i].substr(0,at);
+			if (playername_valid(name) and names.find(name)<0) {
+				uint place=0; while (place<names.length() and names[place]<name) place++;
+				names.insert_at(place,name);
+			}
+		}
+		return names;
+	}
+
+	string[]@ care_names() {
+		string[] result;
+		string[]@ files=find_files(dir+"*.plinfo.npc-care");
+		for(uint i=0;i<files.length();i++) {
+			int at=files[i].find(".plinfo.npc-care");if(at<=0)continue;
+			string name=files[i].substr(0,at);if(!playername_valid(name))continue;
+			uint place=0;while(place<result.length() and result[place]<name)place++;result.insert_at(place,name);
+		}
+		return result;
+	}
+
+	private bool read_player(const string&in path,const string&in name,stored_account&out into) {
+		string plain=secure_decode(read_record(path),key);
+		if(plain.empty())return false;
+		stored_account candidate;
+		if(!candidate.deserialise(plain) or candidate.name!=playername_normalise(name))return false;
+		into=candidate;
+		return true;
+	}
+
+	bool load(const string&in name, stored_account&out into) {
+		string p=path_for(name);
+		if(p.empty())return false;
+		// Do not silently roll back an installed primary. A wrong key, wrong
+		// player or bad file must leave it and all recovery material untouched.
+		if(file_exists(p))return read_player(p,name,into);
+		// If a write was interrupted between renames, finish installing a good
+		// stage first. Restore the old backup only when it passes the same check.
+		string[] candidates={p+".tmp",p+".bak"};
+		for(uint i=0;i<candidates.length();i++) {
+			stored_account recovered;
+			if(!read_player(candidates[i],name,recovered))continue;
+			if(!file_move(candidates[i],p))return false;
+			into=recovered;
+			return true;
+		}
+		return false;
+	}
+
+	/* Written to one side and renamed into place, never over the top.
+	 *
+	 * Opening the real file "wb" truncates it before a byte is written, so a
+	 * process that dies mid-save leaves a zero-length or half-written account
+	 * -- a character gone. That was survivable when saving only happened on
+	 * sign-out; with a save every sixty seconds it is sixty times the exposure
+	 * per hour. The reference server hit exactly this and answered it the same
+	 * way (`atomic_write` in its `slib/globals.py`), for the same reason.
+	 */
+	bool save(const stored_account&in acc) {
+		string p = path_for(acc.name);
+		if (p.empty() or directory_exists(p)) return false;
+		string blob = secure_encode(acc.serialise(), key);
+		if (blob.empty()) return false;
+		// Create the index first. If the account write fails, an empty or
+		// stale marker just points at the last valid encrypted record.
+		string marker=p+".npc-care";
+		if(!acc.care_data.empty() and !file_exists(marker)) {
+			file entry;if(!entry.open(marker,"wb"))return false;
+			uint n=entry.write("indexed");entry.close();if(n!=7)return false;
+		}
+		string staged = p + ".tmp";
+		file f;
+		if (!f.open(staged, "wb")) return false;
+		uint bytes = f.write(blob);
+		f.close();
+		if (bytes != blob.length() or read_record(staged) != blob) { file_delete(staged); return false; }
+		string backup = p + ".bak";
+		if (!file_exists(p) and file_exists(backup) and !file_move(backup,p)) { file_delete(staged); return false; }
+		if (file_exists(p)) {
+			if (file_exists(backup) and !file_delete(backup)) { file_delete(staged); return false; }
+			if (!file_move(p,backup)) { file_delete(staged); return false; }
+		}
+		if (file_move(staged,p)) {
+			if (file_exists(backup)) file_delete(backup);
+			if (acc.care_data.empty() and file_exists(marker)) file_delete(marker);
+			return true;
+		}
+		// Recover the last complete record rather than accepting a failed action later.
+		file_delete(staged);
+		if (file_exists(backup)) file_move(backup,p);
+		return false;
+	}
+
+	/* Register. Validation runs here even though the client already checked,
+	 * because a client's opinion is not evidence.
+	 */
+	validation register(const string&in name, const string&in email,
+	                    const string&in salt, const string&in hash,
+	                    int by, int bm, int bd, stored_account&out created) {
+		validation v = check_account_name(name);
+		if (!v.ok) return v;
+		if (!playername_valid(name))
+			return validation(FIELD_NAME, "That name cannot be used.");
+		if (exists(name))
+			return validation(FIELD_NAME, "That name is already taken.");
+		v = check_email(email);
+		if (!v.ok) return v;
+		if (salt.empty() or hash.empty())
+			return validation(FIELD_PASSWORD, "The password was not set correctly.");
+		v = check_birthday(by, bm, bd, DATE_YEAR, DATE_MONTH, DATE_DAY);
+		if (!v.ok) return v;
+
+		stored_account acc;
+		acc.display_name = name;
+		acc.name = playername_normalise(name);
+		acc.email = email;
+		acc.salt = salt;
+		acc.password_hash = hash;
+		acc.birth_year = by;
+		acc.birth_month = bm;
+		acc.birth_day = bd;
+		if (!save(acc)) return validation(FIELD_NAME, "The account could not be saved.");
+		created = acc;
+		return validation();
+	}
+
+	/* The salt to answer a challenge with.
+	 *
+	 * For a real account it is the stored one. For an unknown name it is
+	 * derived from the name, so it is stable across attempts and reveals
+	 * nothing: a probing client cannot tell a wrong guess from a real account
+	 * by watching the salt change.
+	 */
+	string challenge_salt(const string&in name) {
+		stored_account acc;
+		if (load(name, acc)) return acc.salt;
+		return string_hash_sha256(playername_normalise(name) + "|no-such-account");
+	}
+
+	// The proof a client should send: the stored hash bound to this nonce.
+	string expected_proof(const string&in stored_hash, const string&in nonce) {
+		return string_hash_sha256(stored_hash + "|" + nonce);
+	}
+
+	bool verify(const string&in name, const string&in nonce, const string&in proof,
+	            stored_account&out into) {
+		stored_account acc;
+		if (!load(name, acc)) return false;
+		if (proof.empty()) return false;
+		if (expected_proof(acc.password_hash, nonce) != proof) return false;
+		into = acc;
+		return true;
+	}
+}

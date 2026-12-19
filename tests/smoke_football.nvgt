@@ -1,0 +1,78 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37612;
+const string A="footballalpha",B="footballbravo",PASS="Fixture7!x";
+game_server srv;session a,b;
+int failures=0;
+void check(const string&in label,bool pass,const string&in detail="") { tlog((pass?"  PASS  ":"  FAIL  ")+label+(detail.empty()?"":" -> "+detail));if(!pass)failures++; }
+void pump() { srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4); }
+void ticks(uint64 count) { uint64 end=srv.tick+count;while(srv.tick<end)pump(); }
+void clean() {
+    string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}
+}
+bool heard(session@ s,const string&in key) { for(uint i=0;i<s.heard.length();i++)if(s.heard[i].starts_with(key+","))return true;return false; }
+void main() {
+    clean();check("server starts",srv.start(PORT,"football-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();
+    check("both clients enter",a.in_world and b.in_world);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,62,55,90,0);ticks(8);
+    uint64 id=srv.items.drop("ball",63,52,0,srv.tick);world_item@ ball=srv.items.by_id(id);
+    srv.w.add_solid_ref("football practice wall",66,66,51,53,0,5,"brick");
+    a.heard.resize(0);b.heard.resize(0);a.use_selected(0);ticks(6);
+    check("Space kicks a loose ball forward with a sound audible to both peers",@ball!=null and ball.x>63 and heard(@a,"items/drop/ball") and heard(@b,"items/drop/ball"));
+    int furthest=ball.x;bool reversed=false;
+    for(int i=0;i<115;i++) {
+        ticks(1);
+        if(ball.x>furthest)furthest=ball.x;
+        if(ball.x<furthest)reversed=true;
+    }
+    check("ball bounces and loses speed without crossing the brick wall",furthest==65 and reversed and ball.z==0 and srv.items.by_id(id) is ball);
+    srv.items.remove(id);
+    srv.give(A,"ball");a.use_hand(1,"ball");ticks(9);a.use_selected(0);ticks(12);
+    world_item@[]@ nearby=srv.items.within(62,52,0,10);world_item@ thrown;
+    for(uint i=0;i<nearby.length();i++)if(nearby[i].kind=="ball")@thrown=nearby[i];
+    check("Space throws a held ball from the other hand along an airborne arc",a.right_hand.empty() and @thrown!=null and thrown.z>=2);
+    if(@thrown!=null)srv.items.remove(thrown.id);
+    srv.teleport(A,69,50,0,0);srv.teleport(B,69,47,0,0);ticks(12);
+    uint64 off=srv.items.drop("ball",70,50,0,srv.tick);a.move(1,0,false,true);ticks(19);
+    check("a ball to the side does not start balance",a.active_balance==0 and a.y==51);
+    srv.items.remove(off);
+    uint64 foot=srv.items.drop("ball",69,52,0,srv.tick);a.move(1,0,false,true);ticks(15);
+    uint64 token=a.active_balance;
+    check("walking over the lead foot's football starts a server-owned challenge only for that player",token>0 and a.y==51 and b.active_balance==0 and a.balance_events.find("start")>=0);
+    a.balance_tap(token,"up");a.balance_tap(token,"up");a.balance_tap(token,"up");a.move(0,-1,true,true);ticks(15);
+    check("duplicates and ordinary movement do not count as recovery",a.active_balance==token and a.x==69 and a.y==51);
+    a.balance_tap(token+99,"left");a.balance_tap(token,"right");b.balance_tap(token,"left");ticks(10);
+    check("a wrong token or a second client's arrow cannot finish the challenge",a.active_balance==token);
+    a.balance_tap(token,"down");ticks(14);
+    check("three distinct arrows before the deadline recover without falling",a.active_balance==0 and a.balance_events.find("recovered")>=0 and a.balance_events.find("fell")<0);
+    ticks(95);a.balance_events.resize(0);
+    // Movement intent is unreliable by design. Watch the actual server
+    // position and repeat the input like a held arrow until it is applied.
+    // A successful ordinary step through the ball must still fail the test.
+    double x,y,face;
+    srv.where_is(A,x,y,face);
+    for(uint i=0;i<48 and a.active_balance==0 and x==69 and y==51;i++){
+        if(i%8==0)a.move(1,0,false,true);
+        ticks(1);srv.where_is(A,x,y,face);
+    }
+    check("the same football can start a later challenge with a new token",
+        a.active_balance>0 and a.active_balance!=token and x==69 and y==51 and srv.items.by_id(foot)!=null,
+        "token="+a.active_balance+", tile="+x+","+y);
+    ticks(BALL_BALANCE_TICKS-30);
+    check("the second challenge does not expire early",a.active_balance>0 and a.balance_events.find("fell")<0);
+    for(uint i=0;i<45 and (a.balance_events.find("fell")<0 or !heard(@b,"player/fall"));i++)ticks(1);
+    check("missing four seconds ends the challenge with a fall",a.active_balance==0 and a.balance_events.find("fell")>=0 and heard(@b,"player/fall"));
+    for(uint i=0;i<3;i++){a.move(0,1,false,true);ticks(4);}
+    srv.where_is(A,x,y,face);
+    check("movement is blocked while the player is down",x==69 and y==51 and
+        a.notices.find("You are on the ground. Wait to get up.")>=0);
+    ticks(BALL_DOWN_TICKS+5);
+    for(uint i=0;i<48 and x==69;i++){
+        if(i%8==0)a.move(0,1,false,true);
+        ticks(1);srv.where_is(A,x,y,face);
+    }
+    check("the player can walk after getting up",x==70 and y==51 and heard(@b,"player/stand"),"tile="+x+","+y);
+    srv.items.remove(foot);srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

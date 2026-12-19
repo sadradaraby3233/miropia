@@ -1,0 +1,98 @@
+/* Accessible structured editor. Cancellation is separate from a blank field
+ * so Escape never erases an optional greeting. */
+bool live_content_busy=false;
+bool await_content(const string&in phase) {
+    timer patience;
+    while (link.in_world and !link.content_ready and patience.elapsed<6000) { pump_world(); wait(5); }
+    if (!link.content_ready) { say("The live editor did not reply. Check the file again before retrying.",SPEECH_RESPONSE); return false; }
+    if (link.content_phase!=phase) { say(link.content_title,SPEECH_RESPONSE); return false; }
+    return true;
+}
+void finish_content_editor() { live_content_busy=false; }
+void open_live_content_editor() {
+    if (live_content_busy) return;
+    live_content_busy=true;
+    choose_live_content();
+    finish_content_editor();
+}
+void choose_live_content() {
+    ui.reset("Live editor");
+    ui.add("Edit an item", "item"); ui.add("Edit a person's dialogue", "npc");
+    ui.add("Edit a recipe", "recipe"); ui.add("Edit survival rates", "rules");
+    ui.add("Add to the map", "map");
+    string kind=ui.run(@clock);
+    if (kind.empty()) return;
+    if (kind=="map") {
+        string line=ask_text("Map addition","Enter one map statement.","",240);
+        if (!line.empty()) builder.confirm_custom_line(line);
+        return;
+    }
+    string id=kind=="rules"?"rules":ask_text("Authored content","Exact content ID, for example bread or baker_nilo.","",56);
+    if (id.empty()) return;
+    link.edit_content("open",kind,id);
+    if (!await_content("open")) return;
+    string title=link.content_title,first=link.content_first,second=link.content_second,number=link.content_number;
+    string f=kind=="item"?"Spoken item name":kind=="npc"?"What they say when spoken to":kind=="recipe"?"Ingredients as item ID colon count, separated by comma":"Thirst per minute";
+    string s=kind=="item"?"Description":kind=="npc"?"Approach greeting, blank for none":"Hunger per minute";
+    bool ok;
+    first=ask_text_checked(title,f,first,kind=="npc"?220:kind=="recipe"?200:kind=="item"?70:10,ok);
+    if (!ok) { link.edit_content("discard"); return; }
+    if (kind!="recipe") {
+        second=ask_text_checked(title,s,second,kind=="item"?300:kind=="npc"?120:10,ok);
+        if (!ok) { link.edit_content("discard"); return; }
+    }
+    if (kind=="item" or kind=="recipe") {
+        number=ask_text_checked(title,kind=="item"?"Weight in kilograms":"Whole output count",number,10,ok);
+        if (!ok) { link.edit_content("discard"); return; }
+    }
+    link.edit_content("preview",kind,id,first,second,number);
+    if (!await_content("confirm")) { link.edit_content("discard"); return; }
+    string token=link.content_token;
+    ui.reset(link.content_title);
+    ui.add("Discard", "no"); ui.add("Apply now", "yes");
+    if (ui.run(@clock)!="yes") { link.edit_content("discard"); return; }
+    link.edit_content("apply","","","","","",token);
+    if (await_content("applied")) say(link.content_title,SPEECH_RESPONSE);
+}
+
+void open_authored_content_editor() {
+    if (live_content_busy) return;
+    live_content_busy=true;
+    choose_authored_file();
+    finish_content_editor();
+}
+void choose_authored_file() {
+    ui.reset("Authored files");
+    ui.add("Create a new map", "create"); ui.add("Edit a map line for the next world load", "map");
+    ui.add("Edit an item line", "item"); ui.add("Edit a dialogue line", "npc");
+    ui.add("Edit a recipe line", "recipe"); ui.add("Edit a survival rules line", "rules");
+    string kind=ui.run(@clock);
+    if (kind.empty()) return;
+    string id=kind=="rules"?"rules":ask_text("Authored file","Exact file ID without its extension.","",56);
+    if (id.empty()) return;
+    if (kind=="create") {
+        string name=ask_text("New map","Spoken map name.","",70);
+        if (name.empty()) return;
+        string width=ask_text("New map","Whole width from 10 to 256.","40",3);
+        if (width.empty()) return;
+        string height=ask_text("New map","Whole height from 10 to 256.","40",3);
+        if (height.empty()) return;
+        link.edit_content("file_create_map","map",id,name,width,height);
+    } else {
+        string line=ask_text("Authored line","Whole line number. Enter the line after the end to append.","1",4);
+        if (line.empty()) return;
+        link.edit_content("file_read",kind,id,line);
+        if (!await_content("line")) return;
+        bool ok; string old=link.content_first;
+        string revised=ask_text_checked(link.content_title,"Replacement line; blank leaves a blank line.",old,2000,ok);
+        if (!ok) { link.edit_content("discard"); return; }
+        link.edit_content("file_preview",kind,id,revised,old);
+    }
+    if (!await_content("confirm")) { link.edit_content("discard"); return; }
+    string token=link.content_token;
+    ui.reset(link.content_title);
+    ui.add("Discard","no"); ui.add("Apply now","yes");
+    if (ui.run(@clock)!="yes") { link.edit_content("discard"); return; }
+    link.edit_content("file_apply","","","","","",token);
+    if (await_content("applied")) say(link.content_title,SPEECH_RESPONSE);
+}

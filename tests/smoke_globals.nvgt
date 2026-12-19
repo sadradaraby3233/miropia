@@ -1,0 +1,123 @@
+/* Globals must survive being constructed at startup.
+ *
+ * Every other test declares its objects as locals inside main(), which is
+ * constructed long after global initialisation is finished. The real client
+ * declares them at file scope, and AngelScript does not guarantee that a const
+ * in one file is ready when a global object in another is constructed -- so a
+ * member initialised from one throws "Null pointer access" in the constructor
+ * and the game will not start.
+ *
+ * That shipped once. This test exists so it cannot ship twice: everything the
+ * client holds globally is held globally here too.
+ */
+#include "harness.nvgt"
+#include "../client/client_globals.nvgt"
+
+bool watched = false;
+
+// The shape await_reply() uses: spin, change the caller's flag, and see it.
+bool flips(bool& ready) {
+	for (uint i = 0; i < 3; i++) {
+		watched = true;
+		if (ready) return true;
+	}
+	return false;
+}
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	tlog("-- the globals constructed at all --");
+	// Reaching this line at all means no constructor threw during startup.
+	check("startup completed", true);
+	tlog("");
+
+	tlog("-- and are usable --");
+	check("session starts offline", link.state == SESSION_OFFLINE,
+		session_state_name(link.state));
+	check("channel resolves without reading a half-built global",
+		link.effective_channel == DEFAULT_CHANNEL, link.effective_channel);
+	check("the raw member is empty until chosen", link.channel.empty(),
+		"[" + link.channel + "]");
+	check("player has no position yet", me.x == 0.0 and me.y == 0.0);
+	/* The music player holds a sound at file scope. Constructing one before
+	 * the mixers exist must not throw, and it must not decide it is playing.
+	 */
+	check("music is silent before any map has arrived", !tunes.sounding);
+	check("and has no zones", tunes.area_count == 0, "" + tunes.area_count);
+	check("no fires are known", fires.count == 0, "" + fires.count);
+	tlog("");
+
+	tlog("-- the pump is safe before anything installs one --");
+	/* Every modal screen calls this while it waits. It is null until the
+	 * client installs it, and the account screens and the main menu run before
+	 * that -- so calling it early has to be a no-op rather than a crash on the
+	 * first form a new player ever sees.
+	 */
+	pump_the_world();
+	check("calling it uninstalled does nothing and does not throw", true);
+	check("no screen is open at rest", !screen_is_open());
+	check("the menu knows it is not running", !ui.running);
+	check("and neither does the bag", !bag.busy);
+	tlog("");
+
+	tlog("-- a reference watched while it changes must be a live one --");
+	/* `bool&in` is a copy taken at the call, not a view, even with unsafe
+	 * references on. await_reply() in game_loop took one, so every menu that
+	 * waits for the server -- M, K and P -- timed out however fast the answer
+	 * came and blamed the network. Plain `bool&` is the live reference.
+	 */
+	watched = false;
+	check("a bool& sees the caller's variable change", flips(watched));
+	tlog("");
+
+	tlog("-- choosing a channel still works --");
+	link.set_channel("spanish");
+	check("chosen channel sticks", link.effective_channel == "spanish",
+		link.effective_channel);
+	link.set_channel("klingon");
+	check("an invented one falls back", link.effective_channel == DEFAULT_CHANNEL,
+		link.effective_channel);
+	tlog("");
+
+	tlog("-- the actual client prepares a disposable offline world --");
+	const string local_account = "../server/players/offlineprobe.plinfo";
+	if (file_exists(local_account)) file_delete(local_account);
+	config.data_key = "qa-local-world-key-only";
+	clock.start();
+	string host;
+	uint16 port;
+	check("the client starts its own loopback host", prepare_connection(host, port)
+		and hosting and host == "127.0.0.1" and port == DEFAULT_PORT);
+	link.create_account(host, port, "offlineprobe", "Fixture7!x", "qa@example.com", 1995, 3, 3);
+	for (uint i = 0; i < 260 and !link.in_world; i++) { pump_world(); wait(5); }
+	check("offline player enters the world via the real client path", link.in_world and link.place == "your bedroom");
+	if (link.in_world) {
+		double start_y = link.y;
+		link.move(1, 0, false);
+		for (uint i = 0; i < 55; i++) { pump_world(); wait(5); }
+		check("offline movement reaches its own server and comes back", link.y > start_y);
+	}
+	double final_y = link.y;
+	signed_in = link.in_world;
+	close_client_session();
+	check("normal exit clears the client connection and stops its local host",
+	      !hosting and !signed_in and link.state == SESSION_OFFLINE);
+	game_server reopened;
+	bool rebound = reopened.start(port, config.data_key, true);
+	check("another local world can immediately take the same port", rebound);
+	if (rebound) {
+		stored_account saved;
+		check("the closed world saved the final position before releasing its socket",
+		      reopened.accounts.load("offlineprobe", saved) and abs(saved.y - final_y) < 0.1,
+		      saved.y + " vs " + final_y);
+		reopened.shutdown();
+	}
+	if (file_exists(local_account)) file_delete(local_account);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

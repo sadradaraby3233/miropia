@@ -1,0 +1,106 @@
+/* gs_cooking.nvgt - heat, time and a pan. Part of game_server; see
+ * game_server.nvgt.
+ */
+
+mixin class gs_cooking {
+	/* Boil what a held vessel holds.
+	 *
+	 * A pot of water over heat becomes a pot of boiled water. The progress
+	 * lives on the vessel, like cooking's does, so lifting the pot off the
+	 * stove pauses it and putting it back carries on.
+	 *
+	 * Returns true when this vessel was one that boils, so the caller does not
+	 * also try to cook things inside it.
+	 */
+	private bool boil_held(connected_player@ p, int hand, const string&in vessel, uint ticks) {
+		item_detail@ d = details.get(vessel);
+		if (@d == null or !d.holds_anything) return false;
+		for (uint i = 0; i < d.holds_kinds.length(); i++) {
+			string resource = d.holds_kinds[i];
+			int have = p.carrying.count_of(resource);
+			if (have <= 0) continue;
+			recipe@ r = items.recipe_for_raw(resource);
+			if (@r == null) continue;
+			world_item@ vessel_state = items.held_container(p.peer_id, hand, vessel);
+			uint64 before = vessel_state.heat_ticks;
+			vessel_state.heat_ticks += ticks;
+			if (before / 60 != vessel_state.heat_ticks / 60) mark_dirty(p);
+			if (before == 0)
+				notify(p.peer_id, items.display_of(resource) + " starts to steam.", "cooking/boil");
+			if (vessel_state.heat_ticks < r.cook_ticks) return true;
+			vessel_state.heat_ticks = 0;
+			p.carrying.take(resource, have);
+			p.carrying.add(r.cooked, have);
+			mark_dirty(p);
+			notify(p.peer_id, items.display_of(r.cooked) + ", " + have + ".", "ui/notify");
+			send_inventory(p);
+			return true;
+		}
+		return false;
+	}
+
+	/* Cooking, every tick.
+	 *
+	 * A heatable container in a hand, with something cookable inside, held at
+	 * a heat source. Time over heat accumulates on the container, so taking
+	 * the pan off the stove pauses it and putting it back resumes. Raw becomes
+	 * cooked; cooked becomes burnt if left. Each change is heard where the pan
+	 * is and said, so it can be caught in time.
+	 */
+	private void step_cooking(uint ticks) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing) continue;
+			string source = w.heat_at(p.x, p.y, p.z);
+			if (source.empty()) continue;
+			for (int hand = 0; hand < 2; hand++) {
+				string vessel = held(p, hand);
+				if (vessel.empty()) continue;
+				item_kind@ k = items.kind_of(vessel);
+				if (!k.has(ITEM_HEATABLE)) continue;
+				// A vessel that holds a counted resource boils what is in it,
+				// which is a different thing from cooking what is inside a
+				// container: water is a number in the bag, not an object.
+				if (boil_held(p, hand, vessel, ticks)) continue;
+				if (!k.containing) continue;
+				world_item@ pan = items.held_container(p.peer_id, hand, vessel);
+				if (pan.contents.kinds == 0) continue;
+				// As on the reference server, raw food takes priority even if a
+				// cooked item was put in first. Its timer pauses while we cook.
+				string[]@ inside = pan.contents.names_list();
+				string what;
+				recipe@ r;
+				for (uint c=0;c<inside.length();c++) {
+					@r=items.recipe_for_raw(inside[c]);
+					if (@r!=null) { what=inside[c];break; }
+				}
+				bool burning=@r==null;
+				if (burning) for (uint c=0;c<inside.length();c++) {
+					@r=items.recipe_for_cooked(inside[c]);
+					if (@r!=null) { what=inside[c];break; }
+				}
+				if (@r==null) continue;
+				uint64 before=burning?pan.burn_ticks:pan.heat_ticks;
+				uint64 progress=before+ticks;
+				if (before/60!=progress/60) mark_dirty(p);
+				// Heard before it is ruined: the initial overcook cue makes
+				// burning avoidable rather than a surprise.
+				if (before==0)
+					notify(p.peer_id,burning
+						?items.display_of(what)+" is starting to catch. Take it off the heat."
+						:items.display_of(what)+" starts to cook.",
+						burning?"ui/warn":"cooking/fry");
+				if (progress >= (burning?r.burn_ticks:r.cook_ticks)) {
+					// One item per completed interval, including stacks.
+					pan.contents.take(what,1);
+					pan.contents.add(burning?r.burnt:r.cooked,1);
+					progress=0;mark_dirty(p);
+					notify(p.peer_id,items.display_of(what)+(burning?" has burnt.":" is done."),
+						burning?"fire/burn":"ui/notify");
+				}
+				if (burning) pan.burn_ticks=progress;
+				else pan.heat_ticks=progress;
+			}
+		}
+	}
+}

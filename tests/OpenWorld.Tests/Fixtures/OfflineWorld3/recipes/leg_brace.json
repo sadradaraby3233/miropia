@@ -1,7 +1,0 @@
-{
-  "recipe": "leg_brace",
-  "requires": {
-    "wood": 1,
-    "sack": 1
-  }
-}

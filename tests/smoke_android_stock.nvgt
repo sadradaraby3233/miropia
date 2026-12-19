@@ -1,0 +1,90 @@
+#include "harness.nvgt"
+#include "../client/includes/android_preview.nvgt"
+#include "../client/includes/sounds.nvgt"
+int failures=0;
+void check(const string&in name,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+name);if(!ok)failures++;}
+string row(const string&in name,const string&in text){return name+"|"+string_hash_sha256(text)+"|"+text.length()+"\n";}
+void main(){
+    string root="android-stock-test-"+random(100000,999999)+"/",src=root+"assets/",dst=root+"world/";
+    directory_create(src+"server/map");directory_create(src+"sounds/ui");directory_create(dst+"server/players");
+    string map="test authored world contents",motd="test motd",cue_bytes=file_get_contents("../client/sounds/ui/menuclick.ogg");
+    string rows=row("server/map/starting.map",map)+row("server/motd.txt",motd)+row("sounds/ui/menuclick.ogg",cue_bytes);
+    file_put_contents(src+"server/map/starting.map",map);file_put_contents(src+"server/motd.txt",motd);
+    file_put_contents(src+"sounds/ui/menuclick.ogg",cue_bytes);file_put_contents(src+"manifest.txt",rows+row("server/players/live.plinfo","blocked"));
+    check("the whole manifest is checked before any stock file is written",!android_extract_stock(src,dst) and !file_exists(dst+"server/map/starting.map"));
+    check("manifest paths cannot escape the app world",!android_stock_name("server/map/../other.map") and !android_stock_name("/sounds/voice.ogg"));
+    file_put_contents(src+"manifest.txt",rows);
+    file_put_contents(src+"server/map/starting.map","wrong check sum");
+    check("damaged stock files cannot become the live map",!android_extract_stock(src,dst) and !file_exists(dst+"server/map/starting.map"));
+    file_put_contents(src+"server/map/starting.map",map);
+    check("first launch extracts stock world and the original audio",android_extract_stock(src,dst) and file_get_contents(dst+"server/map/starting.map")==map and file_get_contents(dst+"sounds/ui/menuclick.ogg")==cue_bytes);
+    sound_library files;files.scan(dst+"sounds/");check("normal audio library can enumerate extracted assets",files.has("ui/menuclick"));
+    file_put_contents(dst+"server/map/starting.map","custom player map");
+    check("retry never overwrites a player's edited map",android_extract_stock(src,dst) and file_get_contents(dst+"server/map/starting.map")=="custom player map");
+    string world_map=dst+"server/map/starting.map",backup=world_map+".builder-bak";
+    bool staged=file_move(world_map,backup);
+    check("interrupted authored changes remain available for server recovery",staged and android_extract_stock(src,dst) and !file_exists(world_map) and file_get_contents(backup)=="custom player map");
+    if(staged)file_move(backup,world_map);
+    if(PLATFORM.lower().find("linux")>=0){
+        check("first launch creates a local key from operating-system entropy",android_preview_key(dst) and file_get_contents(dst+"datakey.txt").length()==64);
+        string key=file_get_contents(dst+"datakey.txt");
+        check("reopen retains the existing key",android_preview_key(dst) and file_get_contents(dst+"datakey.txt")==key);
+        file_delete(dst+"datakey.txt");
+        string settings=dst+"settings.ini",players=dst+"server/players/";
+        string[] artifacts={players+"fixture.plinfo",players+"fixture.plinfo.bak",players+"fixture.plinfo.tmp",
+            players+"help-desk.dat.editor-bak",settings,settings+".nvgt-bak",settings+".nvgt-stage"};
+        for(uint i=0;i<artifacts.length();i++){
+            file_put_contents(artifacts[i],"test fixture only");
+            check("missing key is never replaced for "+artifacts[i],!android_preview_key(dst,settings)
+                and !file_exists(dst+"datakey.txt") and file_get_contents(artifacts[i])=="test fixture only");
+            file_delete(artifacts[i]);
+        }
+    }
+    string receipt=dst+ANDROID_STOCK_RECEIPT;
+    check("clean install recorded its exact stock package",file_get_contents(receipt)==rows);
+    string new_map="updated shipped map",new_motd="updated shipped motd",notice="new packaged doc";
+    string rows2=row("server/map/starting.map",new_map)+row("server/motd.txt",new_motd)
+        +row("sounds/ui/menuclick.ogg",cue_bytes)+row("dist/changelog.txt",notice);
+    directory_create(src+"dist");file_put_contents(src+"dist/changelog.txt",notice);
+    file_put_contents(src+"server/map/starting.map",new_map);file_put_contents(src+"server/motd.txt",new_motd);
+    file_put_contents(src+"manifest.txt",rows2);
+    file_put_contents(dst+"server/motd.txt","player-authored motd");
+    check("a package update keeps the edited map and MOTD, seeds additive content and records the new package",
+        android_extract_stock(src,dst) and file_get_contents(world_map)=="custom player map"
+        and file_get_contents(dst+"server/motd.txt")=="player-authored motd"
+        and file_get_contents(dst+"dist/changelog.txt")==notice and file_get_contents(receipt)==rows2);
+
+    // The next upgrade starts with genuine stock, and the previous one is
+    // stopped at the rename step. All motions here are within the test world.
+    file_put_contents(world_map,new_map);
+    string later_map="later shipped map",rows3=rows2.replace(row("server/map/starting.map",new_map),row("server/map/starting.map",later_map));
+    file_put_contents(src+"manifest.txt",rows3);
+    file_put_contents(src+"server/map/starting.map","wrong bytes for new digest");
+    check("a corrupted new asset leaves the previous stock file and receipt intact",!android_extract_stock(src,dst)
+       and file_get_contents(world_map)==new_map and file_get_contents(receipt)==rows2);
+    file_put_contents(src+"server/map/starting.map",later_map);
+    bool interrupted=file_move(world_map,world_map+ANDROID_STOCK_BACKUP) and file_move(receipt,receipt+ANDROID_STOCK_BACKUP);
+    check("retry restores an interrupted stock and receipt rename before upgrading",
+       interrupted and android_extract_stock(src,dst) and file_get_contents(world_map)==later_map
+       and file_get_contents(receipt)==rows3 and !file_exists(world_map+ANDROID_STOCK_BACKUP));
+    check("reopening this package leaves its stock and custom files unchanged",
+       android_extract_stock(src,dst) and file_get_contents(world_map)==later_map and file_get_contents(dst+"server/motd.txt")=="player-authored motd");
+    // Install over an old beta with no receipt. None of its assets can be
+    // identified as previously shipped just from the paths.
+    file_delete(receipt);file_put_contents(world_map,map);
+    check("pre-receipt worlds keep their existing map even if it resembles older stock",
+       android_extract_stock(src,dst) and file_get_contents(world_map)==map and file_get_contents(receipt)==rows3);
+    file_delete(world_map);file_put_contents(world_map+ANDROID_STOCK_BACKUP,"unknown recovery bytes");
+    check("an unverified rollback is kept and never concealed by fresh stock",
+       !android_extract_stock(src,dst) and !file_exists(world_map) and file_get_contents(world_map+ANDROID_STOCK_BACKUP)=="unknown recovery bytes");
+    file_delete(world_map+ANDROID_STOCK_BACKUP);
+    file_delete(receipt);
+    for (uint i=0;i<2;i++){
+        string here=i==0?src:dst;
+        file_delete(here+"server/map/starting.map");file_delete(here+"server/motd.txt");file_delete(here+"sounds/ui/menuclick.ogg");
+        file_delete(here+"dist/changelog.txt");directory_delete(here+"dist");
+        file_delete(here+"manifest.txt");file_delete(here+"server/players/fixture.plinfo");file_delete(here+"datakey.txt");
+        directory_delete(here+"sounds/ui");directory_delete(here+"sounds");directory_delete(here+"server/map");directory_delete(here+"server/players");directory_delete(here+"server");directory_delete(here);
+    }
+    directory_delete(root);tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}

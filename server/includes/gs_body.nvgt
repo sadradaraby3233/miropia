@@ -1,0 +1,372 @@
+/* gs_body.nvgt - health, injury, and getting up again.
+ *
+ * Landing speed hurts, whether from a drop or a bike; fast enough breaks a
+ * leg. Health heals quietly and H asks. Zero health is blacking out and
+ * waking at home. Part of game_server; see game_server.nvgt.
+ */
+
+/* The body.
+ *
+ * Landing speed is what hurts, not height: the same number serves a fall, a
+ * jump off something, and being thrown from a bike. A standing jump lands at
+ * about 4 m/s, so the safe speed sits above that with room to spare, and
+ * every metre per second over it costs health. Fast enough and the leg goes,
+ * which halves walking for a while -- a consequence that is heard on every
+ * step rather than a number that quietly recovers.
+ *
+ * Health at zero is not death. There is nothing yet that death would take
+ * away to make it mean anything, so it is blacking out and waking at home
+ * with a little health and everything you carried.
+ */
+/* A THOUSAND, NOT A HUNDRED
+ * -------------------------
+ * Every damage figure below is scaled with it, so the game is exactly as
+ * survivable as it was: a fall that took a third of you still takes a third of
+ * you. What the bigger number buys is resolution, and there is one thing that
+ * needs it -- the heartbeat. Its pace is a function of what fraction of you is
+ * left, and on a scale of a hundred that fraction moves in visible jumps.
+ *
+ * If the intent was to be *tougher* rather than more finely measured, the
+ * change is to leave the damage constants where they were; they are all in
+ * this block on purpose so that is one edit.
+ */
+const int HEALTH_MAX = 1000;
+const double SAFE_LANDING_SPEED = 6.0;      // m/s
+
+const double DAMAGE_PER_MS = 80.0;          // health per m/s over safe
+const double BREAK_SPEED = 9.0;             // m/s: the leg breaks
+
+const double CRASH_DAMAGE_PER_MS = 50.0;    // per m/s over the bike's throw speed
+const int CRASH_BASE_DAMAGE = 100;
+
+const double CRASH_BREAK_SPEED = 12.0;      // m/s on a bike
+const uint64 HEAL_EVERY_TICKS=3*TICK_RATE; // ten health every three seconds
+
+const uint64 BONE_MEND_TICKS = 60 * 60 * 6; // six minutes
+const uint64 SUPPORTED_MEND_TICKS = 30 * 60;
+const int RESPAWN_HEALTH = 300;
+
+/* THE HEARTBEAT: HOW HURT YOU ARE, WITHOUT A NUMBER
+ * -------------------------------------------------
+ * Below half health you can hear your own pulse, and it quickens as you get
+ * worse -- twenty seconds apart at half, half a second apart at a twentieth.
+ * Taken from Vengeance of the Mocking Jay, which has the good idea here: the
+ * *rate* is the readout. Nothing is said, nothing is counted, and you know
+ * roughly how close you are without asking and without being told.
+ *
+ * That is the shape aidocks/01 wants. H still gives you the number when you
+ * want the number; this is the thing you feel while you are running away.
+ *
+ * The scale is clamped at a twentieth, because below that a faster pulse would
+ * stop being information and start being an alarm -- and an alarm that cannot
+ * be turned off is exactly what the community thread complains about.
+ */
+const int HEARTBEAT_FROM_PERCENT = 50;      // heard at or below this
+const int HEARTBEAT_FLOOR_PERCENT = 5;      // and no faster than this implies
+const uint64 HEARTBEAT_SLOWEST_TICKS = 1200;  // twenty seconds
+const uint64 HEARTBEAT_FASTEST_TICKS = 30;    // half a second
+
+/* How long until the next beat, given how much of you is left.
+ *
+ * Linear between the two ends, which is what the reference does and is right:
+ * what a listener tracks is the change, and a linear ramp makes "getting
+ * worse" and "getting better" sound like the same amount of difference
+ * wherever on the scale you are.
+ */
+uint64 heartbeat_interval(int health, int max_health) {
+	if (max_health <= 0) return HEARTBEAT_SLOWEST_TICKS;
+	int percent = health * 100 / max_health;
+	if (percent > HEARTBEAT_FROM_PERCENT) return 0;   // not heard at all
+	if (percent < HEARTBEAT_FLOOR_PERCENT) percent = HEARTBEAT_FLOOR_PERCENT;
+	int span = HEARTBEAT_FROM_PERCENT - HEARTBEAT_FLOOR_PERCENT;
+	int into = HEARTBEAT_FROM_PERCENT - percent;
+	uint64 range = HEARTBEAT_SLOWEST_TICKS - HEARTBEAT_FASTEST_TICKS;
+	return HEARTBEAT_SLOWEST_TICKS - range * into / span;
+}
+
+/* Coming off something moving.
+ *
+ * The damage is per metre per second you were carrying when you left it, and
+ * the recovery is the time to pick yourself up once the sliding has stopped.
+ * How long the slide itself lasts is not a constant: it is v over a, and a is
+ * the ground.
+ */
+const double BAIL_DAMAGE_PER_MS = 4.0;
+const uint64 BAIL_RECOVERY_TICKS = 90;      // a second and a half to get up
+// How often the ground is heard going past while you are sliding along it.
+const uint64 SCRAPE_EVERY_TICKS = 12;
+
+mixin class gs_body {
+	// --- Riding ---
+
+	private bool is_down(connected_player@ p) {
+		return p.down_until != 0 and clock.tick_count < p.down_until;
+	}
+
+	/* Refuse an action while on the ground after a crash.
+	 *
+	 * Said once per fall, not once per refused key: a held arrow would
+	 * otherwise repeat it four times a second for the whole time down.
+	 */
+	private bool refuse_if_down(connected_player@ p) {
+		if (!is_down(p)) return false;
+		if (!p.down_told) {
+			notify(p.peer_id, "You are on the ground. Wait to get up.");
+			p.down_told = true;
+		}
+		return true;
+	}
+
+	// --- The body ---
+
+	/* Take damage.
+	 *
+	 * Everything that hurts comes through here, so the words, the sound, the
+	 * log line and blacking out live in one place.
+	 */
+	private void hurt(connected_player@ p, int amount, const string&in cause, bool breaks_leg) {
+		if(!feature_on("injuries"))breaks_leg=false;
+		if (amount <= 0 and !breaks_leg) return;
+		p.health -= amount;
+		string text = cause + " hurts.";
+		if (breaks_leg and !p.leg_broken) {
+			p.bone_mend_at = clock.tick_count + BONE_MEND_TICKS;
+			text += " Your leg breaks.";
+		} else if (breaks_leg) {
+			text += " Your leg takes it badly.";
+		}
+		log("HURT " + p.name + " " + amount + " from " + cause + ", health " + p.health);
+		if (p.health <= 0) { black_out(p, text); return; }
+		string sound_made = breaks_leg ? "player/bonebreak" : "player/hurt";
+		notify(p.peer_id, text + " Health " + p.health + ".", sound_made);
+		heard_by_others(p, sound_made);
+	}
+
+	private int mend_remaining(uint64 deadline) {
+		return deadline > clock.tick_count ? int(deadline - clock.tick_count) : 0;
+	}
+
+	private void fracture(connected_player@ p, const string&in part) {
+		if(!feature_on("injuries"))return;
+		uint64 deadline = clock.tick_count + BONE_MEND_TICKS;
+		if (part == "arm" and p.arm_mend_at == 0) {
+			p.arm_mend_at = deadline;
+			notify(p.peer_id, "Your arm is fractured. An arm splint can help.", "player/bonebreak");
+		} else if (part == "ribs" and p.rib_mend_at == 0) {
+			p.rib_mend_at = deadline;
+			notify(p.peer_id, "Your ribs are fractured. A rib support can help.", "player/bonebreak");
+		} else if (part == "skull" and p.skull_mend_at == 0) {
+			p.skull_mend_at = deadline;
+			notify(p.peer_id, "Your skull is fractured. A head support can help.", "player/bonebreak");
+		} else return;
+		mark_dirty(p);
+	}
+
+	private void bump_head_on(connected_player@ p,double closing_speed) {
+		// Light damage for a deliberate direct hit, never for a diagonal graze,
+		// a person or a loose item. Use a three-second streak for a fracture.
+		if(closing_speed<0.8)return;
+		int damage=int(floor(closing_speed*5.0+0.0001));
+		p.health = p.health > damage ? p.health - damage : 1;
+		if (clock.tick_count - p.last_head_bump > 3 * TICK_RATE) p.head_bumps = 0;
+		p.last_head_bump = clock.tick_count;
+		if (++p.head_bumps >= 5) { p.head_bumps = 0; fracture(p, "skull"); }
+		mark_dirty(p);
+	}
+
+    // A pill restores health only. Keep hands, health, and the stored account
+    // together if saving fails; the fracture timers are never changed here.
+    private bool use_health_medicine(connected_player@ p,int hand,item_detail@ d) {
+        if(d.use_does!="restore_health" or d.use_amount<=0)return false;
+        if(p.health>=HEALTH_MAX) { notify(p.peer_id,"Your health is already full.");return true; }
+        string what=held(p,hand);int before=p.health;
+        int amount=d.use_amount>HEALTH_MAX-before?HEALTH_MAX-before:d.use_amount;
+        p.health+=amount;
+        if(hand==0)p.left_hand="";else p.right_hand="";
+        if(!persist(p)) {
+            p.health=before;
+            if(hand==0)p.left_hand=what;else p.right_hand=what;
+            notify(p.peer_id,"Your health and hands could not be saved. You kept the "+items.display_of(what)+".");
+            return true;
+        }
+        items.clear_held_container(p.peer_id,hand);
+        send_hands(p);
+        notify(p.peer_id,"You take the "+items.display_of(what)+". Your health is now "+(p.health*100/HEALTH_MAX)+" percent.");
+        return true;
+    }
+
+	private bool use_injury_support(connected_player@ p, int hand, item_detail@ d) {
+		string part;
+		uint64 due;
+		if (d.use_does == "support_leg") { part = "leg"; due = p.bone_mend_at; }
+		else if (d.use_does == "support_arm") { part = "arm"; due = p.arm_mend_at; }
+		else if (d.use_does == "support_ribs") { part = "ribs"; due = p.rib_mend_at; }
+		else if (d.use_does == "support_skull") { part = "skull"; due = p.skull_mend_at; }
+		else return false;
+		if (due == 0) {
+			notify(p.peer_id, "Your " + part + (part == "ribs" ? " are" : " is") + " not fractured.");
+			return true;
+		}
+		if (due <= clock.tick_count + SUPPORTED_MEND_TICKS) {
+			notify(p.peer_id, "Your " + part + (part == "ribs" ? " are" : " is") + " already close to mending.");
+			return true;
+		}
+		uint64 supported = clock.tick_count + SUPPORTED_MEND_TICKS;
+		if (part == "leg") p.bone_mend_at = supported;
+		else if (part == "arm") p.arm_mend_at = supported;
+		else if (part == "ribs") p.rib_mend_at = supported;
+		else p.skull_mend_at = supported;
+		string name = items.display_of(held(p, hand));
+		set_held(p, hand, "");
+		mark_dirty(p);
+		send_hands(p, "You put on the " + name + ". Your " + part + " should mend in about 30 seconds.");
+		return true;
+	}
+
+    private void reset_body_to_spawn(connected_player@ p) {
+        put_down_vehicle(p);release_npc_patient(p,true);finish_balance(p,"canceled");
+        p.x=spawn_x;p.y=spawn_y;p.z=spawn_z;p.facing=spawn_facing;
+        p.airborne=false;p.vz=0.0;p.jump_speed=0.0;p.slide_speed=0.0;
+        p.fell.reset();p.flew.reset();p.slid.reset();
+        p.down_until=0;p.down_told=false;p.prop_recover_until=0;
+        p.sitting=false;let_go(p);cancel_pending_step(p);
+    }
+
+	/* Health gone: wake at home with a little of it and everything carried. */
+	private void black_out(connected_player@ p, const string&in why) {
+		reset_body_to_spawn(p);
+		p.health = RESPAWN_HEALTH;
+		p.bone_mend_at = p.arm_mend_at = p.rib_mend_at = p.skull_mend_at = 0;
+		p.head_bumps = 0;
+		mark_dirty(p);
+		p.last_heal_tick = clock.tick_count;
+		log("BLACKOUT " + p.name);
+		notify(p.peer_id, why + " You black out. You wake at home. Health "
+			+ p.health + ".", "player/blackout");
+		send_state(p, "");
+	}
+
+	/* Heal a little, quietly, and mend bones when their time is up.
+	 *
+	 * Silent on purpose: a voice saying "health 53" every three seconds is
+	 * exactly the kind of chatter aidocks/01 forbids. H asks.
+	 */
+	/* Everybody who can hear their own pulse, hearing it.
+	 *
+	 * Sent as a sound with no words attached, because it is not a message. It
+	 * is heard by you and by nobody else: your heartbeat is not a thing the
+	 * room can hear, and broadcasting it would give away a hurt player's
+	 * position to anyone nearby.
+	 */
+	private void step_heartbeats() {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing) continue;
+			uint64 interval = heartbeat_interval(p.health, HEALTH_MAX);
+			if (interval == 0) { p.last_heartbeat_tick = 0; continue; }
+			if (p.last_heartbeat_tick != 0
+				and clock.tick_count - p.last_heartbeat_tick < interval) continue;
+			p.last_heartbeat_tick = clock.tick_count == 0 ? 1 : clock.tick_count;
+			notify(p.peer_id, "", "player/heartbeat");
+		}
+	}
+
+	/* Everybody still sliding, slid along, every tick.
+	 *
+	 * Friction is the whole of it: the speed comes off at a constant rate and
+	 * what is left carries you that much further. Hitting something ends it at
+	 * once, because a body that reaches a wall with speed left is a body
+	 * against that wall.
+	 */
+	private void step_sliding(uint ticks) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing or !p.sliding) continue;
+			for (uint t = 0; t < ticks and p.slide_speed > 0.0; t++) {
+				int dx = heading_dx(p.slide_dir), dy = heading_dy(p.slide_dir);
+				/* A tick of sliding is a fraction of a tile. The speed is a
+				 * rate and stays real; where the body is is a tile and stays
+				 * whole, and `slid` holds the difference between them.
+				 */
+				int hops = p.slid.advance(p.slide_speed * TICK_SECONDS);
+				move_result m;
+				m.x = p.x; m.y = p.y; m.z = p.z; m.moved = hops == 0;
+				for (int h = 0; h < hops; h++) {
+					// Past the things lying about, including the one you came off.
+					m = w.try_move(p.x, p.y, p.z, dx, dy, AREA_ITEM);
+					if (m.blocked) break;
+					p.x = m.x; p.y = m.y;
+				}
+				if (m.blocked) {
+					/* Into something, at whatever was left. A body barely
+					 * bounces, so nearly all of it goes into the wall rather
+					 * than back into you.
+					 */
+					double into = p.slide_speed;
+					p.slide_speed = 0.0;
+					heard_at(p, "walls/" + m.blocker_material, m.blocker_x, m.blocker_y, p.z);
+					notify(p.peer_id, "", "walls/" + m.blocker_material);
+					if (into > SAFE_LANDING_SPEED)
+						hurt(p, int((into - SAFE_LANDING_SPEED) * DAMAGE_PER_MS),
+							"Hitting " + m.blocker_name, into >= BREAK_SPEED);
+					break;
+				}
+				p.x = m.x; p.y = m.y;
+				p.slide_speed -= body_slide_decay() * TICK_SECONDS;
+				if (p.slide_speed < SLIDE_MIN_SPEED) { p.slide_speed = 0.0; break; }
+			}
+			// The ground going past, heard while there is still speed in it.
+			if (p.sliding and clock.tick_count - p.last_scrape_tick >= SCRAPE_EVERY_TICKS) {
+				p.last_scrape_tick = clock.tick_count;
+				string surface = w.surface_at(p.x, p.y, p.z);
+				notify(p.peer_id, "", "player/drag");
+				heard_at(p, "tiles/" + surface + "/land", p.x, p.y, p.z);
+			}
+			send_state(p, "");
+		}
+	}
+
+	private void step_body() {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing) continue;
+            if(clock.tick_count-p.last_heal_tick>=HEAL_EVERY_TICKS) {
+                uint64 periods=(clock.tick_count-p.last_heal_tick)/HEAL_EVERY_TICKS;
+                p.last_heal_tick+=periods*HEAL_EVERY_TICKS;
+                if(p.health>0 and p.health<HEALTH_MAX) {
+                    int amount=periods>100?HEALTH_MAX:int(periods)*10;
+                    p.health=p.health+amount<HEALTH_MAX?p.health+amount:HEALTH_MAX;
+                    mark_dirty(p);
+                }
+            }
+			if (p.leg_broken and clock.tick_count >= p.bone_mend_at) {
+				p.bone_mend_at = 0;
+				mark_dirty(p);
+				notify(p.peer_id, "Your leg has mended.", "player/mend");
+			}
+			if (p.arm_mend_at != 0 and mend_remaining(p.arm_mend_at) == 0) {
+				p.arm_mend_at = 0; mark_dirty(p); notify(p.peer_id, "Your arm has mended.", "player/mend");
+			}
+			if (p.rib_mend_at != 0 and mend_remaining(p.rib_mend_at) == 0) {
+				p.rib_mend_at = 0; mark_dirty(p); notify(p.peer_id, "Your ribs have mended.", "player/mend");
+			}
+			if (p.skull_mend_at != 0 and mend_remaining(p.skull_mend_at) == 0) {
+				p.skull_mend_at = 0; mark_dirty(p); notify(p.peer_id, "Your skull has mended.", "player/mend");
+			}
+		}
+	}
+
+	private void do_health(connected_player@ p) {
+		string text = "Health " + p.health + " of " + HEALTH_MAX + ".";
+		if (p.leg_broken) {
+			uint64 left = p.bone_mend_at > clock.tick_count ? p.bone_mend_at - clock.tick_count : 0;
+			uint minutes = uint((left + 3599) / 3600);
+			text += " Your leg is broken, " + (minutes <= 1 ? "under a minute" : minutes + " minutes")
+				+ " from mending.";
+		}
+		if (p.arm_mend_at != 0) text += " Your arm is fractured. An arm splint helps it mend faster.";
+		if (p.rib_mend_at != 0) text += " Your ribs are fractured. A rib support helps them mend faster.";
+		if (p.skull_mend_at != 0) text += " Your skull is fractured. A head support helps it mend faster.";
+		notify(p.peer_id, text+care_status(p));
+	}
+}

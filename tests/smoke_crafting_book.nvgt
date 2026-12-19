@@ -1,0 +1,49 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+game_server srv;
+session a;
+const uint16 PORT = 37528;
+int failures = 0;
+void check(const string&in label, bool ok) {
+    tlog((ok ? "  PASS  " : "  FAIL  ") + label);
+    if (!ok) failures++;
+}
+void pump(uint count = 25) {
+    for (uint i = 0; i < count; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+void main() {
+    string acct = "../server/players/bookreader.plinfo";
+    if (file_exists(acct)) file_delete(acct);
+    check("server started", srv.start(PORT, "test-local-key-never-packaged", true));
+    srv.set_quiet();
+    a.create_account("127.0.0.1", PORT, "bookreader", "Fixture7!x", "book@example.com", 1995, 3, 3);
+    for (uint i = 0; i < 260 and !a.in_world; i++) pump(1);
+    check("signed into the starting house", a.in_world and a.place == "your bedroom");
+    a.use_selected(0); pump();
+    check("Space reads the physical book in front of spawn", a.menu_fresh and a.menu_name == CRAFTING_BOOK_KIND);
+    check("the menu uses the loaded ingredients and output names",
+        a.menu_items.find("Materials: clay. Requires") >= 0 and a.menu_items.find("Containers: pot. Requires 2 clay.") >= 0);
+    check("reading neither picks up nor consumes the book", a.left_hand.empty() and a.right_hand.empty());
+    a.menu_fresh = false;
+    srv.teleport("bookreader", 6, 5, 0); pump();
+    a.use_selected(0); pump();
+    check("a book underfoot can be reread", a.menu_fresh and a.menu_name == CRAFTING_BOOK_KIND);
+    srv.teleport("bookreader", 6, 4, 0); pump();
+    a.pick_up(0); pump();
+    a.use_hand(0, CRAFTING_BOOK_KIND); pump();
+    a.menu_fresh = false;
+    a.interact(); pump();
+    check("T reads a held book without consuming it", a.menu_fresh and a.left_hand == CRAFTING_BOOK_KIND);
+    a.pick_menu(CRAFTING_BOOK_KIND, "0"); pump();
+    check("recipe rows do not change hands or craft anything", a.left_hand == CRAFTING_BOOK_KIND and a.right_hand.empty());
+    a.menu_fresh = false;
+    srv.drop_in_front("bookreader", "mug"); a.pick_up(1); pump();
+    a.use_hand(1, "mug"); pump();
+    a.interact(); pump();
+    check("held reading asks to free the other hand", !a.menu_fresh and a.notices.find("Free your other hand to open the crafting book.") >= 0);
+    srv.shutdown();
+    if (file_exists(acct)) file_delete(acct);
+    tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+    tlog_close();
+}

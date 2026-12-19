@@ -1,0 +1,252 @@
+/* options.nvgt - the settings screen.
+ *
+ * Built on the pattern from Vengeance of the Mocking Jay: one audio_form per
+ * category, a tab panel listing the categories, and the selected category
+ * embedded as a subform. That is the right shape for this -- it is the
+ * "genuinely multi-control dialogue" that aidocks/02 reserves audio_form for,
+ * and flat menus would make changing six volumes miserable.
+ *
+ * Two rules it follows, both from that reference:
+ *
+ *   1. The loop is pumped, not blocked. Even reached from the main menu, this
+ *      calls the frame limiter every iteration; the reference calls
+ *      game_loops() here too, netloop() included, which is what keeps a
+ *      connected peer alive. Ours has no peer yet -- when it does, this is
+ *      already the right shape.
+ *   2. Nothing is applied until Save. Cancel and Escape leave every setting as
+ *      it was, so a player can explore the screen without consequence.
+ */
+
+#include "form.nvgt"
+#include "dialog.nvgt"
+#include "settings_store.nvgt"
+#include "world_audio.nvgt"
+#include "../../shared/tick.nvgt"
+
+string options_saved_message(bool saved) {
+	return saved ? "Settings saved" : "The options could not be saved.";
+}
+
+/* Decibels are what the mixer wants; 0 to 100 is what a person wants.
+ * Converted at the edge so neither side has to know about the other.
+ */
+double db_to_slider(double db) {
+	double v = db + 100.0;
+	if (v < 0.0) v = 0.0;
+	if (v > 100.0) v = 100.0;
+	return v;
+}
+
+double slider_to_db(double slider) {
+	double v = slider - 100.0;
+	if (v > 0.0) v = 0.0;
+	if (v < -100.0) v = -100.0;
+	return v;
+}
+
+funcdef void options_account_callback();
+
+class form_category {
+	string name;
+	audio_form@ fc;
+	form_category(const string&in n, audio_form@ f) {
+		this.name = n;
+		@this.fc = @f;
+	}
+}
+
+void show_options(tick_clock@ clock, options_account_callback@ set_account = null) {
+	audio_form f, general, speech, menus, sound_tab, account, values;
+
+	/* --- Account ---
+	 *
+	 * Set account is for an account that already exists: it asks for the
+	 * name and password once and keeps what log in needs, so log in never
+	 * asks. Forget clears that, for a shared computer.
+	 */
+	account.create_window();
+	// A button rather than a text box: it is only read, and pressing it
+	// says it again.
+	int a_status = account.create_button("&Current account: "
+		+ (config.has_saved_signin ? config.last_account : "none set"));
+	int a_set = account.create_button("&Set account");
+	int a_forget = account.create_button("&Forget the saved account");
+	// Not built yet: there is no email sending to reset with. Says so.
+	int a_forgot = account.create_button("Forgot my &password");
+
+	// --- General ---
+	general.create_window();
+	int g_turn = general.create_slider("&Turn amount in degrees", config.turn_degrees, 15, 90, "", 15);
+	int g_turnwalk = general.create_checkbox("Turn &while walking", config.turn_while_walking, false);
+	int g_confirm = general.create_checkbox("Confirm before e&xiting", config.confirm_on_exit, false);
+
+	// --- Speech ---
+	speech.create_window();
+	int s_sr = speech.create_checkbox("Use &screen reader when available", config.use_screen_reader, false);
+	int s_verb = speech.create_list("&Verbosity");
+	speech.add_list_item(s_verb, "Terse");
+	speech.add_list_item(s_verb, "Normal");
+	speech.add_list_item(s_verb, "Verbose");
+	speech.set_list_position(s_verb, config.verbosity);
+	int s_voice = speech.create_button("Configure &voice, rate and volume");
+
+	// --- Menu ---
+	menus.create_window();
+	int m_wrap = menus.create_checkbox("&Wrap around at the ends of menus", config.menu_wrap, false);
+	int m_letter = menus.create_checkbox("Jump by first &letter", config.menu_first_letter_nav, false);
+	int m_repeat = menus.create_checkbox("&Repeat the item at a menu edge", config.menu_repeat_boundary, false);
+
+	/* --- Sound ---
+	 *
+	 * Volumes are decibels internally, where 0 is loudest and -100 is silence.
+	 * That is NVGT's scale and it is the right one for the mixer, but it is a
+	 * poor thing to hand a player: a slider that runs from minus one hundred up
+	 * to zero reads backwards, and "volume minus forty" means nothing spoken
+	 * aloud. The slider is 0 to 100 and converts at the boundary.
+	 */
+	sound_tab.create_window();
+	int v_master = sound_tab.create_slider("&Master volume", db_to_slider(config.volume_master), 0, 100);
+	int v_speech = sound_tab.create_slider("&Speech volume", db_to_slider(config.volume_speech), 0, 100);
+	int v_sfx = sound_tab.create_slider("Sound &effects volume", db_to_slider(config.volume_sfx), 0, 100);
+	int v_amb = sound_tab.create_slider("&Ambience volume", db_to_slider(config.volume_ambience), 0, 100);
+	int v_music = sound_tab.create_slider("M&usic volume", db_to_slider(config.volume_music), 0, 100);
+	int v_ui = sound_tab.create_slider("&Interface volume", db_to_slider(config.volume_ui), 0, 100);
+	// A toggle, never a mandate. See aidocks/06 section 1 -- HRTF can be an
+	// accessibility problem for hearing and audio-processing reasons, and
+	// deciding that for the player is not ours to do.
+	int v_hrtf = sound_tab.create_checkbox("Use &HRTF for 3d audio", config.hrtf, false);
+	// A diagnostic, kept in the open: if the game crashes, try it off.
+	int v_pool = sound_tab.create_checkbox("Use the sound &pool. Leave on; off is for diagnosing sound problems. Takes effect next log in", config.audio_pool, false);
+
+	f.create_window("Options", false, false);
+	/* --- Values ---
+	 *
+	 * How measurements are *said*, and nothing more. The world is whole 50 cm
+	 * units whichever of these is picked, and a weight is kilograms whichever
+	 * is picked -- these choose the sentence, not the model. A setting that
+	 * reached back into the coordinate system would be a second world that
+	 * only some players have.
+	 *
+	 * Lists rather than sliders or checkboxes: these are a choice from a fixed
+	 * set, which is what a list is for, and the options come from
+	 * shared/measure.nvgt so this screen cannot offer one the formatter does
+	 * not know how to say.
+	 */
+	values.create_window();
+	int v_sizing = values.create_list("&Sizing metric, for sizes and distances");
+	for (uint i = 0; i < SIZING_NAMES.length(); i++)
+		values.add_list_item(v_sizing, SIZING_NAMES[i], "",
+			-1, int(i) == config.sizing_metric, true);
+	values.set_list_position(v_sizing, config.sizing_metric);
+	int v_weight = values.create_list("&Weight metric");
+	for (uint i = 0; i < WEIGHT_NAMES.length(); i++)
+		values.add_list_item(v_weight, WEIGHT_NAMES[i], "",
+			-1, int(i) == config.weight_metric, true);
+	values.set_list_position(v_weight, config.weight_metric);
+
+	int categories_list = f.create_tab_panel("Categor&y");
+	int category_display = f.create_subform("Account", @account);
+	int b_save = f.create_button("&Save settings", true);
+	int b_cancel = f.create_button("&Cancel", false, true);
+
+	form_category@[] categories = {
+		form_category("Account", @account),
+		form_category("General", @general),
+		form_category("Speech", @speech),
+		form_category("Menu", @menus),
+		form_category("Sound", @sound_tab),
+		form_category("Values", @values)
+	};
+	for (uint i = 0; i < categories.length(); i++)
+		f.add_list_item(categories_list, categories[i].name);
+	f.set_list_position(categories_list, 0);
+	f.focus(0);
+	form_category@ last = @categories[0];
+
+	while (true) {
+		// The shared form loop: monitors and keeps the world ticking, so the
+		// options screen can be opened in game without dropping the peer.
+		monitor_form(@f);
+
+		int pos = f.get_list_position(categories_list);
+		form_category@ selected = null;
+		if (pos > -1 and pos < int(categories.length())) @selected = @categories[pos];
+		if (@last != @selected and @selected != null) {
+			last.fc.subform_control_index = -1;
+			last.fc.focus_silently(0);
+			@last = @selected;
+			f.set_subform(category_display, @selected.fc);
+			f.set_caption(category_display, selected.name);
+		}
+
+		// speech.nvgt already ships a voice picker that knows how to enumerate
+		// and preview voices. Reuse it rather than rebuilding one.
+		if (speech.is_pressed(s_voice)) {
+			tts_config(tts, false);
+			continue;
+		}
+		if (account.is_pressed(a_set)) {
+			if (@set_account != null) set_account();
+			account.set_caption(a_status, "&Current account: "
+				+ (config.has_saved_signin ? config.last_account : "none set"));
+			continue;
+		}
+		if (account.is_pressed(a_status)) {
+			say(config.has_saved_signin ? "Set to " + config.last_account + "." : "No account set.",
+			    SPEECH_RESPONSE);
+			continue;
+		}
+		if (account.is_pressed(a_forgot)) {
+			say("Password reset is not set up yet. For now, ask whoever runs the world.", SPEECH_RESPONSE);
+			continue;
+		}
+		if (account.is_pressed(a_forget)) {
+			config.forget_signin();
+			config.save();
+			account.set_caption(a_status, "&Current account: none set");
+			say("Forgotten. Log in will ask you to set an account.", SPEECH_RESPONSE);
+			continue;
+		}
+
+		if (f.is_pressed(b_cancel) or key_pressed(KEY_ESCAPE)) {
+			say("Cancelled", SPEECH_RESPONSE);
+			f.reset();
+			return;
+		}
+
+		if (f.is_pressed(b_save)) {
+			config.turn_degrees = int(general.get_slider(g_turn));
+			config.turn_while_walking = general.is_checked(g_turnwalk);
+			config.confirm_on_exit = general.is_checked(g_confirm);
+
+			config.use_screen_reader = speech.is_checked(s_sr);
+			int v = speech.get_list_position(s_verb);
+			if (v >= 0) config.verbosity = v;
+			config.capture_voice();
+
+			config.menu_wrap = menus.is_checked(m_wrap);
+			config.menu_first_letter_nav = menus.is_checked(m_letter);
+			config.menu_repeat_boundary = menus.is_checked(m_repeat);
+
+			config.sizing_metric = values.get_list_position(v_sizing);
+			config.weight_metric = values.get_list_position(v_weight);
+
+			config.volume_master = slider_to_db(sound_tab.get_slider(v_master));
+			config.volume_speech = slider_to_db(sound_tab.get_slider(v_speech));
+			config.volume_sfx = slider_to_db(sound_tab.get_slider(v_sfx));
+			config.volume_ambience = slider_to_db(sound_tab.get_slider(v_amb));
+			config.volume_music = slider_to_db(sound_tab.get_slider(v_music));
+			config.volume_ui = slider_to_db(sound_tab.get_slider(v_ui));
+			config.hrtf = sound_tab.is_checked(v_hrtf);
+			config.audio_pool = sound_tab.is_checked(v_pool);
+
+			config.apply();
+			mixers.apply(@config);
+			audio.set_hrtf(config.hrtf);
+			audio.use_pool = config.audio_pool;
+			say(options_saved_message(config.save()), SPEECH_RESPONSE);
+			f.reset();
+			return;
+		}
+	}
+}

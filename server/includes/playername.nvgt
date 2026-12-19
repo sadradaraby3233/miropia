@@ -1,0 +1,67 @@
+/* playername.nvgt - validating a player name before it becomes a filename.
+ *
+ * server/players/<name>.plinfo means a player name is attacker-controlled input
+ * that reaches the filesystem. This is the single place that is allowed to turn
+ * a name into a path, and it validates rather than escapes: anything not
+ * plainly safe is rejected at account creation, so no later code has to be
+ * careful.
+ *
+ * See server/players/README.md.
+ */
+
+const uint PLAYERNAME_MIN = 3;
+const uint PLAYERNAME_MAX = 20;
+
+/* Windows refuses to create files with these stems, whatever the extension.
+ * con.plinfo fails in a way that looks like a disk error rather than a bad
+ * name, so it is cheaper to reject the name than to debug the report.
+ */
+const string[] RESERVED_NAMES = {
+	"con", "prn", "aux", "nul",
+	"com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+	"lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+};
+
+enum name_verdict {
+	name_ok = 0,
+	name_too_short,
+	name_too_long,
+	name_bad_character,
+	name_reserved
+}
+
+/* Lowercase, because player names compare case-insensitively and because
+ * Windows filesystems are case-insensitive while Linux ones are not. Without
+ * this, Kitsune and kitsune are one account on a Windows server and two on a
+ * Linux server -- a duplicate-account bug that only shows up after deployment.
+ */
+string playername_normalise(const string&in raw) {
+	return raw.lower();
+}
+
+name_verdict playername_check(const string&in raw) {
+	string name = playername_normalise(raw);
+	if (name.length() < PLAYERNAME_MIN) return name_too_short;
+	if (name.length() > PLAYERNAME_MAX) return name_too_long;
+	for (uint i = 0; i < name.length(); i++) {
+		string c = name.substr(i, 1);
+		bool letter = (c >= "a" and c <= "z");
+		bool digit = (c >= "0" and c <= "9");
+		if (!letter and !digit and c != "_" and c != "-") return name_bad_character;
+	}
+	if (RESERVED_NAMES.find(name) >= 0) return name_reserved;
+	return name_ok;
+}
+
+bool playername_valid(const string&in raw) {
+	return playername_check(raw) == name_ok;
+}
+
+/* The only sanctioned way to build a path into server/players/.
+ * Returns an empty string for any name that did not validate, so a caller that
+ * forgets to check still cannot write outside the directory.
+ */
+string playername_to_path(const string&in raw, const string&in players_dir = "server/players/") {
+	if (!playername_valid(raw)) return "";
+	return players_dir + playername_normalise(raw) + ".plinfo";
+}

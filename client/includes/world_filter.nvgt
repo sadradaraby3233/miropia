@@ -1,0 +1,184 @@
+/* world_filter.nvgt - the world heard through your own body.
+ *
+ * WHAT THIS IS
+ * ------------
+ * A low pass filter across everything happening *in the world* -- footsteps,
+ * voices, doors, weather -- whose cutoff moves with what is happening to you.
+ * Fall off a landing and the world goes dull and far away for as long as you
+ * are in the air. Black out and it closes almost entirely, and snaps shut the
+ * moment you hit the ground.
+ *
+ * Taken from Vengeance of the Mocking Jay, which does this on death: a fourth
+ * order low pass on the master mixer sweeping 22 kHz down to 400 Hz over the
+ * five seconds the body is falling, snapped to 400 by the packet that says the
+ * body has landed. It is the best idea in that codebase's audio and it is worth
+ * having, because it is not a sound played *at* you -- it is the whole world
+ * changing character, which is the only way a medium with no picture can say
+ * "something is happening to you" rather than "something is happening".
+ *
+ * TWO THINGS DONE DIFFERENTLY
+ * ---------------------------
+ * 1. It sweeps in octaves rather than in hertz. The reference moves the cutoff
+ *    linearly from 22000 to 400, which spends the first half of the sweep
+ *    between 22 kHz and 11 kHz -- one octave, almost none of it audible -- and
+ *    crams the remaining five octaves into the second half. What you hear is
+ *    nothing, nothing, nothing, then everything at once. Frequency is
+ *    perceived logarithmically, so the sweep is done logarithmically, and the
+ *    muffling comes on evenly.
+ *
+ * 2. It is on a mixer of its own, not on master. Music and the interface must
+ *    not be muffled: a menu you cannot hear properly is a menu you cannot use,
+ *    and the one moment you most need the interface is the moment you are
+ *    blacking out and want to know what happened. So the graph is
+ *
+ *        master ── world ── sfx
+ *               │        └─ ambience
+ *               ├─ music
+ *               └─ ui
+ *
+ *    and this filter lives on `world`. See mixers.nvgt.
+ *
+ * Everything here is client-side presentation. The server says "you are
+ * falling" and "you landed"; what that should *sound* like is ours, and the
+ * server does not know what a filter is.
+ */
+
+#include "mixers.nvgt"
+#include "../../shared/tick.nvgt"
+
+// Wide open, and as shut as it ever gets.
+const double FILTER_OPEN_HZ = 22000.0;
+const double FILTER_SHUT_HZ = 400.0;
+// Fourth order, as the reference uses: steep enough to be unmistakably a
+// change in the world rather than something turning its volume down.
+const uint FILTER_ORDER = 4;
+
+/* How far shut each thing that can happen to you takes it, 0 to 1.
+ *
+ * Falling is partial on purpose. It is not unconsciousness -- it is the moment
+ * of dropping, where the world stops being a place you are standing in. Going
+ * all the way would make every step off a kerb sound like dying.
+ */
+const double FILTER_FALLING = 0.55;
+const double FILTER_BLACKOUT = 1.0;
+
+// How long each takes to come on, in ticks. A fall closes fast because a fall
+// is fast; blacking out is a slide, and five seconds is the reference's.
+const uint64 FILTER_FALL_TICKS = 24;      // four tenths of a second
+const uint64 FILTER_BLACKOUT_TICKS = 300; // five seconds
+// And how long anything takes to clear. Quick, but not a click.
+const uint64 FILTER_CLEAR_TICKS = 18;
+
+class world_filter {
+	private audio_low_pass_filter@ node;
+	private bool attached = false;
+	/* How shut it is now and where it is going, 0 open and 1 shut.
+	 *
+	 * Held as a fraction rather than as a frequency so the two ends can be
+	 * retuned without touching the animation, and so "half shut" means the
+	 * same amount of audible change wherever it starts from.
+	 */
+	private double amount = 0.0;
+	private double target = 0.0;
+	private double per_tick = 0.0;
+
+	// How many octaves lie between fully open and fully shut. Worked out once
+	// rather than written down, so the two constants above stay the truth.
+	private double span() const {
+		return log(FILTER_OPEN_HZ / FILTER_SHUT_HZ) / log(2.0);
+	}
+
+	/* Begin closing to `to`, over `ticks`.
+	 *
+	 * A deeper close always wins and a shallower one never interrupts it:
+	 * landing badly while already blacking out should not un-muffle the world.
+	 * Clearing is the exception, and it is asked for explicitly.
+	 */
+	void close_to(double to, uint64 ticks) {
+		if (to <= target and target > 0.0) return;
+		target = to;
+		per_tick = ticks == 0 ? 1.0 : (to - amount) / double(ticks);
+		if (per_tick < 0.0) per_tick = -per_tick;
+	}
+
+	// Straight to `to`, with no sweep. What a body hitting the ground does.
+	void snap_to(double to) {
+		target = to;
+		amount = to;
+		per_tick = 0.0;
+		apply();
+	}
+
+	void clear() {
+		target = 0.0;
+		per_tick = amount / double(FILTER_CLEAR_TICKS);
+		if (per_tick <= 0.0) per_tick = 1.0;
+	}
+
+	// Whether anything is muffling the world at all.
+	bool get_active() const property { return amount > 0.001 or target > 0.001; }
+
+	/* Advance the sweep. Called every tick from the game loop.
+	 *
+	 * Ticks rather than a wall clock, so this animates at the same rate on
+	 * every machine and can be asserted in a test.
+	 */
+	void step(uint64 ticks) {
+		if (amount == target and !attached) return;
+		for (uint64 t = 0; t < ticks; t++) {
+			if (amount < target) {
+				amount += per_tick;
+				if (amount > target) amount = target;
+			} else if (amount > target) {
+				amount -= per_tick;
+				if (amount < target) amount = target;
+			} else break;
+		}
+		apply();
+	}
+
+	/* Put the current amount on the mixer.
+	 *
+	 * The node is attached only while it is doing something. A filter left in
+	 * the chain wide open is not free -- it is a fourth order filter running on
+	 * every sound in the world for no audible reason -- and taking it out is
+	 * also what guarantees that "no effect" really is no effect rather than a
+	 * filter that happens to be set high.
+	 */
+	private void apply() {
+		if (!mixers.active) return;
+		if (amount <= 0.001) {
+			if (attached and @node != null) {
+				mixers.world.effects_chain.remove_node(node);
+				attached = false;
+			}
+			return;
+		}
+		if (@node == null) @node = audio_low_pass_filter(FILTER_OPEN_HZ, FILTER_ORDER);
+		if (!attached) {
+			mixers.world.effects_chain.add_node(node);
+			attached = true;
+		}
+		// Logarithmic, so the muffling comes on evenly rather than all at the
+		// very end. See the note at the top.
+		node.cutoff_frequency = FILTER_OPEN_HZ * pow(2.0, -amount * span());
+	}
+
+	/* Take the filter out and forget it.
+	 *
+	 * For leaving the world entirely -- signing out, or being dropped. The
+	 * chain is not cleared wholesale, because anything else living on `world`
+	 * (a zone's reverb, when there is one) belongs to the world and not to
+	 * this, and clearing the chain to remove one node is how the reference
+	 * ended up respawning people into a reverb-less map.
+	 */
+	void detach() {
+		if (attached and @node != null and mixers.active)
+			mixers.world.effects_chain.remove_node(node);
+		attached = false;
+		amount = 0.0;
+		target = 0.0;
+	}
+}
+
+world_filter body_audio;

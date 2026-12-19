@@ -1,0 +1,125 @@
+/* units.nvgt - the world is measured in whole units of fifty centimetres.
+ *
+ * ONE UNIT IS FIFTY CENTIMETRES, AND A POSITION IS AN INTEGER
+ * ----------------------------------------------------------
+ * Every world coordinate -- where a body is, where a wall runs, how big a
+ * thing is, how far apart two things are -- is a whole number of units. There
+ * are no fractional positions anywhere in the world model. x 5 is 250 cm, x 6
+ * is 300 cm, x 7 is 350 cm, and there is nothing in between.
+ *
+ * WHY, AND WHAT IT FIXES
+ * ----------------------
+ * The world used to be real-valued metres, and a body was a circle of radius
+ * 0.3 m that needed clearance on both sides. Almost every bug in walls, doors
+ * and thresholds came from that one decision:
+ *
+ *   - A door 1.5 m wide left 0.9 m a body could actually occupy, which at a
+ *     0.75 m stride was one lane. Open a door three steps wide and only the
+ *     middle one worked.
+ *   - A doorway had to be inflated by half a stride on each side, or a stride
+ *     could straddle it and miss it entirely -- which meant the floor either
+ *     side of every door reported itself as a doorway.
+ *   - coordinate_map is tile-based (map.cpp:210 hardcodes a +1 border on every
+ *     max bound), so metres had to be corrected by a MAX_BORDER fudge on the
+ *     way in and back out again on the way out. Anything that forgot was
+ *     wrong by a metre.
+ *
+ * On a whole-unit grid all three stop existing rather than being fixed. A
+ * tile is passable or it is not. A body occupies exactly one tile, so a door
+ * three tiles wide is three passable tiles -- by construction, not by
+ * arithmetic that has to come out right. A stride is one tile, so nothing can
+ * be stepped over. And the engine's tile semantics become exactly what we
+ * want, so the border compensation is gone.
+ *
+ * WHERE METRES STILL LIVE
+ * -----------------------
+ * At the audio boundary, and nowhere else. HRTF, attenuation and the sound
+ * pool all work in real metres and must keep doing so -- a listener snapped to
+ * a 50 cm grid would sound stepped. So the client converts on the way out,
+ * with to_metres(), and everything upstream of that conversion is integer.
+ *
+ * Physics that is genuinely continuous -- a bike's speed, how fast a slide
+ * decays, how long a fire burns -- stays in real units too. Those are rates
+ * and durations, not positions. The rule is about *where things are*, and it
+ * is absolute: if it is a coordinate, it is an int.
+ */
+
+// One unit, in the units people use for things that are not this game.
+const int UNIT_CM = 50;
+const double UNIT_M = 0.5;
+
+// A coordinate, as metres, for the audio layer and for nothing else.
+double to_metres(int units) { return units * UNIT_M; }
+
+// Metres back to whole units, rounded to the nearest. Only the edges of the
+// system need this -- anything that already holds a coordinate holds an int.
+int to_units(double metres) {
+	double u = metres / UNIT_M;
+	return int(u >= 0.0 ? floor(u + 0.5) : -floor(-u + 0.5));
+}
+
+// Centimetres, for anything shown to a player who asked for centimetres.
+int to_cm(int units) { return units * UNIT_CM; }
+
+/* Distance between two places, in units, without a square root.
+ *
+ * Squared, because almost every question asked of a distance is a comparison
+ * against another distance, and comparing squares gives the same answer
+ * without leaving the integers.
+ */
+int distance_squared(int ax, int ay, int bx, int by) {
+	int dx = bx - ax, dy = by - ay;
+	return dx * dx + dy * dy;
+}
+
+int distance_squared_3d(int ax, int ay, int az, int bx, int by, int bz) {
+	int dz = bz - az;
+	return distance_squared(ax, ay, bx, by) + dz * dz;
+}
+
+/* How far apart two places are, in whole units, rounded to the nearest.
+ *
+ * For saying out loud and for range checks that want a real distance rather
+ * than a comparison. Everything internal should prefer distance_squared.
+ */
+int distance_between(int ax, int ay, int bx, int by) {
+	return int(floor(sqrt(double(distance_squared(ax, ay, bx, by))) + 0.5));
+}
+
+// Whether b is within `reach` units of a, counting only the flat distance.
+bool within_units(int ax, int ay, int bx, int by, int reach) {
+	return distance_squared(ax, ay, bx, by) <= reach * reach;
+}
+
+/* CONTINUOUS MOTION ACROSS A DISCRETE WORLD
+ * -----------------------------------------
+ * A bike has a speed in metres a second, and the world has no half tiles.
+ * Something has to hold the difference, and this is it: distance accumulates
+ * here as a real number, and every time it passes a whole unit the thing that
+ * owns it moves one tile and the accumulator drops by a unit.
+ *
+ * The position is an integer at every instant. What is fractional is how far
+ * through the current tile the motion has got, and that is not a coordinate --
+ * it is a rate integrated over time, and it never names a place. Rolling a
+ * bicycle, sliding along the road after coming off one, and falling all use it.
+ */
+class travel {
+	private double progress = 0.0;
+
+	void reset() { progress = 0.0; }
+
+	/* Add this many metres of movement; returns how many whole tiles that is.
+	 *
+	 * Signed, because falling is this same problem with the sign flipped and a
+	 * second accumulator for downwards would be a second thing to keep in step.
+	 * A negative distance gives back negative tiles and leaves the remainder
+	 * behind exactly as a positive one does.
+	 */
+	int advance(double metres) {
+		progress += metres;
+		int tiles = 0;
+		while (progress >= UNIT_M) { progress -= UNIT_M; tiles++; }
+		while (progress <= -UNIT_M) { progress += UNIT_M; tiles--; }
+		return tiles;
+	}
+}

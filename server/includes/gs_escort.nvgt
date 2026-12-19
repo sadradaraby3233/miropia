@@ -1,0 +1,99 @@
+/* Optional walking guide for the first hospital shift. Only the learner hears
+ * the directions; the orderly and doors still move in the shared world. */
+const uint64 ESCORT_TICKS=18, ESCORT_TIMEOUT_TICKS=25*TICK_RATE, ESCORT_REST_TICKS=3*TICK_RATE;
+class escort_point { int x,y; }
+class induction_escort {
+    string assignment;
+    npc@ guide;
+    escort_point@[] route;
+    uint64 peer,deadline,next_step;
+    int toward,return_index;
+}
+
+mixin class gs_escort {
+    private void load_induction_escort() {
+        @escort=null;
+        string doc=read_whole(server_file("data/induction-escort.json"));
+        if(doc.empty() or doc.length()>15000)return;
+        try {
+            json_object@ j=parse_json(doc);if(@j==null or !j.is_array("route"))return;
+            induction_escort plan;plan.assignment=field_string(j,"assignment");
+            work_order@ job=work_named(plan.assignment);@plan.guide=npcs.by_id(field_string(j,"npc"));
+            if(@job==null or !job.training or @plan.guide==null or @plan.guide.animal!=null or plan.guide.schedule.length()!=0)return;
+            json_array@ route=j.get_array("route");if(route.length()<2 or route.length()>24)return;
+            for(uint i=0;i<route.length();i++) {
+                json_object@ row=cast<json_object@>(route[i]);escort_point at;
+                if(@row==null or !bounded_build_integer(field_string(row,"x"),at.x) or !bounded_build_integer(field_string(row,"y"),at.y))return;
+                if(!w.passable(at.x,at.y,plan.guide.z) and @loader.doors.covering(at.x,at.y,plan.guide.z)==null)return;
+                if(i==0 and (at.x!=plan.guide.x or at.y!=plan.guide.y))return;
+                if(i>0) {
+                    escort_point@ prev=plan.route[i-1];
+                    if((prev.x==at.x and prev.y==at.y) or abs(prev.x-at.x)>20 or abs(prev.y-at.y)>20)return;
+                }
+                plan.route.insert_last(@at);
+            }
+            @escort=@plan;log("WORK loaded the hospital induction escort.");
+        } catch { log("WORK could not read the induction escort."); }
+    }
+    private bool escort_at(escort_point@ at) { return escort.guide.x==at.x and escort.guide.y==at.y; }
+    private void escort_say(connected_player@ p,const string&in words) {
+        person_says(p,escort.guide,words);
+    }
+    private bool begin_induction_escort(connected_player@ p,work_order@ job,const string&in next) {
+        if(@escort==null or escort.assignment!=job.id or escort.peer!=0 or escort.guide.policy_hidden or !escort.guide.care_owner.empty()
+            or !escort_at(escort.route[0]) or escort.guide.z!=p.z or !escort.guide.within(p.x,p.y,7)
+            or w.blockage_between(p.x,p.y,p.z,escort.guide.x,escort.guide.y,escort.guide.z)>=0.14)return false;
+        escort.peer=p.peer_id;escort.toward=1;escort.return_index=0;escort.deadline=clock.tick_count+ESCORT_TIMEOUT_TICKS;
+        escort.next_step=clock.tick_count+ESCORT_TICKS;
+        escort_say(p,"Follow my footsteps. I will walk slowly and open the doors. Nurse Roya is waiting in the practice bay. "+next);return true;
+    }
+    private bool induction_route_tile(const int[]&in box) {
+        if(@escort==null)return false;
+        int z=escort.guide.z;
+        if(z<minint(box[4],box[5]) or z>maxint(box[4],box[5]))return false;
+        int low_x=minint(box[0],box[2]), high_x=maxint(box[0],box[2]), low_y=minint(box[1],box[3]), high_y=maxint(box[1],box[3]);
+        for(uint i=1;i<escort.route.length();i++) {
+            escort_point@ a=escort.route[i-1];escort_point@ b=escort.route[i];
+            if(maxint(a.x,b.x)>=low_x and minint(a.x,b.x)<=high_x and maxint(a.y,b.y)>=low_y and minint(a.y,b.y)<=high_y)return true;
+        }
+        return false;
+    }
+    private void push_escort_step(escort_point@ at) {
+        npc@ guide=escort.guide;
+        int angle=heading_towards(at.x-guide.x,at.y-guide.y),dx=heading_dx(angle),dy=heading_dy(angle);
+        move_result move=w.try_move(guide.x,guide.y,guide.z,dx,dy);
+        if(move.blocked) {
+            door@ d=loader.doors.covering(guide.x+dx,guide.y+dy,guide.z);
+            if(@d!=null and !d.is_open) { set_door_state(d,true,guide.display_name);move=w.try_move(guide.x,guide.y,guide.z,dx,dy); }
+        }
+        if(!move.blocked and move.moved and move.z==guide.z) { guide.x=move.x;guide.y=move.y; }
+    }
+    private void step_induction_escort() {
+        if(@escort==null or escort.guide.policy_hidden or !escort.guide.care_owner.empty() or clock.tick_count<escort.next_step)return;
+        escort.next_step=clock.tick_count+ESCORT_TICKS;
+        if(escort.peer!=0) {
+            connected_player@ p=find_peer(escort.peer);
+            if(@p==null or !p.playing or @p.journal==null or p.journal.active!=escort.assignment or p.journal.step!=1
+                or clock.tick_count>=escort.deadline or !feature_on("work") or !key_on("J")) {
+                escort.peer=0;escort.deadline=clock.tick_count;
+            } else {
+                if(p.z!=escort.guide.z or !escort.guide.within(p.x,p.y,7))return;
+                escort.deadline=clock.tick_count+ESCORT_TIMEOUT_TICKS;
+                if(escort_at(escort.route[uint(escort.toward)])) {
+                    escort.return_index=escort.toward++;
+                    if(escort.toward>=int(escort.route.length())) {
+                        escort_say(p,"This is the practice bay. Nurse Roya and the mannequin are beside you. Press J for the next step.");
+                        escort.peer=0;escort.deadline=clock.tick_count+ESCORT_REST_TICKS;return;
+                    }
+                }
+                push_escort_step(escort.route[uint(escort.toward)]);return;
+            }
+        }
+        if(clock.tick_count<escort.deadline)return;
+        if(escort_at(escort.route[uint(escort.return_index)])) {
+            if(escort.return_index==0)return;
+            escort.return_index--;
+        }
+        push_escort_step(escort.route[uint(escort.return_index)]);
+    }
+}

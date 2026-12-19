@@ -1,0 +1,81 @@
+/* secure_store.nvgt - the on-disk format for settings and account data.
+ *
+ * The layering the author asked for, in order:
+ *
+ *   1. AES-256 encrypt          (string_aes_encrypt, CBC)
+ *   2. base64 encode            (so the result is printable)
+ *   3. reverse the string
+ *   4. sprinkle "69" through it
+ *
+ * Steps 2 to 4 add no cryptographic strength -- anyone who reads this file
+ * knows to undo them. They are obfuscation, and that is a fair goal: they stop
+ * a curious player who opens the file in a text editor from seeing anything
+ * recognisable. Step 1 is the part doing real work.
+ *
+ * ONE CHANGE FROM THE BRIEF, AND IT MATTERS
+ * -----------------------------------------
+ * The 69s are inserted at a fixed stride, not at random positions.
+ *
+ * base64's alphabet is A-Z a-z 0-9 + / =, which includes both 6 and 9. So "69"
+ * occurs naturally in real encrypted data, and stripping every "69" on the way
+ * back out would delete characters that were part of the payload and corrupt
+ * the file. Randomly placed markers cannot be told apart from the data they sit
+ * in.
+ *
+ * Inserting every SPRINKLE_STRIDE characters makes removal positional instead
+ * of pattern-based: we skip two characters at known offsets and never inspect
+ * their contents. The file looks the same to a casual reader and round-trips
+ * exactly. If genuinely random placement is wanted later, the positions have to
+ * be derived from a seed stored with the file.
+ */
+
+const string SPRINKLE = "69";
+const uint SPRINKLE_STRIDE = 7;   // insert after every 7 payload characters
+
+string sprinkle_in(const string&in text) {
+	string result;
+	for (uint i = 0; i < text.length(); i++) {
+		result += text.substr(i, 1);
+		if ((i + 1) % SPRINKLE_STRIDE == 0) result += SPRINKLE;
+	}
+	return result;
+}
+
+string sprinkle_out(const string&in text) {
+	string result;
+	uint i = 0;
+	uint kept = 0;
+	while (i < text.length()) {
+		result += text.substr(i, 1);
+		i++;
+		kept++;
+		// Positional, never pattern-matched: at each stride boundary the next
+		// two characters are ours regardless of what they happen to be.
+		if (kept % SPRINKLE_STRIDE == 0) i += SPRINKLE.length();
+	}
+	return result;
+}
+
+string reverse_string(const string&in text) {
+	string result;
+	for (int i = int(text.length()) - 1; i >= 0; i--) result += text.substr(i, 1);
+	return result;
+}
+
+/* Encrypt for storage. Returns "" if the key is empty, because writing
+ * plaintext when encryption was asked for is worse than writing nothing.
+ */
+string secure_encode(const string&in plaintext, const string&in key) {
+	if (key.empty()) return "";
+	string cipher = string_aes_encrypt(plaintext, key);
+	if (cipher.empty()) return "";
+	return sprinkle_in(reverse_string(string_base64_encode(cipher)));
+}
+
+// Returns "" on any failure: wrong key, corrupt file, truncated write.
+string secure_decode(const string&in stored, const string&in key) {
+	if (key.empty() or stored.empty()) return "";
+	string cipher = string_base64_decode(reverse_string(sprinkle_out(stored)));
+	if (cipher.empty()) return "";
+	return string_aes_decrypt(cipher, key);
+}

@@ -1,0 +1,327 @@
+/* J work journal, authored courier routes and hospital helper shifts. The existing NPC
+ * gathering contracts keep their old field and send path. */
+class work_step { activity_place@ at,pickup; string action,result,actor,supply,retry; double kg; string[] options; int correct; }
+class work_order { string id,name,summary,kind; int pay,experience; bool training; activity_place@ start,finish; work_step@[] steps; }
+class work_journal {
+    string active,supply;int step,revision,deliveries,shifts,pages_read,exam_index,doctor_cases;
+    int64 earned;bool trained,borrowed,exam_passed,diploma,credentialed;
+}
+
+mixin class gs_work {
+    private void load_work_orders() {
+        work_board.resize(0);
+        string path=server_file("data/work.json"),text=read_whole(path);
+        if (text.empty() or text.length()>420000) return;
+        try {
+            json_object@ j=parse_json("{\"orders\":"+text+"}");
+            if (@j==null or !j.is_array("orders") or j.get_keys().length()!=1) return;
+            json_array@ rows=j.get_array("orders");
+            for (uint i=0;i<rows.length() and i<32;i++) {
+                json_object@ row=cast<json_object@>(rows[i]);
+                string kind=field_string(row,"kind");if (@row==null or (kind!="courier" and kind!="care" and kind!="doctor")) continue;
+                work_order@ w=parse_work_order(row,kind);
+                if (@w==null or @work_named(w.id)!=null) { log("WORK skipped an invalid or duplicate assignment.");continue; }
+                uint place=0;
+                while(place<work_board.length() and work_precedes(work_board[place],w)) place++;
+                work_board.insert_at(place,@w);
+            }
+            log("WORK loaded "+work_board.length()+" assignments.");
+        } catch { log("WORK could not read the work catalog."); }
+    }
+    private bool work_precedes(work_order@ a,work_order@ b) {
+        if(a.training!=b.training)return a.training;
+        return a.experience<b.experience or (a.experience==b.experience and a.name<=b.name);
+    }
+    private work_order@ parse_work_order(json_object@ row,const string&in kind) {
+        if (!row.is_object("start") or !row.is_object("finish") or !row.is_array("steps")) return null;
+        work_order job;job.kind=kind;job.training=field_bool(row,"training");job.id=field_string(row,"id");job.name=field_string(row,"name");job.summary=field_string(row,"summary");
+        if (!simple_content_id(job.id) or !content_text(job.name,55) or !content_text(job.summary,200)
+            or !bounded_build_integer(field_string(row,"pay"),job.pay) or job.pay<1 or job.pay>500
+            or !bounded_build_integer(field_string(row,"experience"),job.experience) or job.experience<0 or job.experience>1000
+            or (job.training and (kind!="care" or job.experience!=0))) return null;
+        @job.start=parse_activity_place(row.get_object("start"),true);@job.finish=parse_activity_place(row.get_object("finish"),true);
+        if (@job.start==null or @job.finish==null) return null;
+        json_array@ steps=row.get_array("steps"); if (steps.length()<1 or steps.length()>20) return null;
+        for (uint i=0;i<steps.length();i++) {
+            json_object@ doc=cast<json_object@>(steps[i]);if (@doc==null or !doc.is_object("at")) return null;
+            work_step step;step.action=field_string(doc,"action");step.result=field_string(doc,"result");step.actor=field_string(doc,"actor");
+            @step.at=parse_activity_place(doc.get_object("at"),true);
+            string kg=field_string(doc,"kg","0");step.supply=field_string(doc,"supply");
+            if (@step.at==null or !content_text(step.action,105) or !content_text(step.result,180)) return null;
+            if(doc.exists("options")) {
+                if(kind!="doctor" or !doc.is_array("options") or doc.exists("pickup"))return null;
+                string[]@ choices=work_options(doc.get_array("options"),105);step.retry=field_string(doc,"retry");
+                if(@choices==null or !content_text(step.retry,180) or !bounded_build_integer(field_string(doc,"correct"),step.correct)
+                    or step.correct<0 or step.correct>=int(choices.length()))return null;
+                step.options=choices;
+            }
+            if (kind=="courier") {
+                if(!valid_build_number(kg,0.001,10) or !step.supply.empty() or doc.exists("pickup")) return null;
+            } else {
+                if(!valid_build_number(kg,0,0)) return null;
+                if(step.supply.empty()) { if(doc.exists("pickup"))return null; }
+                else {
+                    if (!simple_content_id(step.supply) or @details.get(step.supply)==null or !doc.is_object("pickup")) return null;
+                    @step.pickup=parse_activity_place(doc.get_object("pickup"),true);if(@step.pickup==null)return null;
+                }
+            }
+            if (!step.actor.empty()) { npc@ n=npcs.by_id(step.actor); if (@n==null or @n.animal!=null) return null; }
+            step.kg=parse_double(kg);job.steps.insert_last(@step);
+        }
+        return @job;
+    }
+    private work_order@ work_named(const string&in id) {
+        for(uint i=0;i<work_board.length();i++)if(work_board[i].id==id)return work_board[i];
+        return null;
+    }
+    private work_journal@ read_work_journal(const string&in data) {
+        work_journal journal;
+        if (data.empty()) return @journal;
+        if (data.length()>5800) return null;
+        try {
+            json_object@ raw=parse_json(string_base64_decode(data));if (@raw==null) return null;
+            journal.active=field_string(raw,"active");journal.step=field_int(raw,"step");journal.revision=field_int(raw,"revision");
+            journal.deliveries=field_int(raw,"deliveries");journal.earned=int64(field_double(raw,"earned"));
+            journal.supply=field_string(raw,"supply");journal.shifts=field_int(raw,"shifts");journal.trained=field_bool(raw,"trained");
+            journal.borrowed=field_bool(raw,"borrowed");journal.pages_read=field_int(raw,"pages_read");journal.exam_index=field_int(raw,"exam_index");
+            journal.exam_passed=field_bool(raw,"exam_passed");journal.diploma=field_bool(raw,"diploma");
+            journal.credentialed=field_bool(raw,"credentialed");journal.doctor_cases=field_int(raw,"doctor_cases");
+            if ((!journal.active.empty() and !simple_content_id(journal.active)) or journal.step<0 or journal.step>20 or journal.revision<0
+                or journal.revision>=2147483647 or journal.deliveries<0 or journal.shifts<0 or journal.earned<0 or journal.earned>1000000000000
+                or journal.pages_read<0 or journal.pages_read>12 or journal.exam_index<0 or journal.exam_index>20 or journal.doctor_cases<0
+                or (journal.diploma and (journal.credentialed or !journal.active.empty() or !journal.exam_passed or !journal.supply.empty()))
+                or (!journal.supply.empty() and (journal.active.empty() or !simple_content_id(journal.supply)))) return null;
+            return @journal;
+        } catch { return null; }
+    }
+    private string write_work_journal(work_journal@ w) {
+        if (@w==null or (w.active.empty() and w.revision==0)) return "";
+        json_object j;j.set("active",w.active);j.set("step",w.step);j.set("revision",w.revision);j.set("deliveries",w.deliveries);j.set("earned",double(w.earned));
+        j.set("supply",w.supply);j.set("shifts",w.shifts);j.set("trained",w.trained);
+        j.set("borrowed",w.borrowed);j.set("pages_read",w.pages_read);j.set("exam_index",w.exam_index);j.set("exam_passed",w.exam_passed);
+        j.set("diploma",w.diploma);j.set("credentialed",w.credentialed);j.set("doctor_cases",w.doctor_cases);
+        return string_base64_encode(j.stringify());
+    }
+    private double courier_load(connected_player@ p) {
+        if (@p.journal==null or p.journal.active.empty()) return 0;
+        work_order@ route=work_named(p.journal.active);
+        if (@route==null or route.kind!="courier") return 0;
+        double kg=0;
+        for(uint i=uint(p.journal.step);i<route.steps.length();i++) kg+=route.steps[i].kg;
+        return kg;
+    }
+    private string work_supply(connected_player@ p) {
+        return @p.journal==null?"":(p.journal.diploma?WORK_DIPLOMA:p.journal.supply);
+    }
+    private double work_supply_kg(connected_player@ p) {
+        string kind=work_supply(p);if(kind.empty())return 0;
+        item_detail@ detail=details.get(kind);return @detail==null?0:detail.weight;
+    }
+    private bool work_supply_blocks(connected_player@ p,const string&in action,json_object@ j) {
+        if (work_supply(p).empty()) return false;
+        bool right=field_int(j,"hand")!=0;
+        bool blocked=action==ACT_TAKEOUT or action==ACT_PICKUP or action==ACT_GATHER or action==ACT_INTERACT
+            or action==ACT_DRAG or action==ACT_MOUNT or (right and (action==ACT_HAND or action==ACT_THROW or action==ACT_SPACE));
+        if(blocked)notify(p.peer_id,"Your right hand is reserved for a work item. Deliver it or abandon the assignment first.");
+        return blocked;
+    }
+    private activity_place@ work_target(work_order@ job,work_journal@ state) {
+        if(state.step>=int(job.steps.length())) return job.finish;
+        work_step@ step=job.steps[uint(state.step)];
+        return @step.pickup!=null and state.supply.empty()?step.pickup:step.at;
+    }
+    private bool protected_work_tile(const int[]&in box) {
+        for(uint i=0;i<work_board.length();i++) {
+            work_order@ job=work_board[i];
+            if (within_build_box(box,job.start.x,job.start.y,job.start.z) or within_build_box(box,job.finish.x,job.finish.y,job.finish.z)) return true;
+            for(uint k=0;k<job.steps.length();k++) {
+                activity_place@ at=job.steps[k].at;if(within_build_box(box,at.x,at.y,at.z))return true;
+                @at=job.steps[k].pickup;if(@at!=null and within_build_box(box,at.x,at.y,at.z))return true;
+            }
+        }
+        return false;
+    }
+    private string work_status(connected_player@ p,work_order@ job) {
+        int i=p.journal.step;
+        if (i>=int(job.steps.length())) return "Checklist complete. Return to sign off and collect your pay.";
+        work_step@ step=job.steps[uint(i)];string rest;
+        if(job.kind=="courier") rest=" "+(job.steps.length()-uint(i))+" still in your custody, "+floor(courier_load(p)*100.0+0.5)/100.0+" kilograms.";
+        else if(@step.pickup!=null) rest=p.journal.supply.empty()?" First collect "+items.display_of(step.supply)+" from "+step.pickup.label+".":" Holding "+items.display_of(step.supply)+" in your right hand.";
+        return "Task "+(i+1)+" of "+job.steps.length()+". "+step.action+"."+rest;
+    }
+    private work_journal@ clone_work_journal(work_journal@ current) {
+        work_journal next;
+        next.active=current.active;next.supply=current.supply;next.step=current.step;next.revision=current.revision;
+        next.deliveries=current.deliveries;next.earned=current.earned;next.trained=current.trained;next.shifts=current.shifts;
+        next.borrowed=current.borrowed;next.pages_read=current.pages_read;next.exam_index=current.exam_index;next.exam_passed=current.exam_passed;
+        next.diploma=current.diploma;next.credentialed=current.credentialed;next.doctor_cases=current.doctor_cases;
+        return @next;
+    }
+    private bool apply_work(connected_player@ p,const string&in id,int step,const string&in supply="",work_order@ finished=null) {
+        int pay=@finished==null?0:finished.pay;
+        work_journal@ next=clone_work_journal(p.journal);
+        next.active=id;next.step=step;next.supply=supply;
+        if (@finished!=null) {
+            if(finished.kind=="courier" and next.deliveries<2147483647)next.deliveries++;
+            if(finished.kind=="doctor" and next.doctor_cases<2147483647)next.doctor_cases++;
+            if(finished.kind=="care") {
+                if(finished.training)next.trained=true;
+                else if(next.shifts<2147483647)next.shifts++;
+            }
+        }
+        return save_work_journal(p,next,pay);
+    }
+    private bool save_work_journal(connected_player@ p,work_journal@ next,int pay=0) {
+        work_journal@ current=p.journal;
+        if (current.revision>=2147483646 or int64(p.money)+pay>2147483647) { notify(p.peer_id,"Your work record or purse cannot hold another entry.");return false; }
+        next.revision=current.revision+1;next.earned=next.earned>1000000000000-pay?1000000000000:next.earned+pay;
+        string previous=p.account.work_data,previous_supply=work_supply(p);
+        @p.journal=@next;p.money+=pay;
+        if (!persist(p)) {
+            @p.journal=current;p.money-=pay;p.account.money=p.money;p.account.work_data=previous;
+            notify(p.peer_id,"Your assignment could not be saved. Nothing changed.");return false;
+        }
+        if(previous_supply!=work_supply(p) or current.active!=next.active or current.step!=next.step)send_hands(p);
+        return true;
+    }
+    private string work_requirement(work_journal@ state,work_order@ job) {
+        int count=job.experience;
+        if(job.kind=="courier") return state.deliveries>=count?"":"Complete "+count+(count==1?" courier run":" courier runs")+" to unlock this route.";
+        if(job.kind=="doctor") {
+            if(!state.credentialed)return "Earn and file the university diploma first.";
+            return state.doctor_cases>=count?"":"Complete "+count+(count==1?" doctor case":" doctor cases")+" to unlock this case.";
+        }
+        if(job.training)return state.trained?"Training is already signed off.":"";
+        if(!state.trained)return "Complete the mannequin practice first.";
+        return state.shifts>=count?"":"Complete "+count+(count==1?" hospital shift":" hospital shifts")+" to unlock this shift.";
+    }
+    private void open_work_journal(connected_player@ p) {
+        if (@p.journal==null) { notify(p.peer_id,"Your saved work record could not be read. Ask the host for help.");return; }
+        work_journal@ w=p.journal;
+        string title="Work journal",rows;
+        if (w.active.empty()) {
+            rows="Browse package delivery routes|courier\nBrowse hospital care shifts|care\n";
+            if(degree_enabled())rows+="Browse hospital doctor cases|doctor\n";
+        }
+        else {
+            work_order@ job=work_named(w.active);
+            if (@job!=null and w.step<=int(job.steps.length()) and (job.kind!="doctor" or degree_enabled())) {
+                title=job.name+". "+work_status(p,job);
+                bool done=w.step==int(job.steps.length());activity_place@ at=work_target(job,w);
+                if (activity_near(p,at)) {
+                    string label="Sign off and collect "+job.pay+" coins",op="finish:";
+                    if(!done) {
+                        work_step@ step=job.steps[uint(w.step)];
+                        bool pickup=@step.pickup!=null and w.supply.empty();
+                        label=pickup?"Pick up "+items.display_of(step.supply):step.action;
+                        op=pickup?"pickup:":(step.options.length()>0?"case_options:":"step:");
+                    }
+                    rows+=activity_row(label,op+job.id+":"+w.revision);
+                }
+                rows+=activity_row("Hear the next destination and approach","guide:"+job.id);
+            } else title="Your old assignment is not on this world's board.";
+            rows+=activity_row("Abandon assignment (no pay)","cancel:"+w.active+":"+w.revision);
+        }
+        if(degree_enabled())rows+="University and doctor qualification|study\n";
+        rows+="Hear your work record|ledger\nAsk a nearby person about gathering work|legacy";
+        animal_menu(p,"work:journal",recipe_menu_text(title),rows);
+    }
+    private bool handle_work_menu(connected_player@ p,const string&in menu,const string&in choice) {
+        if (!menu.starts_with("work:")) return false;
+        if (@p.journal==null) { notify(p.peer_id,"Your saved work record could not be read.");return true; }
+        work_journal@ w=p.journal;string[]@ parts=choice.split(":");if(parts.length()==0)return true;
+        string op=parts[0],id=parts.length()>1?parts[1]:"";
+        if (op=="menu") { open_work_journal(p);return true; }
+        if (op=="legacy") { if(feature_on("npcs"))do_job(p);else notify(p.peer_id,"People are paused in this world.");return true; }
+        if (op=="ledger") { animal_menu(p,"work:ledger","Work record. Helper training: "+(w.trained?"complete":"not complete")+". Courier runs completed: "+w.deliveries+". Hospital shifts completed: "+w.shifts+". Doctor cases completed: "+w.doctor_cases+". Lifetime wages: "+w.earned+" coins.","Return to work journal|menu");return true; }
+        if(op.starts_with("study")) { do_study(p,op,id,parts);return true; }
+        if (op=="courier" or op=="care" or op=="doctor") {
+            if(op=="doctor" and !degree_enabled()) { notify(p.peer_id,"Doctor cases are not available in this world right now.");return true; }
+            string rows;
+            for(uint i=0;i<work_board.length();i++) {
+                work_order@ route=work_board[i];if(route.kind!=op)continue;
+                string summary=route.name+", "+route.pay+" coins",need=work_requirement(w,route);
+                if(!need.empty())summary+=". "+need;
+                rows+=activity_row(summary,"offer:"+route.id);
+            }
+            animal_menu(p,"work:"+op,rows.empty()?"No postings in this world":(op=="courier"?"Courier dispatch":(op=="care"?"Eastgate General shift board":"Eastgate General doctor cases")),rows+"Return to work journal|menu");return true;
+        }
+        work_order@ job=work_named(id);
+        if(@job!=null and job.kind=="doctor" and op!="cancel" and !degree_enabled()) { notify(p.peer_id,"Doctor cases are not available in this world right now.");return true; }
+        if (op=="offer" and @job!=null) {
+            string rows;
+            string need=work_requirement(w,job);
+            if (w.active.empty() and !w.diploma and need.empty() and activity_near(p,job.start)) rows+=activity_row("Accept this assignment","accept:"+id+":"+w.revision);
+            rows+=activity_row("Directions to "+job.start.label,"start_guide:"+id)+"Return to the board|"+job.kind;
+            animal_menu(p,"work:offer",recipe_menu_text(job.name+". "+job.summary+" "+job.pay+" coins. "+need),rows);return true;
+        }
+        if (op=="start_guide" and @job!=null) { activity_guide(p,job.start);return true; }
+        if (op=="guide" and @job!=null and id==w.active and w.step<=int(job.steps.length())) {
+            activity_guide(p,work_target(job,w));return true;
+        }
+        if (parts.length()!=(op=="case_choice"?4:3) or parts[2]!=""+w.revision) { notify(p.peer_id,"Your journal changed. Press J to reopen it.");return true; }
+        if (op=="accept" and @job!=null and w.active.empty()) {
+            if(w.diploma) { notify(p.peer_id,"Hand in the diploma before starting another assignment.");return true; }
+            string need=work_requirement(w,job);if(!need.empty()) { notify(p.peer_id,need);return true; }
+            if (can_check_in(p,job.start) and apply_work(p,id,0)) notify(p.peer_id,"Assignment accepted. "+work_status(p,job)+" Press J for directions.");
+            return true;
+        }
+        if (id.empty() or id!=w.active) return true;
+        if (op=="cancel") { if(apply_work(p,"",0))notify(p.peer_id,"Assignment closed without pay. Remaining cargo was checked back in.");return true; }
+        if (@job==null) return true;
+        if (op=="pickup" and w.step<int(job.steps.length()) and w.supply.empty()) {
+            work_step@ step=job.steps[uint(w.step)];
+            if(@step.pickup==null or !can_check_in(p,step.pickup))return true;
+            if(!p.right_hand.empty()) { notify(p.peer_id,"Clear your right hand before picking up the supply.");return true; }
+            if(apply_work(p,id,w.step,step.supply))notify(p.peer_id,"You pick up "+items.display_of(step.supply)+" in your right hand. Bring it to "+step.at.label+". Press J for directions.");
+        } else if (op=="case_options" and w.step<int(job.steps.length())) {
+            work_step@ step=job.steps[uint(w.step)];if(step.options.length()==0 or !can_check_in(p,step.at))return true;
+            string options;
+            for(uint i=0;i<step.options.length();i++)options+=activity_row(step.options[i],"case_choice:"+id+":"+w.revision+":"+i);
+            animal_menu(p,"work:case",recipe_menu_text(step.action),options+"Return to work journal|menu");
+        } else if ((op=="step" or op=="case_choice") and w.step<int(job.steps.length())) {
+            int choice_index=-1;
+            if(op=="case_choice" and !bounded_build_integer(parts[3],choice_index))return true;
+            complete_work_step(p,job,choice_index);
+        }
+        else if (op=="finish" and w.step==int(job.steps.length()) and w.supply.empty() and can_check_in(p,job.finish)) {
+            if(apply_work(p,"",0,"",job)) {
+                notify(p.peer_id,job.name+" complete. You earned "+job.pay+" coins. Your balance is "+p.money+" coins.");
+                log("WORK "+p.name+" completed "+id+" for "+job.pay);
+            }
+        }
+        return true;
+    }
+    private bool use_work_supply(connected_player@ p) {
+        if (work_supply(p).empty() or !feature_on("work") or !key_on("J")) return false;
+        if(p.journal.diploma) {
+            if(!degree_enabled() or !activity_near(p,degree.hospital))return false;
+            file_diploma(p);return true;
+        }
+        work_order@ job=work_named(p.journal.active);
+        if (@job==null or (job.kind=="doctor" and !degree_enabled()) or p.journal.step>=int(job.steps.length()) or !activity_near(p,job.steps[uint(p.journal.step)].at))return false;
+        complete_work_step(p,job);return true;
+    }
+    private void complete_work_step(connected_player@ p,work_order@ job,int choice_index=-1) {
+        work_journal@ w=p.journal;
+        work_step@ step=job.steps[uint(w.step)];
+        if (!w.supply.empty() and w.supply!=step.supply) { notify(p.peer_id,"The assigned supply has changed. Abandon the old assignment to return it.");return; }
+        if (@step.pickup!=null and w.supply.empty()) { notify(p.peer_id,"Pick up the requested supply first. Press J for directions.");return; }
+        if (!can_check_in(p,step.at))return;
+            if (!step.actor.empty()) {
+                npc@ who=npcs.by_id(step.actor);
+                if (@who==null or who.policy_hidden or !who.care_owner.empty() or who.z!=p.z or !who.within(p.x,p.y,ACTIVITY_REACH) or !who.within(step.at.x,step.at.y,ACTIVITY_REACH)
+                    or this.w.blockage_between(p.x,p.y,p.z,who.x,who.y,who.z)>=0.001) {
+                    notify(p.peer_id,"The person you need is away from this station.");return;
+                }
+            }
+            if(step.options.length()>0) {
+                if(choice_index<0 or choice_index>=int(step.options.length())) { notify(p.peer_id,"Choose an answer from the case in J.");return; }
+                if(choice_index!=step.correct) { notify(p.peer_id,step.retry);return; }
+            }
+            if (!apply_work(p,job.id,w.step+1))return;
+            string next=work_status(p,job)+" Press J for directions.";
+            if (w.step==0 and begin_induction_escort(p,job,next))return;
+            notify(p.peer_id,step.result+" "+next);
+    }
+}

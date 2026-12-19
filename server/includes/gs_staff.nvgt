@@ -1,0 +1,80 @@
+/* Staff authority is derived from the server's saved account and local host
+ * selection. There is no promotion for connecting to a source build. */
+string canonical_staff_rank(const string&in rank) {
+    if (rank=="admin" or rank=="keystone") return "keystone";
+    if (rank=="developer" or rank=="worldwright" or rank=="wayfinder") return rank;
+    return "normal";
+}
+string staff_label(const string&in rank) {
+    if (rank=="keystone") return "Keystone";
+    if (rank=="developer") return "Developer";
+    if (rank=="worldwright") return "Worldwright";
+    if (rank=="wayfinder") return "Wayfinder";
+    return "Player";
+}
+mixin class gs_staff {
+    private string staff_rank(connected_player@ p) {
+        return is_bootstrap_admin(p.name) ? "keystone" : canonical_staff_rank(p.account.rank);
+    }
+    bool is_staff(connected_player@ p) {
+        string rank=staff_rank(p); return rank=="keystone" or rank=="developer";
+    }
+    private bool can_build_world(connected_player@ p) {
+        return is_staff(p) or staff_rank(p)=="worldwright" or (!solo_builder_name.empty() and p.name==solo_builder_name);
+    }
+    private void open_developer(connected_player@ p) {
+        string lines;
+        if (can_build_world(p)) lines="Builder|builder\nLive editor|live_editor\nActivity workshop|workshop";
+        if (is_staff(p)) lines+="\nGameplay systems|systems\nWorld keys|keys\nAuthored files|authored_files\nStaff roles|ranks";
+        if (lines.empty()) { notify(p.peer_id,"You do not have access to the developer desk."); return; }
+        animal_menu(p,"developer","Developer desk. "+staff_label(staff_rank(p))+".",lines);
+    }
+    private void set_staff_rank(connected_player@ p,const string&in name,const string&in rank) {
+        if (!is_staff(p)) { notify(p.peer_id,"Only a Keystone or Developer can set staff roles."); return; }
+        if (rank!="normal" and rank!="wayfinder" and rank!="worldwright" and rank!="developer") { notify(p.peer_id,"Keystone is assigned by the host."); return; }
+        bool keystone=staff_rank(p)=="keystone";
+        if (rank=="developer" and !keystone) { notify(p.peer_id,"Only a Keystone can appoint a Developer."); return; }
+        stored_account record;
+        if (!accounts.load(name,record)) { notify(p.peer_id,"There is no account called "+name+"."); return; }
+        connected_player@ live=find_name(record.name);
+        if (@live!=null) record=live.account;
+        string before=canonical_staff_rank(record.rank);
+        if (record.name==p.name or before=="keystone" or is_bootstrap_admin(record.name)) { notify(p.peer_id,"You cannot change a Keystone or your own rank in-game."); return; }
+        if (before=="developer" and !keystone) { notify(p.peer_id,"Only a Keystone can change a Developer rank."); return; }
+        if (before==rank) { notify(p.peer_id,record.display_name+" is already "+staff_label(rank)+"."); return; }
+        string stored_rank=record.rank;
+        bool saved;
+        if (@live!=null) {
+            live.account.rank=rank; saved=persist(live);
+            if (!saved) live.account.rank=stored_rank;
+        } else { record.rank=rank; saved=accounts.save(record); }
+        if (!saved) { notify(p.peer_id,"The rank change could not be saved."); return; }
+        if (@live!=null) notify(live.peer_id,"Your rank is now "+staff_label(rank)+".");
+        notify(p.peer_id,record.display_name+" is now "+staff_label(rank)+".");
+        log("RANK "+p.name+" set "+record.name+" to "+rank);
+    }
+    private bool handle_staff_menu(connected_player@ p,const string&in menu,const string&in op) {
+        if (menu!="developer" and !menu.starts_with("staff:")) return false;
+        if (menu=="developer" and op=="builder") { do_build_menu(p); return true; }
+        if (!is_staff(p)) { notify(p.peer_id,"Only a Keystone or Developer can set staff roles."); return true; }
+        if (menu=="developer" and op=="ranks") {
+            string lines;
+            for (uint i=0;i<players.length();i++) {
+                connected_player@ target=players[i];
+                if (@target==@p or !target.playing or staff_rank(target)=="keystone") continue;
+                if (!lines.empty()) lines+="\n";
+                lines+=recipe_menu_text(target.display_name)+", "+staff_label(staff_rank(target))+"|"+target.name;
+            }
+            if (lines.empty()) notify(p.peer_id,"No other eligible accounts are signed in.");
+            else animal_menu(p,"staff:choose","Choose a signed-in account to change.",lines);
+        } else if (menu=="staff:choose") {
+            connected_player@ target=find_name(op);
+            if (@target==null or @target==@p or staff_rank(target)=="keystone") { notify(p.peer_id,"That account is not available for a rank change."); return true; }
+            if (staff_rank(target)=="developer" and staff_rank(p)!="keystone") { notify(p.peer_id,"Only a Keystone can change a Developer rank."); return true; }
+            string lines="Player|normal\nWayfinder|wayfinder\nWorldwright|worldwright";
+            if (staff_rank(p)=="keystone") lines+="\nDeveloper|developer";
+            animal_menu(p,"staff:rank:"+target.name,recipe_menu_text("Set the rank for "+target.display_name+"."),lines);
+        } else if (menu.starts_with("staff:rank:")) set_staff_rank(p,menu.substr(11),op);
+        return true;
+    }
+}

@@ -1,0 +1,31 @@
+/* mathutil.nvgt - constants and helpers both halves need.
+ *
+ * NVGT registers no PI. The bundled basic_character_controller.nvgt defines its
+ * own as acosf(-1.0); rather than each file repeating that, it lives here.
+ *
+ * Note that NVGT's round() takes a precision argument and is not a drop-in for
+ * the usual one-argument round, so nearest_multiple below uses floor instead.
+ */
+
+const double PI = acos(-1.0);
+const double DEG_TO_RAD = PI / 180.0;
+const double RAD_TO_DEG = 180.0 / PI;
+
+double to_radians(double degrees) { return degrees * DEG_TO_RAD; }
+// Nearest multiple of `step`, e.g. nearest_multiple(97.0, 45.0) == 90.0
+double nearest_multiple(double value, double step) {
+	return floor(value / step + 0.5) * step;
+}
+
+// Signed shortest angular distance from `from` to `to`, in (-180, 180].
+double angle_difference(double from, double to) {
+	double diff = fmod(to - from + 180.0, 360.0);
+	if (diff < 0.0) diff += 360.0;
+	return diff - 180.0;
+}
+
+double normalise_angle(double degrees) {
+	double a = fmod(degrees, 360.0);
+	if (a < 0.0) a += 360.0;
+	return a;
+}

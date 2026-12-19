@@ -1,0 +1,56 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37593;
+const string KEY="weather-fixture-key",PASS="Fixture7!x",A="weatheralpha",B="weatherbeta";
+const string CLOCK="../server/players/weather-clock.dat", CATALOG="../server/data/weather.json";
+game_server srv,cold,winter,invalid;
+game_server@ host;
+session a,b,r,s,empty;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=23) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();r.poll();s.poll();empty.poll();wait(4);} }
+void ticks(uint64 count) { uint64 end=host.tick+count;while(host.tick<end)pump(1);pump(8); }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(60); }
+bool said(session@ stream,const string&in needle) { for(uint i=0;i<stream.notices.length();i++)if(stream.notices[i].find(needle)>=0)return true;return false; }
+string account_path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(account_path(A)))file_delete(account_path(A));if(file_exists(account_path(B)))file_delete(account_path(B)); }
+bool write_text(const string&in path,const string&in text) { file f;if(!f.open(path,"wb"))return false;uint n=f.write(text);f.close();return n==text.length(); }
+void main() {
+    string original=read_whole(CLOCK),catalog=read_whole(CATALOG);bool original_present=file_exists(CLOCK);
+    if(catalog.empty() or file_exists(CLOCK+".tmp") or file_exists(CLOCK+".bak") or directory_exists(CLOCK+".tmp")) {
+        check("run only against a disposable pristine weather fixture",false);tlog("1 FAILURES");tlog_close();return;
+    }
+    clean();check("stock Eastgate catalog can start just before spring light rain",write_text(CLOCK,"21240"));
+    @host=srv;check("weather server starts",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two independent listeners joined the same spring",a.in_world and b.in_world and a.weather_season=="Spring" and b.weather_season=="Spring");
+    there(A,126,4);there(B,120,20);a.ask_weather();b.ask_weather();pump();
+    check("the same clear sky and next light rain are reported with different local shelter",a.weather_kind=="clear" and b.weather_kind=="clear" and a.weather_roof=="roof" and b.weather_roof.empty() and said(@a,"You are under cover. Next forecast: light rain.") and said(@b,"You are outdoors. Next forecast: light rain."));
+    there(B,160,1);
+    check("the actual transit canopy is metal, not an indoor roof",b.weather_roof=="metal" and a.weather_roof=="roof");
+    ticks(390);a.ask_weather();b.ask_weather();pump();
+    check("active server transitions both clients to the next forecast",a.weather_kind=="drizzle" and b.weather_kind=="drizzle" and said(@a,"Spring. Light rain.") and said(@b,"Next forecast: rain."));
+    check("climate change is announced but the metallic shelter remains distinct",a.weather_announce=="Spring. Light rain." and b.weather_announce=="Spring. Light rain." and b.weather_roof=="metal");
+    string age=read_whole(CLOCK);check("a phase transition installs a persisted world checkpoint",parse_int(age)>=21600);
+    host.shutdown();@host=cold;check("cold server reads the persisted elapsed clock",host.start(PORT+1,KEY,true));host.set_quiet();
+    r.sign_in("127.0.0.1",PORT+1,A,PASS);for(uint i=0;i<450 and !r.in_world;i++)pump(1);r.ask_weather();pump();
+    check("cold login resumes the same phase rather than a reset to clear",r.in_world and r.weather_kind=="drizzle" and r.weather_roof=="roof" and said(@r,"Day 1 of 3 this season"));
+    host.shutdown();
+    check("test checkpoint reaches the stock autumn-to-winter cycle",write_text(CLOCK,"810000"));
+    @host=winter;check("winter server starts",host.start(PORT+2,KEY,true));host.set_quiet();
+    s.sign_in("127.0.0.1",PORT+2,A,PASS);for(uint i=0;i<450 and !s.in_world;i++)pump(1);
+    there(A,120,20);s.ask_weather();pump();
+    check("stock winter reconstructs snowfall and snow accumulated across prior phases",s.in_world and s.weather_season=="Winter" and s.weather_kind=="snow" and said(@s,"Snow is slowing movement here") and said(@s,"Next forecast: snowfall"));
+    there(A,126,4);s.notices.resize(0);s.ask_weather();pump();
+    check("snow is not reported under a roof",s.weather_roof=="roof" and said(@s,"You are under cover") and !said(@s,"Snow is slowing movement here"));
+    host.shutdown();
+    check("test writes an invalid optional weather catalog",write_text(CATALOG,"{\"phaseTicks\":0}"));
+    @host=invalid;check("invalid optional weather does not stop game startup",host.start(PORT+3,KEY,true));host.set_quiet();
+    empty.sign_in("127.0.0.1",PORT+3,A,PASS);for(uint i=0;i<450 and !empty.in_world;i++)pump(1);empty.ask_weather();pump();
+    check("without configured weather F10 gives a clear explanation",empty.in_world and empty.weather_season.empty() and said(@empty,"does not have changing weather"));
+    host.shutdown();clean();
+    check("stock catalog restored byte for byte",write_text(CATALOG,catalog));
+    if(original_present)check("previous clock fixture restored",write_text(CLOCK,original));else if(file_exists(CLOCK))check("new fixture removed",file_delete(CLOCK));
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

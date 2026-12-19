@@ -1,0 +1,194 @@
+// The camera and the spire: what is at a point, answered from the server's
+// map. Both ask the same question and differ in what the client does with the
+// answer, so the purpose the question carried comes back with it. And enter as
+// "use what is here" -- the ground, then a sign, then the door.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37514;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+/* Sweep one way and return the answer as "name@metres; name@metres".
+ *
+ * The spire is one press, one look: the whole line comes back at once, so
+ * there is one packet to wait for rather than one per metre.
+ */
+string look(session@ a, double dx, double dy, double dz) {
+	a.looked = "";
+	a.looked_fresh = false;
+	a.look_along(dx, dy, dz);
+	for (uint i = 0; i < 40 and !a.looked_fresh; i++) {
+		srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5);
+	}
+	if (!a.looked_fresh) return "(no answer)";
+	if (a.looked.empty()) return "";
+	string joined;
+	string[]@ entries = a.looked.split(";");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 3) continue;
+		if (!joined.empty()) joined += "; ";
+		joined += f[0] + "@" + f[2];
+	}
+	return joined;
+}
+
+// Ask about a point and return "kind,name" of the answer.
+string peek(session@ a, int x, int y, int z, const string&in purpose = "camera") {
+	a.peeks.resize(0);
+	a.peek(x, y, z, purpose);
+	pump(@a, 20);
+	if (a.peeks.length() == 0) return "(no answer)";
+	string[]@ f = a.peeks[0].split(",");
+	return f.length() < 6 ? "(short)" : f[3] + "," + f[4] + " [" + f[5] + "]";
+}
+
+void main() {
+	string acct = "../server/players/looker.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "looker", "Hunter2!x", "l@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== THE CAMERA ==");
+	// Spawn is 2,1 in the bedroom; the door is at x 1.5..3, y 4..4.4.
+	check("the carpet underfoot", peek(@a, 4, 2, 0).find("surface,carpet") == 0, peek(@a, 4, 2, 0));
+	check("the door is a wall until opened", peek(@a, 4, 12, 0).find("wall,the bedroom door") == 0, peek(@a, 4, 12, 0));
+	check("the bed", peek(@a, 9, 10, 0).find("wall,your bed") == 0, peek(@a, 9, 10, 0));
+	check("above your head is air", peek(@a, 4, 2, 6).find("air,air") == 0, peek(@a, 4, 2, 6));
+	check("the dirt patch", peek(@a, 24, 20, 0).find("surface,dirt") == 0, peek(@a, 24, 20, 0));
+	check("the stove is a hazard", peek(@a, 13, 14, 0).find("hazard,the stove") == 0, peek(@a, 13, 14, 0));
+	check("beyond the bounds is the edge", peek(@a, 200, 200, 0).find("edge,") == 0, peek(@a, 200, 200, 0));
+	srv.items.drop("mug", 6, 2, 0, 1);         // a step east of the spawn
+	check("a thing on the floor", peek(@a, 6, 2, 0).find("item,mug") == 0, peek(@a, 6, 2, 0));
+	tlog("");
+
+	/* The spire is the same probe with a different presentation, so what is
+	 * tested here is that the purpose survives the round trip -- the client
+	 * cannot tell a camera answer from a spire answer without it, and would
+	 * either speak every camera step or say nothing for the spire.
+	 */
+	tlog("== THE SPIRE ==");
+	a.peeks.resize(0);
+	a.peek(4, 12, 0, "spire"); pump(@a);
+	check("a spire answer comes back marked as one",
+		a.peeks.length() > 0 and a.peeks[0].split(",")[6] == "spire",
+		a.peeks.length() == 0 ? "(no answer)" : a.peeks[0]);
+	check("and names what is there",
+		a.peeks.length() > 0 and a.peeks[0].find("wall,the bedroom door") >= 0,
+		a.peeks.length() == 0 ? "(no answer)" : a.peeks[0]);
+	a.peeks.resize(0);
+	a.peek(4, 2, 0); pump(@a);
+	check("a camera answer is marked camera",
+		a.peeks.length() > 0 and a.peeks[0].split(",")[6] == "camera",
+		a.peeks.length() == 0 ? "(no answer)" : a.peeks[0]);
+	tlog("");
+
+	tlog("== SIGNS ==");
+	/* The back step sign covers tiles x 11..15, y 13..16, and the stove sits
+	 * over part of the same ground. Standing where only the sign is, because
+	 * what is being tested is the sign and not which of the two wins.
+	 */
+	srv.teleport("looker", 11, 16);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("standing in a sign reads it", last_notice(@a).find("The back step") >= 0,
+		last_notice(@a));
+	// Off the sign and away from everything: nothing to use.
+	srv.teleport("looker", 4, 20);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("off it, there is nothing to read", last_notice(@a).find("nothing here to use") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("== ENTER USES WHAT IS HERE ==");
+	/* A thing is taken from the tile one step ahead, in the direction faced,
+	 * and from nowhere else. So the mug on tile 6,2 is out of reach from 4,2
+	 * -- two tiles away -- and in reach from 5,2 facing east, which puts it
+	 * exactly one tile in front.
+	 */
+	srv.teleport("looker", 4, 2, 90.0);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("two steps away: out of reach", last_notice(@a).find("nothing here to use") >= 0, last_notice(@a));
+	// Standing on it is not reaching for it either: hands work in front of you.
+	srv.teleport("looker", 6, 2, 90.0);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("standing on it: still out of reach", a.carrying.find("mug") < 0,
+		a.carrying + " / " + last_notice(@a));
+	srv.teleport("looker", 5, 2, 90.0);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	// Into the bag now, not into a hand: hands are for what you are using.
+	check("one step ahead and faced: picked up", a.carrying.find("mug") >= 0,
+		a.carrying + " / " + last_notice(@a));
+	srv.teleport("looker", 4, 11, 0.0);
+	pump(@a, 6);
+	a.notices.resize(0);
+	a.use_here(); pump(@a);
+	check("beside the door with nothing else: the door", a.door_events.length() > 0 or last_notice(@a).find("opens") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("== THE SPIRE SWEEPS, IT IS NOT A CURSOR ==");
+	/* SimpleFighter's spier: one press walks the line outward, collecting what
+	 * it passes with how far out it was, and stops at the first thing you
+	 * cannot see through.
+	 *
+	 * West from tile 4,8 is the west wall, five tiles off. Clear of the
+	 * wardrobe, which sits at y 1..3 and would be the nearer answer from
+	 * lower down. Not north -- the section above opens the bedroom door, and a
+	 * look through an open doorway correctly finds nothing, which is a fine
+	 * answer and a poor assertion.
+	 */
+	srv.teleport("looker", 4, 8);
+	pump(@a, 6);
+	string west = look(@a, -1.0, 0.0, 0.0);
+	check("looking west finds the wall", west.find("wall") >= 0, "[" + west + "]");
+	check("and says how far", west.find("@5") >= 0, "[" + west + "]");
+	// The view stops at what blocks it: everything past the wall is unseen,
+	// so the answer is the surface change and the wall, and nothing after.
+	check("and stops there", west.split(";").length() <= 2, "[" + west + "]");
+
+	// East along the bed's own row: the bed is what you meet first.
+	srv.teleport("looker", 4, 10);
+	pump(@a, 6);
+	string east = look(@a, 1.0, 0.0, 0.0);
+	check("looking east finds the bed", east.find("bed") >= 0, "[" + east + "]");
+
+	/* Straight up finds the roof of the world. The map bounds its height at
+	 * twenty units, so anything above that is outside it -- and the edge is a
+	 * real thing to be told about rather than a gap in the answer.
+	 */
+	srv.teleport("looker", 30, 24);
+	pump(@a, 6);
+	string up = look(@a, 0.0, 0.0, 1.0);
+	check("straight up reaches the edge of the world", up.find("edge") >= 0, "[" + up + "]");
+	tlog("");
+
+	a.leave(); srv.shutdown();
+	if (file_exists(acct)) file_delete(acct);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

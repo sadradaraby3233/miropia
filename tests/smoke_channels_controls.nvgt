@@ -1,0 +1,63 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../client/includes/typing_sound.nvgt"
+#include "../client/includes/server_info.nvgt"
+const uint16 PORT=37609;
+const string A="channelalpha", B="channelbravo", PASSWORD="Fixture7!x";
+session a,b;
+game_server server;
+int failures=0;
+void check(const string&in label,bool pass) { tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++; }
+void pump(uint n=20) { for(uint i=0;i<n;i++){server.poll();server.broadcast_snapshots();a.poll();b.poll();wait(5);} }
+void cool() { uint64 end=server.tick+62;while(server.tick<end)pump(1); }
+void clean() {
+    string[] names={A,B};for(uint i=0;i<names.length();i++) { string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path); }
+}
+string fill(uint n) { string s;for(uint i=0;i<n;i++)s+="x";return s; }
+bool contains(const string[]&in list,const string&in token) { for(uint i=0;i<list.length();i++)if(list[i].find(token)>=0)return true;return false; }
+void main() {
+    string family="👩‍👩‍👧‍👦",accent="é",flag="🇨🇦",indic="क्ष",persian="سلام، می‌روم.";
+    check("ASCII remains capped at 200 code units",clamp_chat(fill(201))==fill(200));
+    check("C0 and multibyte C1 controls go away without removing script joiners",clamp_chat("\t\r\n"+ascii_to_character(194)+ascii_to_character(133)+persian)==persian);
+    check("an 11-unit joined family at the exact boundary stays whole",clamp_chat(fill(189)+family+"!")==fill(189)+family);
+    check("one extra unit drops the whole joined family",clamp_chat(fill(190)+family+"!")==fill(190));
+    check("a base and combining accent stay together at the exact boundary",clamp_chat(fill(198)+accent+"!")==fill(198)+accent and clamp_chat(fill(199)+accent)==fill(199));
+    check("two regional indicators form a single flag at the cap",clamp_chat(fill(196)+flag+"!")==fill(196)+flag and clamp_chat(fill(197)+flag)==fill(197));
+    check("Indic consonants separated by a linker clip as one sequence",clamp_chat(fill(197)+indic+"!")==fill(197)+indic and clamp_chat(fill(198)+indic)==fill(198));
+    check("malformed UTF-8 is replaced, not sent as broken text",clamp_chat("a"+ascii_to_character(255)+"b")=="a�b");
+    check("the stock list keeps all eleven languages and Persian is last",CHAT_CHANNELS.length()==11 and CHAT_CHANNELS[10]=="persian" and channel_display_name("persian")=="Persian");
+    clean();check("server starts",server.start(PORT,"channel-control-fixture-key",true));server.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASSWORD,"channelalpha@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASSWORD,"channelbravo@example.com",1994,4,4);
+    for(uint i=0;i<350 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("both local peers enter the real server",a.in_world and b.in_world);
+    a.set_channel("persian");a.say_to_world(persian);pump();
+    check("selecting Persian and sending immediately cannot leak to English",contains(a.chat_lines,persian) and !contains(b.chat_lines,persian) and contains(a.notices,"Persian channel"));
+    b.say_to_world("English marker");pump();
+    check("English chat stays with English speakers",contains(b.chat_lines,"English marker") and !contains(a.chat_lines,"English marker"));
+    b.set_channel("persian");cool();a.say_to_world(persian+" "+fill(174)+family);pump();
+    check("both Persian peers get an intact Unicode payload",contains(b.chat_lines,persian+" "+fill(174)+family));
+    b.set_channel("not-a-channel");pump();
+    check("an invented channel falls back to English",b.effective_channel==DEFAULT_CHANNEL and contains(b.notices,"English channel"));
+    b.channel="persian";cool();b.say_to_world("stale-channel marker");pump();
+    check("a stale client's intended Persian text is not posted elsewhere",!contains(a.chat_lines,"stale-channel marker") and !contains(b.chat_lines,"stale-channel marker") and contains(b.notices,"Your chat channel changed"));
+    b.set_channel("english");pump();
+    a.ask_server_stats();pump();
+    uint64 sent=uint64(field_double(a.server_stats,"sent_bytes")), received=uint64(field_double(a.server_stats,"received_bytes"));
+    check("stats report two online players and aggregate payload totals",@a.server_stats!=null and field_int(a.server_stats,"online")==2 and sent>0 and received>0 and @b.server_stats==null);
+    uint64 uptime=uint64(field_double(a.server_stats,"uptime_seconds"));cool();a.ask_server_stats();pump();
+    check("uptime and both aggregate counters advance",uint64(field_double(a.server_stats,"uptime_seconds"))>uptime and field_double(a.server_stats,"received_bytes")>double(received) and field_double(a.server_stats,"sent_bytes")>double(sent));
+    check("statistics format is readable and uses binary size thresholds",network_size(1)=="1 byte" and network_size(1024)=="1 kilobyte" and uptime_size(3661)=="1 hour, 1 minute, 1 second" and describe_server_info(a.server_stats).find("Players online: 2")>=0);
+    a.ask_round_trip();a.ask_round_trip();check("request waits for a new round-trip reply",!a.ping_fresh and a.ping_pending);pump();
+    check("only the requesting peer gets a correlated round-trip result",a.ping_fresh and !a.ping_pending and a.ping_measured_ms<3000 and !b.ping_fresh);
+    check("typing distinguishes an accepted edit, space, and deletion",typing_edit_sound("","é")=="ui/keyboard/letter" and typing_edit_sound("a","a ")=="ui/keyboard/space" and typing_edit_sound("ab","a")=="ui/keyboard/backspace" and typing_edit_sound("a","a").empty());
+    sound_library bank;bank.scan("../client/sounds/");variant_set@ strikes=bank.get_set("ui/keyboard/letter");
+    check("all six letter variants and three distinct editing cues are packaged",@strikes!=null and strikes.paths.length()==6 and !bank.resolve("ui/keyboard/space").empty() and !bank.resolve("ui/keyboard/enter").empty() and !bank.resolve("ui/keyboard/backspace").empty());
+    settings_store p1;bool opened=p1.open();string old=p1.chat_channel;bool prior_sound=p1.keyboard_sounds;
+    p1.chat_channel="persian";p1.keyboard_sounds=false;bool saved=opened and p1.save();settings_store p2;p2.open();
+    check("Persian and disabled typing sounds survive reloading local settings",saved and p2.chat_channel=="persian" and !p2.keyboard_sounds);
+    b.set_channel(p2.chat_channel);cool();a.say_to_world("restored Persian marker");pump();
+    check("the restored language works in live delivery",contains(b.chat_lines,"restored Persian marker"));
+    if(opened){p1.chat_channel=old;p1.keyboard_sounds=prior_sound;check("restore test settings",p1.save());}
+    server.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

@@ -1,0 +1,67 @@
+#include "../shared/tick.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	tlog("-- microsecond resolution --");
+	timer t; t.accuracy = 1;
+	wait(100);
+	int64 us = t.elapsed;
+	check("wait(100) reads ~100000us not ~100", us > 90000 and us < 200000, "got " + us);
+	tlog("");
+
+	tlog("-- integer division would have broken this --");
+	check("1000/60 == 16 (the trap: 60 ticks = 960ms)", (1000/60) == 16);
+	check("1000000/60 == 16666 (finer, still lossy)", (1000000/60) == 16666);
+	tlog("");
+
+	tlog("-- tick rate accuracy over 1 real second --");
+	tick_clock tc;
+	tc.start();
+	uint total = 0;
+	timer wall; wall.accuracy = 1;
+	while (wall.elapsed < 1000000) {
+		total += tc.advance();
+		wait(1);
+	}
+	check("~60 ticks in 1s (58-62)", total >= 58 and total <= 62, "got " + total);
+	check("tick_count matches ticks run", tc.tick_count == total, "count=" + tc.tick_count + " run=" + total);
+	tlog("");
+
+	tlog("-- no drift over 3 seconds --");
+	tick_clock tc2;
+	tc2.start();
+	uint total2 = 0;
+	timer wall2; wall2.accuracy = 1;
+	while (wall2.elapsed < 3000000) {
+		total2 += tc2.advance();
+		wait(1);
+	}
+	// An accumulator subtracting 16ms would give ~187 here instead of ~180.
+	check("~180 ticks in 3s (174-186)", total2 >= 174 and total2 <= 186, "got " + total2);
+	tlog("");
+
+	tlog("-- catchup is bounded --");
+	tick_clock tc3;
+	tc3.start();
+	wait(500);   // 500ms stall = 30 ticks owed, MAX_CATCHUP is 5
+	uint burst = tc3.advance();
+	check("burst clamped to MAX_CATCHUP", burst == MAX_CATCHUP, "got " + burst);
+	check("stall reported", tc3.stalled);
+	check("clock resynced, no backlog", tc3.advance() <= 1, "got " + tc3.advance());
+	tlog("");
+
+	tlog("-- TICK_SECONDS is usable for movement --");
+	double walked = 0;
+	for (uint i = 0; i < TICK_RATE; i++) walked += 1.4 * TICK_SECONDS;
+	check("1.4m/s for 60 ticks = ~1.4m", walked > 1.39 and walked < 1.41, "got " + walked);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

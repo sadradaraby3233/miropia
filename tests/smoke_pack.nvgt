@@ -1,0 +1,57 @@
+// The pack pipeline end to end: build with tools/build_pack.py first.
+#include "../client/includes/sounds.nvgt"
+#include "harness.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+string read_key() {
+	file f;
+	if (!f.open("../packkey.txt", "rb")) return "";
+	string k = f.read();
+	f.close();
+	while (k.length() > 0 and k[k.length() - 1] <= " ") k = k.substr(0, k.length() - 1);
+	return k;
+}
+
+void main() {
+	if (!file_exists("../dist/sounds.opw")) {
+		tlog("SKIP  dist/sounds.opw not built. Run: python tools/build_pack.py");
+		tlog_close();
+		return;
+	}
+	string key = read_key();
+	check("packkey.txt readable", !key.empty());
+	if(key.empty()){tlog("1 FAILURES");tlog_close();return;}
+
+	pack_file pack;
+	check("pack opens with the key", pack.open("../dist/sounds.opw", key));
+	check("pack has the assets", pack.file_count > 180, "" + pack.file_count);
+	check("a known sound is inside", pack.file_exists("ui/menuclick.ogg"));
+	check("tile variants survived packing", pack.file_exists("tiles/carpet/8.ogg"));
+	check("bike audio is in there", pack.file_exists("vehicles/bike/pedal.ogg"));
+	check("READMEs were left out", !pack.file_exists("README.md"));
+	tlog("");
+
+	tlog("-- sounds decode straight out of the encrypted pack --");
+	// pack_interface@ -- needs handle assignment, not value assignment.
+	@sound_default_pack = @pack;
+	sound s;
+	check("loading a packed sound works", s.load("ui/menuclick.ogg"),
+		"sound_default_pack wiring");
+	check("the loaded sound is active", s.active);
+	if (s.active) s.close();
+	tlog("");
+
+	tlog("-- the wrong key is refused --");
+	pack_file bad;
+	check("wrong key rejected", !bad.open("../dist/sounds.opw", key + "x"));
+	tlog("");
+
+	pack.close();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

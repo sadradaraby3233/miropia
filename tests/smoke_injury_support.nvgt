@@ -1,0 +1,79 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+game_server srv;
+session a;
+const uint16 PORT = 37530;
+const string NAME = "supporttest";
+const string PASSWORD = "Fixture7!x";
+const string SAVE = "../server/players/supporttest.plinfo";
+int failures = 0;
+void check(const string&in label, bool ok) { tlog((ok ? "  PASS  " : "  FAIL  ") + label); if (!ok) failures++; }
+void pump(uint n = 25) {
+    for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(4); }
+}
+void pump_ticks(uint64 n) {
+    uint64 until = srv.tick + n;
+    while (srv.tick < until) pump(1);
+    pump(12);
+}
+void settled() { for (uint i = 0; i < 300 and !a.in_world; i++) pump(1); }
+bool said(const string&in needle) {
+    for (uint i = 0; i < a.notices.length(); i++) if (a.notices[i].find(needle) >= 0) return true;
+    return false;
+}
+void acquire(const string&in kind, int hand) {
+    srv.drop_in_front(NAME, kind);
+    a.pick_up(hand); pump(15);
+    if ((hand == 0 ? a.left_hand : a.right_hand) != kind) { a.use_hand(hand, kind); pump(15); }
+}
+void main() {
+    if (file_exists(SAVE)) file_delete(SAVE);
+    check("server started", srv.start(PORT, "test-local-key-never-packaged", true));
+    srv.set_quiet();
+    check("all six current recipes were loaded", srv.recipes.count == 6);
+    a.create_account("127.0.0.1", PORT, NAME, PASSWORD, "qa@example.com", 1994, 4, 4); settled();
+    check("player joined", a.in_world);
+    srv.teleport(NAME, 42, 16, 0, 0); pump();
+    acquire("wood", 0); acquire("sack", 1);
+    a.interact(); pump();
+    check("wood and sack craft a leg brace", a.left_hand == "leg_brace" and a.right_hand.empty());
+    a.use_selected(0); pump();
+    check("uninjured player keeps the brace", a.left_hand == "leg_brace" and said("not fractured"));
+    srv.teleport(NAME, 42, 16, 0, 13); pump_ticks(125);
+    check("a six-plus metre landing can break the leg and fracture the arm", a.leg_broken and said("Your arm is fractured"));
+    a.use_selected(0); pump();
+    check("leg brace shortens the fracture timer and is used up", a.left_hand.empty() and said("mend in about 30 seconds"));
+
+    srv.teleport(NAME, 4, 1, 180, 0); pump();
+    for (int i = 0; i < 22; i++) { a.move(1, 0, false, true); pump_ticks(10); }
+    check("repeated direct bumps fracture the skull", said("Your skull is fractured"));
+    srv.teleport(NAME, 42, 16, 0, 0); pump();
+    a.leave(); pump(50);
+    stored_account saved;
+    check("injuries persisted to player data", srv.accounts.load(NAME, saved)
+        and saved.bone_ticks > 0 and saved.bone_ticks <= int(SUPPORTED_MEND_TICKS)
+        and saved.arm_ticks > int(SUPPORTED_MEND_TICKS) and saved.skull_ticks > int(SUPPORTED_MEND_TICKS));
+    saved.rib_ticks = int(BONE_MEND_TICKS); // the physical bike crash is verified separately
+    check("seeded a persistent rib fracture for the treatment check", srv.accounts.save(saved));
+    a.sign_in("127.0.0.1", PORT, NAME, PASSWORD); settled();
+    check("saved rib fracture restored to the client", a.in_world and a.ribs_fractured);
+    string[] supports = {"arm_splint", "head_support", "rib_support"};
+    for (uint i = 0; i < supports.length(); i++) {
+        acquire(supports[i], 0);
+        check("loaded support can be held: " + supports[i], a.left_hand == supports[i]);
+        a.notices.resize(0);
+        a.use_selected(0); pump();
+        check("only the matching fracture can consume " + supports[i], a.left_hand.empty() and said("mend in about 30 seconds"));
+    }
+    a.leave(); pump(50);
+    stored_account after;
+    check("all three treatments saved shortened timers", srv.accounts.load(NAME, after)
+        and after.arm_ticks > 0 and after.arm_ticks <= int(SUPPORTED_MEND_TICKS)
+        and after.skull_ticks > 0 and after.skull_ticks <= int(SUPPORTED_MEND_TICKS)
+        and after.rib_ticks > 0 and after.rib_ticks <= int(SUPPORTED_MEND_TICKS));
+    srv.shutdown();
+    if (file_exists(SAVE)) file_delete(SAVE);
+    tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+    tlog_close();
+}

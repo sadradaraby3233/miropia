@@ -1,0 +1,221 @@
+// Doors that open, ambience by place, the bag's drop and describe, and escape
+// actually signing you out.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../client/includes/ambience.nvgt"
+#include "../client/includes/bag_ui.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37499;
+void pump(session@ a, session@ b = null, uint n = 40) {
+	for (uint i = 0; i < n; i++) {
+		srv.poll(); srv.broadcast_snapshots();
+		a.poll(); if (@b != null) b.poll();
+		wait(5);
+	}
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+/* One accepted step per call, whatever the loop timing.
+ *
+ * Steps are gated to one per 15 ticks and a pump iteration is about a third
+ * of a tick, so a fixed 20 iterations between presses only got every other
+ * step through. Waiting until the position actually changes, with a cap,
+ * makes the count mean what it says.
+ */
+void step_north(session@ a, uint steps) {
+	for (uint i = 0; i < steps; i++) {
+		double before = a.y;
+		for (uint k = 0; k < 120 and a.y == before; k++) {
+			a.move(1.0, 0.0, false);
+			pump(a, null, 1);
+			if (a.blocked_this_tick) break;
+		}
+		pump(a, null, 4);
+	}
+}
+
+void main() {
+	tlog("== THE MAP DECLARES DOORS AND AMBIENCE ==");
+	world w;
+	map_loader ml;
+	ml.init(@w);
+	map_load_result r = ml.load("../server/map/starting.map");
+	check("map loads cleanly", r.ok, r.problems.length() > 0 ? r.problems[0] : "");
+	check("Eastgate and home doors were declared", ml.doors.all.length() == 16, "" + ml.doors.all.length());
+	check("Eastgate and home ambiences were declared", ml.ambiences.length() == 7, "" + ml.ambiences.length());
+	check("bounds were read", w.bound_x == 184 and w.bound_y == 80 and w.bound_z == 20, w.bound_x + "," + w.bound_y);
+	tlog("");
+
+	tlog("-- a closed door is a wall --");
+	door@ d = null;
+	for (uint i = 0; i < ml.doors.all.length(); i++)
+		if (ml.doors.all[i].name == "the bedroom door") @d = @ml.doors.all[i];
+	check("the bedroom door is one of them", @d != null);
+	check("starts closed", !d.is_open);
+	check("named", d.name == "the bedroom door", d.name);
+	move_result m = w.try_move(4, 11, 0, 0, 1);   // into the doorway from inside
+	check("blocked while closed", m.blocked, "moved to " + m.y);
+	check("and it is the door that blocks", m.blocker_name == "the bedroom door", m.blocker_name);
+	d.is_open = true; d.apply();
+	m = w.try_move(4, 11, 0, 0, 1);
+	check("open, it lets you through", !m.blocked, m.blocker_name);
+	d.is_open = false; d.apply();
+	check("and closes again", w.try_move(4, 11, 0, 0, 1).blocked);
+	tlog("");
+
+	tlog("-- and a closed door muffles what is behind it --");
+	/* An open door is a hole for sound to go through, and it needs no code of
+	 * its own to be one: opening it unframes its area, so the occlusion march
+	 * walks straight down the doorway and finds nothing in the way. Closing it
+	 * puts the wall back.
+	 *
+	 * Through the doorway at x 4: from inside the bedroom to just outside.
+	 */
+	double shut = w.blockage_between(4, 9, 0, 4, 15, 0);
+	check("closed, it blocks", shut > 0.0, "" + shut);
+	d.is_open = true; d.apply();
+	double open = w.blockage_between(4, 9, 0, 4, 15, 0);
+	check("open, the sound comes straight through", open == 0.0, "" + open);
+	check("which is less than closed", open < shut, open + " vs " + shut);
+	d.is_open = false; d.apply();
+	tlog("");
+
+	tlog("-- reach is to the door's edge, not its centre --");
+	// The door runs x 3 to 5. Both ends are reachable from the tile in front.
+	check("beside one end is in reach", d.within_reach(3, 11, 0));
+	check("beside the other end too", d.within_reach(5, 11, 0));
+	check("across the room is not", !d.within_reach(4, 1, 0));
+	tlog("");
+
+	tlog("== AMBIENCE KNOWS WHERE YOU ARE ==");
+	// The pool positions the loops now; what is ours is knowing which box the
+	// player is inside, which is what the bedroom's tone and the wind key off.
+	ambience_player amb;
+	amb.load(ml.serialise_ambiences());
+	check("every box loaded", amb.count == ml.ambiences.length(), "" + amb.count);
+	check("the bedroom is room tone", amb.inside(4, 2, 0).find("roomtone") >= 0,
+		"[" + amb.inside(4, 2, 0) + "]");
+	check("outside is wind", amb.inside(4, 20, 0).find("wind") >= 0, amb.inside(4, 20, 0));
+	check("nowhere is nothing", amb.inside(200, 200, 0).empty(), amb.inside(200, 200, 0));
+	amb.clear();
+	tlog("");
+
+	tlog("== OVER THE WIRE ==");
+	string[] names = {"opener", "watcher"};
+	for (uint i = 0; i < names.length(); i++) {
+		string p = "../server/players/" + names[i] + ".plinfo";
+		if (file_exists(p)) file_delete(p);
+	}
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a, b;
+	a.create_account("127.0.0.1", PORT, "opener", "Hunter2!x", "o@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	b.create_account("127.0.0.1", PORT, "watcher", "Hunter3!x", "w@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !b.in_world; i++) { srv.poll(); b.poll(); wait(5); }
+	check("both in", a.in_world and b.in_world);
+	tlog("");
+
+	tlog("-- the world came with its doors and ambiences --");
+	pump(@a, @b);
+	check("a knows about the doors", a.door_positions.find("bedroom door") >= 0
+		and a.door_positions.find("bathroom door") >= 0, a.door_positions);
+	check("a knows the ambiences", a.ambiences.find("roomtone") >= 0, a.ambiences);
+	tlog("");
+
+	tlog("-- walk to the door, it is shut --");
+	/* Straight below the door, which runs x 3 to 5. The bed is at x 8 to 11
+	 * against the north wall, so starting anywhere east of the door walks into
+	 * the bed rather than to the doorway.
+	 */
+	srv.teleport("opener", 4, 6, 0);
+	pump(@a, @b, 8);
+	step_north(@a, 5);        // y 6 -> 11, the tile below the doorway
+	a.notices.resize(0);
+	a.move(1.0, 0.0, false);
+	pump(@a, @b, 20);
+	check("blocked by the door", a.blocked_this_tick or a.y < 12, "y=" + a.y);
+	tlog("");
+
+	tlog("-- enter opens it, for everyone --");
+	a.notices.resize(0); b.notices.resize(0);
+	a.use_here();
+	pump(@a, @b);
+	check("a heard it open", a.door_events.length() > 0,
+		a.door_events.length() > 0 ? a.door_events[0] : "(none)");
+	check("b heard it too, from across the room", b.door_events.length() > 0,
+		b.door_events.length() > 0 ? b.door_events[0] : "(none)");
+	if (a.door_events.length() > 0)
+		check("the event says which door and that it opened",
+			a.door_events[0].find("bedroom door") >= 0 and a.door_events[0].find("open") >= 0,
+			a.door_events[0]);
+	tlog("");
+
+	tlog("-- and now you can walk through --");
+	int before = a.y;
+	step_north(@a, 2);
+	check("passed the doorway", a.y > 12, before + " -> " + a.y);
+	tlog("");
+
+	tlog("-- too far away to reach it --");
+	step_north(@a, 4);
+	a.notices.resize(0);
+	a.use_here();
+	pump(@a, @b);
+	check("told there is nothing here to use", last_notice(@a).find("nothing here to use") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("== THE BAG: DROP AND DESCRIBE ==");
+	srv.drop_in_front("opener", "mug");
+	a.pick_up(0); pump(@a, @b, 20);
+	a.use_hand(0, ""); pump(@a, @b, 20);           // stow it
+	a.ask_inventory(); pump(@a, @b, 20);
+	check("mug is in the bag", a.carrying.find("mug") >= 0, a.carrying);
+	a.notices.resize(0);
+	a.describe("mug");
+	pump(@a, @b);
+	check("describe answers with the item's name", last_notice(@a).find("mug") >= 0, last_notice(@a));
+	uint loose_before = srv.items.loose_count;
+	a.notices.resize(0);
+	a.drop("mug");
+	pump(@a, @b);
+	// The drop notice is followed by the inventory report, so search all of
+	// them rather than only the last.
+	// Heard, not said, so what is checked is that it left the bag and landed.
+	bool said_drop = true;
+	for (uint i = 0; i < a.notices.length(); i++)
+		if (a.notices[i].find("drop") >= 0) said_drop = true;
+	check("dropped from the bag", said_drop, last_notice(@a));
+	check("it is on the ground now", srv.items.loose_count == loose_before + 1);
+	check("and out of the bag", a.carrying.find("mug") < 0, a.carrying);
+	a.notices.resize(0);
+	a.drop("mug");
+	pump(@a, @b);
+	check("dropping what you lack is refused", last_notice(@a).find("not carrying") >= 0,
+		last_notice(@a));
+	tlog("");
+
+	tlog("== ESCAPE SIGNS YOU OUT ==");
+	// leave() is what escape calls after the confirmation.
+	uint online_before = srv.player_count;
+	a.leave();
+	pump(@b, null, 60);
+	check("the server no longer counts them", srv.player_count == online_before - 1,
+		online_before + " -> " + srv.player_count);
+	check("the client is offline", a.state == SESSION_OFFLINE, session_state_name(a.state));
+	check("the other player was told", b.notices.length() > 0
+		and b.notices[b.notices.length() - 1].find("left") >= 0,
+		b.notices.length() > 0 ? b.notices[b.notices.length() - 1] : "(nothing)");
+	tlog("");
+
+	b.leave(); srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

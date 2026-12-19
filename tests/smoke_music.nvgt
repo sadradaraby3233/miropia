@@ -1,0 +1,73 @@
+// The map's music, from the statement to the decision the client makes with
+// it. No sound device is involved: what is checked here is which track belongs
+// where, which is a question the client can answer without playing anything.
+#include "harness.nvgt"
+#include "../server/includes/mapfile.nvgt"
+#include "../client/includes/music.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+void main() {
+	world w;
+	map_loader ml;
+	ml.init(@w);
+
+	tlog("-- the statements parse --");
+	check("music takes a track", ml.add_statement("music music/outside -12").empty());
+	check("and refuses one with none", !ml.add_statement("music").empty());
+	check("music_zone takes a box and a track",
+		ml.add_statement("music_zone 0 0 5 4 0 3 music/bedroom -14 90").empty());
+	check("and refuses a short one",
+		!ml.add_statement("music_zone 0 5 0 4 music/bedroom").empty());   // five words, not seven
+	// A second zone, to prove more than one can exist and that the first
+	// listed wins where they overlap.
+	check("a second zone is fine",
+		ml.add_statement("music_zone 20 16 30 26 0 3 music/pond").empty());
+	tlog("");
+
+	tlog("-- and travel to the client as one string each --");
+	string zones = ml.serialise_music_zones();
+	string ground = ml.serialise_default_music();
+	check("two zones packed", zones.split(";").length() == 2, "[" + zones + "]");
+	check("the map's own track packed", !ground.empty(), "[" + ground + "]");
+
+	music_player tunes;
+	tunes.load(zones, ground);
+	check("the client reads both zones back", tunes.area_count == 2, "" + tunes.area_count);
+	tlog("");
+
+	tlog("-- where you stand decides the track --");
+	check("in the bedroom", tunes.track_for(2.0, 1.0, 0.0) == "music/bedroom",
+		"[" + tunes.track_for(2.0, 1.0, 0.0) + "]");
+	check("at the pond", tunes.track_for(25.0, 20.0, 0.0) == "music/pond",
+		"[" + tunes.track_for(25.0, 20.0, 0.0) + "]");
+	// Outside every zone the map's own track is what plays, rather than
+	// silence -- which is the ambience rule, and for the same reason.
+	check("out in the open, the map's own", tunes.track_for(12.0, 10.0, 0.0) == "music/outside",
+		"[" + tunes.track_for(12.0, 10.0, 0.0) + "]");
+	// Above the bedroom box: a zone is a box, not a footprint.
+	check("above the bedroom is outside it", tunes.track_for(2.0, 1.0, 9.0) == "music/outside",
+		"[" + tunes.track_for(2.0, 1.0, 9.0) + "]");
+	tlog("");
+
+	tlog("-- a map with no music at all is silent, not broken --");
+	world w2;
+	map_loader bare;
+	bare.init(@w2);
+	music_player quiet;
+	quiet.load(bare.serialise_music_zones(), bare.serialise_default_music());
+	check("no zones", quiet.area_count == 0);
+	check("and nothing to play anywhere", quiet.track_for(0.0, 0.0, 0.0).empty(),
+		"[" + quiet.track_for(0.0, 0.0, 0.0) + "]");
+	// Asking for it anyway must not throw, and must not claim to be sounding.
+	quiet.update(0.0, 0.0, 0.0);
+	check("updating a silent map does nothing", !quiet.sounding);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

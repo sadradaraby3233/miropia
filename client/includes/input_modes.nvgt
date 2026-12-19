@@ -1,0 +1,123 @@
+/* input_modes.nvgt - exactly one thing owns the keyboard at a time.
+ *
+ * The moment "/" opens a chat line, typing "hi" would otherwise open the
+ * inventory and check health. Every binding is scoped to a mode, and a binding
+ * only fires when its mode is on top of the stack.
+ *
+ * Riding is deliberately not a mode: only the arrows change meaning on a bike,
+ * and a mode would also swallow F1, B and the chat key. The game loop branches
+ * on whether we are riding instead.
+ *
+ * See aidocks/02-input-and-menus.md, section 1.
+ */
+
+#include "output.nvgt"
+
+/* Whatever keeps the world alive while something modal owns the keyboard.
+ *
+ * It lives here, beside the mode stack, because it is the other half of the
+ * same rule: taking the keyboard does not mean taking the loop. Every bundled
+ * dialogue in NVGT spins `while (true) { wait(5); f.monitor(); }`, which is
+ * fine offline and wrong the moment a server is expecting to hear from us --
+ * while it spins, no tick advances and no packet is read, so the peer times
+ * out and the player is dropped by a screen they were using (aidocks/02 6b).
+ *
+ * One hook, set once at start-up, so a menu and a form cannot end up with
+ * different ideas of what "keep going" means. Null until the client installs
+ * it, and calling it is a no-op before then -- which is what tests want, and
+ * what the account screens want before there is a connection at all.
+ */
+funcdef void world_pump_callback();
+funcdef bool menu_alive_callback();
+world_pump_callback@ world_pump = null;
+void pump_init(world_pump_callback@ pump) { @world_pump = @pump; }
+void pump_the_world() { if (@world_pump != null) world_pump(); }
+
+enum input_mode {
+	MODE_GAMEPLAY = 0,   // walking the world; always at the bottom
+	MODE_MENU,
+	MODE_DIALOGUE,
+	MODE_TEXT_ENTRY      // swallows everything so letters reach the buffer
+}
+
+class input_stack {
+	private input_mode[] modes = {MODE_GAMEPLAY};
+	uint64 epoch;
+
+	// Test hook: when set, pressed()/held() read this instead of the keyboard,
+	// so mode routing can be asserted headlessly.
+	bool test_mode = false;
+	int[] test_pressed;
+	int[] test_held;
+
+	void push(input_mode m) { modes.insert_last(m);epoch++; }
+
+	void pop() {
+		// Gameplay is the floor and is never popped; popping past it would
+		// leave nothing owning the keyboard.
+		if (modes.length() > 1){modes.remove_at(modes.length() - 1);epoch++;}
+	}
+
+	input_mode get_current() const property { return modes[modes.length() - 1]; }
+	uint get_depth() const property { return modes.length(); }
+
+	bool owns(input_mode m) const { return modes[modes.length() - 1] == m; }
+
+	void reset() {
+		modes.resize(1);
+		modes[0] = MODE_GAMEPLAY;epoch++;
+	}
+
+	private bool raw_pressed(int key) {
+		if (test_mode) return test_pressed.find(key) >= 0;
+		return key_pressed(key);
+	}
+	private bool raw_held(int key) {
+		if (test_mode) return test_held.find(key) >= 0;
+		return key_down(key);
+	}
+
+	/* True only when `mode` owns the keyboard.
+	 *
+	 * Also interrupts speech, because a key press always interrupts -- the
+	 * player has moved on from whatever was being said. Non-negotiable 6.
+	 *
+	 * THE MODIFIER TEST COMES BEFORE THE KEY IS READ, AND THE ORDER IS THE
+	 * WHOLE POINT
+	 * ------------------------------------------------------------------
+	 * key_pressed() is consuming: NVGT clears the flag inside the call
+	 * (src/input.cpp:179), whatever the caller then does with the answer. So
+	 * reading the key first and *then* declining because a modifier was held
+	 * destroyed the press on the way past, and the handler for the modified
+	 * form -- checked later in the same iteration -- found nothing.
+	 *
+	 * That is not hypothetical. It left shift+M (mute a buffer) and shift+C
+	 * (copy a line) permanently dead, because plain C asks the time and plain
+	 * M opens the things list, and both of those ran first. It is the same
+	 * trap that once left B silent, and nothing about it is visible at either
+	 * call site: every line looks like an ordinary independent test.
+	 *
+	 * Declining on a modifier before touching the key leaves the press intact
+	 * for whoever wants that combination. A handler only ever consumes a press
+	 * it is actually going to act on.
+	 */
+	bool pressed(input_mode mode, int key, bool allow_modifiers = false) {
+		if (!owns(mode)) return false;
+		if (!allow_modifiers and any_modifier()) return false;
+		if (!raw_pressed(key)) return false;
+		output.interrupt_for_input();
+		return true;
+	}
+
+	bool held(input_mode mode, int key) {
+		if (!owns(mode)) return false;
+		return raw_held(key);
+	}
+
+	bool ctrl_down() { return raw_held(KEY_LCTRL) or raw_held(KEY_RCTRL); }
+	bool shift_down() { return raw_held(KEY_LSHIFT) or raw_held(KEY_RSHIFT); }
+	bool alt_down() { return raw_held(KEY_LALT) or raw_held(KEY_RALT); }
+	bool any_modifier() { return ctrl_down() or shift_down() or alt_down(); }
+}
+
+input_stack input;

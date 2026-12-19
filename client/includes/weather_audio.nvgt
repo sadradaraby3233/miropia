@@ -1,0 +1,51 @@
+/* One personal weather bed per listener. Outdoor precipitation and its
+ * sheltered version can crossfade without teleporting the audio source. */
+#include "world_audio.nvgt"
+const double WEATHER_AUDIO_SILENT=-62.0;
+class weather_audio_layer { string logical;int slot=-1;double level=WEATHER_AUDIO_SILENT,target=WEATHER_AUDIO_SILENT; }
+class weather_audio_player {
+    private weather_audio_layer@[] layers;
+    private string[] missing;
+    private string last;
+    private uint64 last_tick;
+    void clear() {
+        for(uint i=0;i<layers.length();i++)audio.stop(layers[i].slot);
+        layers.resize(0);missing.resize(0);last="";last_tick=0;
+    }
+    void set(const string&in kind,const string&in roof) {
+        string key=kind+","+roof;if(key==last)return;last=key;
+        string logical;double level=WEATHER_AUDIO_SILENT;bool covered=roof=="roof" or roof=="metal";
+        if(kind=="rain") { logical=covered?"ambiences/rainroof_owlstorm":"ambiences/rain";level=covered?(roof=="metal"?-9.0:-15.0):-14.0; }
+        else if(kind=="drizzle") { logical=covered?"ambiences/rainroof_owlstorm":"ambiences/lightrain";level=covered?(roof=="metal"?-19.0:-26.0):-20.0; }
+        else if((kind=="wind" or kind=="snow") and !covered) { logical="ambiences/wind";level=-24.0; }
+        bool found=false;
+        for(uint i=0;i<layers.length();i++) {
+            if(layers[i].logical==logical) { layers[i].target=level;found=true; }
+            else layers[i].target=WEATHER_AUDIO_SILENT;
+        }
+        if(logical.empty() or found or missing.find(logical)>=0)return;
+        int slot=audio.loop_here(logical,WEATHER_AUDIO_SILENT);
+        if(slot<0) { missing.insert_last(logical);return; }
+        weather_audio_layer layer;layer.logical=logical;layer.slot=slot;layer.target=level;layers.insert_last(@layer);
+    }
+    void step(uint64 tick) {
+        if(last_tick==0 or tick<last_tick)last_tick=tick;
+        double travel=3.1*double(tick-last_tick);last_tick=tick;
+        if(travel<=0)return;
+        for(int i=int(layers.length())-1;i>=0;i--) {
+            weather_audio_layer@ layer=layers[uint(i)];
+            double change=layer.target-layer.level;
+            if(change!=0) {
+                layer.level+=change>travel?travel:(change<-travel?-travel:change);
+                audio.set_loop(layer.slot,layer.level);
+            }
+            if(layer.level<=WEATHER_AUDIO_SILENT and layer.target<=WEATHER_AUDIO_SILENT) { audio.stop(layer.slot);layers.remove_at(uint(i)); }
+        }
+    }
+    uint get_count() const property { return layers.length(); }
+    bool current_layer(const string&in logical,double target) {
+        for(uint i=0;i<layers.length();i++)if(layers[i].logical==logical and abs(layers[i].target-target)<0.001)return true;
+        return false;
+    }
+}
+weather_audio_player weather_audio;

@@ -1,0 +1,326 @@
+/* gs_tracking.nvgt - following one thing, and being told where it is.
+ *
+ * The spire and the camera tell you what is at a point, which is the right
+ * answer when you are learning a room and the wrong one when you are looking
+ * for the mug you put down somewhere. Tracking is the other half: pick one
+ * thing, and ask how far away it is whenever you like.
+ *
+ * Two lists, because they are two questions. `M` offers the loose things -- the
+ * mug, the bike, whatever anyone dropped. `K` offers the places -- zones,
+ * walls, doors, the parts of the map that do not move. Each asks the server
+ * for a list and puts it in a menu; choosing one starts following it, and the
+ * menu's last entry stops following altogether.
+ *
+ * A menu rather than a key that steps through them, as the reference does it.
+ * Stepping means hearing every name between you and the one you want, and
+ * offers no way back if you go past it; a menu is a list of choices, which is
+ * what a menu is for.
+ *
+ * WHY THE SERVER HOLDS THE TARGET
+ * -------------------------------
+ * The thing being followed can move, be picked up, or be thrown while it is
+ * tracked. A client holding a remembered position would quietly go stale and
+ * point at where the mug used to be, which is worse than not tracking at all.
+ * So the server keeps the target and answers with its position *now*; the
+ * client turns that into a distance and a bearing, which is presentation and
+ * therefore its business.
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+// How far out a thing has to be to be worth following. Generous compared with
+// anything you could hear, because tracking is what you use when the thing is
+// out of earshot.
+const int TRACK_RANGE = 120; // sixty metres
+
+/* How often the server tells you where the thing has got to, and how close is
+ * close enough to have arrived.
+ *
+ * Taken from Vengeance of the Mocking Jay, whose server pings the tracked
+ * position every 700 ms from its player loop rather than waiting to be asked.
+ * That is the part that makes following work: a beacon the client only moves
+ * when you press a key points at where the thing was, not where it is.
+ *
+ * 42 ticks is 700 ms at 60 Hz. The arrival distance is the same reach you pick
+ * something up from, so "you have arrived" and "you can take it" are the same
+ * moment rather than two nearly-identical ones.
+ */
+const uint64 TRACK_PING_TICKS = 42;
+const double TRACK_ARRIVED = 1.5;
+
+mixin class gs_tracking {
+	private void send_tracked(connected_player@ p, const string&in mode, bool tracking,
+	                          const string&in name = "", const string&in kind = "",
+	                          double x = 0.0, double y = 0.0, double z = 0.0) {
+		json_object t;
+		t.set("action", ACT_TRACKED);
+		t.set("tracking", tracking);
+		// Echoed so the client knows which key it is answering: choosing one
+		// says the name, the distance key says the name, the way and how far.
+		t.set("mode", mode);
+		t.set("name", name);
+		t.set("kind", kind);
+		t.set("x", x); t.set("y", y); t.set("z", z);
+		send_to(p.peer_id, t.stringify(), CH_EVENT);
+	}
+
+	/* The loose things worth following, nearest first.
+	 *
+	 * Nearest first so cycling starts with what is under your nose and works
+	 * outward, which is the order somebody looking for something wants.
+	 */
+	private world_item@[]@ trackable_items(connected_player@ p) {
+		world_item@[]@ found = items.within(p.x, p.y, p.z, TRACK_RANGE);
+		// Insertion sort: these lists are short, and a stable nearest-first
+		// order matters more than the sort being clever.
+		for (uint i = 1; i < found.length(); i++) {
+			world_item@ hold = found[i];
+			double hold_d = hold.distance_to(p.x, p.y);
+			int k = int(i) - 1;
+			while (k >= 0 and found[k].distance_to(p.x, p.y) > hold_d) {
+				@found[k + 1] = @found[k];
+				k--;
+			}
+			@found[k + 1] = @hold;
+		}
+		return found;
+	}
+
+	/* Offer what could be followed, as a list for a menu.
+	 *
+	 * "id,x,y,z,name;..." with the name last, so a name containing a comma
+	 * survives the split. An id is the loose item's id, or for a place its
+	 * index in this list -- a place is answered from the position sent back
+	 * with it, since the areas the world query returns are not addressable
+	 * afterwards.
+	 */
+	private void send_trackables(connected_player@ p, const string&in kind,
+	                             const string&in list) {
+		json_object t;
+		t.set("action", ACT_TRACKABLES);
+		t.set("kind", kind);
+		t.set("list", list);
+		send_to(p.peer_id, t.stringify(), CH_EVENT);
+	}
+
+	private void offer_items(connected_player@ p) {
+		world_item@[]@ found = trackable_items(p);
+		string list;
+		for (uint i = 0; i < found.length() and i<120; i++) {
+			if (!list.empty()) list += ";";
+			list += found[i].id + ",item," + found[i].x + "," + found[i].y + ","
+				+ found[i].z + "," + track_pack_label(found[i].describe());
+		}
+		send_trackables(p, "item", list);
+	}
+
+    // K lists named authored geography, rather than sampling only solids
+    // on the player's floor. Each selectable ID is bound to this map version.
+    private bool place_centre(coordinate_map_area@ area,int viewer_z,int&out x,int&out y,int&out z) {
+        if(@area==null)return false;
+        x=(int(area.minx)+int(area.maxx))/2;y=(int(area.miny)+int(area.maxy))/2;
+        int low=int(area.minz),high=int(area.maxz);z=viewer_z<low?low:(viewer_z>high?high:viewer_z);
+        return w.inside_bounds(x,y,z);
+    }
+    private void offer_places(connected_player@ p) {
+        string[] rows,keys;int[] distance;
+        for(uint i=0;i<w.navigation_count;i++) {
+            coordinate_map_area@ a=w.navigation_area(i);int x,y,z;
+            if(!place_centre(a,p.z,x,y,z) or abs(x-p.x)>TRACK_RANGE or abs(y-p.y)>TRACK_RANGE)continue;
+            string label=track_pack_label(a.data1),key=""+x+","+y+","+z+","+label;
+            if(keys.find(key)>=0)continue;
+            int d=distance_squared_3d(x,y,z,p.x,p.y,p.z);uint at=rows.length();
+            while(at>0 and distance[at-1]>d)at--;
+            if(at>=60)continue;
+            rows.insert_at(at,w.navigation_token(i)+",place,"+key);keys.insert_at(at,key);distance.insert_at(at,d);
+            if(rows.length()>60){rows.remove_last();keys.remove_last();distance.remove_last();}
+        }
+        string list;
+        for(uint i=0;i<rows.length();i++){if(i>0)list+=";";list+=rows[i];}
+        send_trackables(p,"place",list);
+    }
+
+	/* The people worth following: every NPC within range, nearest first.
+	 *
+	 * Y key. Separate from K because NPCs walk and a wall does not, and
+	 * somebody you can talk to is a different question from a place.
+	 */
+	private void offer_npcs(connected_player@ p) {
+		npc@[]@ people = npcs.within(p.x, p.y, TRACK_RANGE);
+		// Nearest first, same as the items list.
+		for (uint i = 1; i < people.length(); i++) {
+			npc@ hold = people[i];
+			double hold_d = hold.distance_to(p.x, p.y);
+			int k = int(i) - 1;
+			while (k >= 0 and people[k].distance_to(p.x, p.y) > hold_d) {
+				@people[k + 1] = @people[k];
+				k--;
+			}
+			@people[k + 1] = @hold;
+		}
+		string list;
+		for (uint i = 0; i < people.length(); i++) {
+			if (@people[i].animal != null) continue;
+			if (!list.empty()) list += ";";
+			list += people[i].id + ",person," + people[i].x + "," + people[i].y
+				+ "," + people[i].z + "," + track_pack_label(people[i].display_name);
+		}
+		send_trackables(p, "npc", list);
+	}
+
+	/* Start following what was chosen.
+	 *
+	 * An item is held by id and looked up again every time it is asked about,
+	 * so it can be followed while somebody carries it away. A place cannot
+	 * move, so its position is taken from the choice and kept.
+	 */
+	private void start_track(connected_player@ p, json_object@ j) {
+		string kind = field_string(j, "kind");
+		if (kind == "item") {
+			uint64 id = uint64(parse_double(field_string(j, "id")));
+			world_item@ it = items.by_id(id);
+			if (@it == null or !it.within(p.x,p.y,TRACK_RANGE)) {
+				// Picked up or thrown between the list being made and the
+				// choice being made. It happens, and it is not an error.
+				p.track_kind = "";
+				send_tracked(p, "start", false);
+				return;
+			}
+			p.track_kind = "item";
+			p.track_item = id;
+			p.track_place = "";
+			p.track_person = "";
+			p.last_track_ping = 0;
+			send_tracked(p, "start", true, it.describe(), "item", it.x, it.y, it.z);
+			return;
+		}
+		if (kind == "person") {
+			/* Followed like an item, not like a place: a person walks, so
+			 * their position is looked up again on every ping rather than
+			 * remembered from the list.
+			 */
+			npc@ who = npcs.by_id(field_string(j, "id"));
+			if (@who == null or who.policy_hidden or @who.animal != null or !who.within(p.x,p.y,TRACK_RANGE)) { p.track_kind = ""; send_tracked(p, "start", false); return; }
+			p.track_kind = "person";
+			p.track_person = who.id;
+			p.track_item = 0;
+			p.track_place = "";
+			p.last_track_ping = 0;
+			send_tracked(p, "start", true, who.display_name, "person", who.x, who.y, who.z);
+			return;
+		}
+		if (kind == "place") {
+            string id=field_string(j,"id");coordinate_map_area@ area=w.navigation_lookup(id);int x,y,z;
+            if(!place_centre(area,p.z,x,y,z) or abs(x-p.x)>TRACK_RANGE or abs(y-p.y)>TRACK_RANGE){p.track_kind="";send_tracked(p,"start",false);return;}
+            p.track_kind="place";p.track_place=area.data1;p.track_place_key=id;p.track_item=0;p.track_person="";
+            p.last_track_ping=0;p.track_x=x;p.track_y=y;p.track_z=z;
+            send_tracked(p,"start",true,p.track_place,"place",x,y,z);return;
+		}
+		send_tracked(p, "start", false);
+	}
+
+	private void stop_track(connected_player@ p) {
+		p.track_kind = "";
+		p.track_item = 0;
+		p.track_place = "";
+		p.track_person = "";
+		send_tracked(p, "stop", false);
+	}
+
+	/* Where is it now?
+	 *
+	 * A followed thing that has since been picked up, eaten or thrown out of
+	 * range stops being followed and says so, rather than pointing at a place
+	 * where it no longer is.
+	 */
+	private void query_track(connected_player@ p) {
+		string name;
+		double tx, ty, tz;
+		if (!track_position(p, name, tx, ty, tz)) {
+			p.track_kind = "";
+			send_tracked(p, "query", false);
+			return;
+		}
+		send_tracked(p, "query", true, name, p.track_kind, tx, ty, tz);
+	}
+
+	/* Where the tracked thing is now, or false if there is nothing to say.
+	 *
+	 * One place, so the ping and the distance key cannot disagree about where
+	 * something is or about whether it still exists.
+	 */
+	private bool track_position(connected_player@ p, string&out name, double&out x,
+	                            double&out y, double&out z) {
+		name = ""; x = 0.0; y = 0.0; z = 0.0;
+		if (p.track_kind == "item") {
+			world_item@ it = items.by_id(p.track_item);
+			if (@it == null) return false;
+			name = it.describe(); x = it.x; y = it.y; z = it.z;
+			return true;
+		}
+		if (p.track_kind == "person" or p.track_kind == "animal") {
+			npc@ who = npcs.by_id(p.track_person);
+			if (@who == null or who.policy_hidden) return false;
+			name = who.display_name; x = who.x; y = who.y; z = who.z;
+			return true;
+		}
+		if (p.track_kind == "place") {
+            if(@w.navigation_lookup(p.track_place_key)==null)return false;
+			name = p.track_place; x = p.track_x; y = p.track_y; z = p.track_z;
+			return true;
+		}
+		return false;
+	}
+
+	/* Following, every tick.
+	 *
+	 * The server pushes where the thing is rather than waiting to be asked, so
+	 * the beacon at it stays put as you walk round it and follows it if
+	 * somebody carries it off. And it decides when you have arrived, because
+	 * it is the half that knows where both of you are -- a client that decided
+	 * for itself could be told it had arrived anywhere.
+	 */
+    private bool animal_arrival_clear(connected_player@ p,int x,int y,int z) {
+        if(w.blockage_between(p.x,p.y,p.z,x,y,z)>=0.001)return false;
+        if(p.x!=x and p.y!=y and (!w.passable(x,p.y,p.z) or !w.passable(p.x,y,p.z)))return false;
+        return true;
+    }
+
+	private void step_tracking() {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing or p.track_kind.empty()) continue;
+			if (clock.tick_count - p.last_track_ping < TRACK_PING_TICKS) continue;
+			p.last_track_ping = clock.tick_count;
+
+			string name;
+			double tx, ty, tz;
+			if (!track_position(p, name, tx, ty, tz)) {
+				// Picked up, eaten or thrown away while being followed. Said,
+				// not silently dropped: the beacon going quiet with no reason
+				// is indistinguishable from it having broken.
+				p.track_kind = "";
+				send_tracked(p, "lost", false);
+				continue;
+			}
+			double dx = tx - p.x, dy = ty - p.y, dz = tz - p.z;
+			if (dx * dx + dy * dy + dz * dz <= TRACK_ARRIVED * TRACK_ARRIVED
+                and (p.track_kind!="animal" or animal_arrival_clear(p,int(tx),int(ty),int(tz)))) {
+				p.track_kind = "";
+				send_tracked(p, "arrived", false, name, "", tx, ty, tz);
+				continue;
+			}
+			send_tracked(p, "ping", true, name, p.track_kind, tx, ty, tz);
+		}
+	}
+
+	private void do_track(connected_player@ p, json_object@ j) {
+		string mode = field_string(j, "mode", "query");
+		if (mode == "items") { offer_items(p); return; }
+		if (mode == "places") { offer_places(p); return; }
+		if (mode == "npcs") { offer_npcs(p); return; }
+		if (mode == "start") { start_track(p, j); return; }
+		if (mode == "stop") { stop_track(p); return; }
+		query_track(p);
+	}
+}

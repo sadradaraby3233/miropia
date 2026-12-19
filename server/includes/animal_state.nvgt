@@ -1,0 +1,32 @@
+/* The state attached only to NPC definitions that declare an animal species.
+ * Entity movement is still server-owned and runs on the world clock. */
+class animal_state {
+    string species;
+    int home_x, home_y;
+    double hunger, thirst;
+    int health = 100;
+    string activity = "roaming";
+    uint64 next_need, next_step, recover_at, drink_until, next_water_search;
+    uint patrol;
+    bool water_route;
+    int target_x, target_y;
+    int[] route_x, route_y;
+    uint route_at;
+    uint64 next_route_search;
+    bool called, threatened;
+    uint64 caller_peer, threat_peer, call_until, upset_until, next_defend;
+    int defenses_left;
+
+    bool get_can_defend() const property { return species == "dog" or species == "boar"; }
+    double get_thirst_rate() const property {
+        if (species == "dog") return 0.85;
+        if (species == "boar") return 0.72;
+        return species == "deer" ? 0.62 : 0.55;
+    }
+    uint get_step_ticks() const property {
+        if (species == "rabbit") return 13;
+        if (species == "deer") return 14;
+        return species == "dog" ? 15 : 20;
+    }
+    void clear_route() { route_x.resize(0); route_y.resize(0); route_at = 0; }
+}

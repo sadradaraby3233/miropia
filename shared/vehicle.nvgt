@@ -1,0 +1,332 @@
+/* vehicle.nvgt - anything you can get on and ride.
+ *
+ * A vehicle is an entity with a few numbers that say what kind of thing it
+ * is -- how many wheels, what drives it, where it can go, how many it seats,
+ * how heavy -- and a few more that say how it moves: top speed, what one
+ * push of the drive control adds, how fast it coasts down and brakes, how
+ * fast it turns, and the speed above which a crash throws you off. The
+ * physics below reads only those numbers, so a cart, a boat or a car is a
+ * subclass that sets different ones, and only overrides tick() if it truly
+ * moves differently.
+ *
+ * The ride itself -- pedalling as a tap on a cooldown, turning even when
+ * stopped, snapping to the nearest 45 degrees when the turn keys are let go,
+ * bouncing off a slow crash and coming off a fast one -- is ported from
+ * WeldrynWars' bike.py onto our fixed tick, so no number can drift between
+ * machines.
+ *
+ * SHARED, BECAUSE THE SERVER RIDES IT
+ * -----------------------------------
+ * The server ticks every rider against the world and tells the client what
+ * happened; the client keeps only the audio. Non-negotiable 2.
+ */
+
+#include "tick.nvgt"
+#include "mathutil.nvgt"
+#include "entity.nvgt"
+
+const double VEHICLE_MIN_SPEED    = 0.05;   // below this, stopped
+
+/* COMING OFF AT SPEED, AND WHAT THE GROUND DOES ABOUT IT
+ * ------------------------------------------------------
+ * Stepping off a moving bicycle is not a thing the game refuses. You leave it
+ * carrying whatever speed you had, you meet the ground, and the ground takes
+ * the speed off you -- which hurts, and takes a distance to do.
+ *
+ * The numbers are real ones rather than invented. A human body sliding on dry
+ * asphalt has a coefficient of friction of about 0.59 to 0.62, so it sheds
+ * speed at roughly 0.6 g. A two-wheeler down on its side is measured lower,
+ * around 0.5 g, because rubber and painted metal slide more easily than skin
+ * and cloth: the bike outruns the rider it just threw, which is exactly what
+ * it looks like from the outside.
+ *
+ * A body barely bounces -- a coefficient of restitution around 0.15 -- so the
+ * first contact is a thump and everything after it is a slide.
+ *
+ *   Estimation of Drag Factors Between Roadway Surface and Human Body
+ *   McNally, Motorcycle Sliding Coefficient of Friction Tests
+ */
+const double GROUND_GRAVITY       = 9.81;
+const double BODY_SLIDE_FRICTION  = 0.60;   // skin and cloth on dry asphalt
+const double BIKE_SLIDE_FRICTION  = 0.50;   // a two-wheeler down on its side
+const double BODY_RESTITUTION     = 0.15;   // a body does not bounce much
+// Below this the slide is over and you are just lying there.
+const double SLIDE_MIN_SPEED      = 0.35;
+
+double body_slide_decay() { return BODY_SLIDE_FRICTION * GROUND_GRAVITY; }
+double bike_slide_decay() { return BIKE_SLIDE_FRICTION * GROUND_GRAVITY; }
+const double VEHICLE_PITCH_SMOOTH = 8.0;    // higher glides to target pitch faster
+// Snapshots go out at 20Hz while the simulation runs at 60 (aidocks/05 s4).
+const uint64 VEHICLE_SEND_EVERY_TICKS = 3;
+
+/* How far ahead the radar looks, and how finely it probes.
+ *
+ * Shared because both halves need the same number and for different reasons:
+ * the server probes the map out to this range, and the client scales the tone
+ * against it. If the two disagreed the radar would quicken at the wrong
+ * distance, which is exactly the class of desync shared/ exists to prevent.
+ *
+ * Twelve metres is a little under a second at the bike's top speed, which is
+ * the point: it has to warn while there is still time to brake. The step is a
+ * quarter of a metre, comfortably under the thinnest wall anyone would build,
+ * so the probe cannot pass through one.
+ */
+/* How far the bike's radar reaches, in whole units.
+ *
+ * Twelve metres was twenty-four units; kept at twenty-four so the warning
+ * comes at the same distance it always did. The client scales its tone
+ * against this same number, which is why it is shared.
+ */
+const int RADAR_RANGE_UNITS = 24;
+const double RADAR_RANGE = 12.0;
+const double RADAR_STEP = 0.25;
+
+// What happened this tick, for the audio layer to react to.
+enum vehicle_event {
+	VEHICLE_EVENT_NONE    = 0,
+	VEHICLE_EVENT_DRIVE   = 1 << 0,   // a pedal stroke, a throttle push
+	VEHICLE_EVENT_BRAKE   = 1 << 1,
+	VEHICLE_EVENT_CRASH   = 1 << 2,
+	VEHICLE_EVENT_STARTED = 1 << 3,   // began moving
+	VEHICLE_EVENT_STOPPED = 1 << 4,   // came to rest
+	VEHICLE_EVENT_THROWN  = 1 << 5    // crashed hard: rider and vehicle are down
+}
+
+class vehicle_controls {
+	bool drive = false;      // tapped this tick
+	bool brake = false;      // held
+	bool turn_left = false;
+	bool turn_right = false;
+}
+
+class vehicle : entity {
+	// --- What it is ---
+	int wheels = 0;
+	string propulsion = "muscle";   // muscle, motor, sail
+	string terrain = "land";        // land, water, rail
+	int seats = 1;
+	bool carries_cargo = false;     // can a load ride along
+	double mass = 0.0;              // kilograms; heavier throws harder later
+	string sound_folder = "vehicles/bike";   // where its sounds live
+
+	// --- How it moves. Metres and seconds; per tick at the point of use. ---
+	double top_speed = 10.0;        // m/s
+	double drive_boost = 2.0;       // m/s gained per drive tap
+	uint64 drive_cooldown_ticks = 21;
+	double coast_decay = 1.5;       // m/s^2 when freewheeling
+	double brake_decay = 8.0;       // m/s^2 under brakes
+	double bounce_decay = 16.0;     // m/s^2 bleeding off a crash
+	double turn_rate = 120.0;       // degrees/s while a turn key is held
+	double snap_rate = 360.0;       // degrees/s toward the nearest 45
+	double crash_bounce = 0.5;      // fraction of speed thrown backwards
+	double throw_speed = 8.0;       // at or above this, a crash throws you off
+	uint64 down_min_ticks = 120;    // on the ground after being thrown...
+	uint64 down_max_ticks = 240;    // ...scaled by how far over throw_speed
+
+	// --- The ride ---
+	double speed = 0.0;
+	double bounce = 0.0;      // backward velocity after a crash
+	double rotation = 0.0;    // degrees, 0 = north
+	private uint64 drive_ready_at = 0;
+	// True while a stroke is driving the wheel -- the coast loop's cue, and
+	// what stops the coast decay applying mid-stroke.
+	bool driving = false;
+	private bool was_braking = false;
+	private bool was_moving = false;
+	double pitch = 0.0;
+	// Set when a crash threw the rider. The ride is over: the caller dismounts,
+	// puts the player on the ground for down_ticks, and drops the vehicle as a
+	// world item to be picked up.
+	bool thrown = false;
+	double last_impact_speed;
+	uint64 down_ticks = 0;
+
+	void mount(double facing) {
+		speed = 0.0;
+		bounce = 0.0;
+		rotation = facing;
+		drive_ready_at = 0;
+		was_braking = false;
+		was_moving = false;
+		thrown = false;
+		down_ticks = 0;
+		driving = false;
+		pitch = pitch_for(0.0);
+	}
+
+	double pitch_for(double s) const {
+		return 0.7 + (s / top_speed) * 0.8;   // 0.7 stopped, 1.5 flat out
+	}
+
+	bool get_moving() const property {
+		return speed > VEHICLE_MIN_SPEED or bounce > VEHICLE_MIN_SPEED;
+	}
+
+    double next_rotation(const vehicle_controls&in controls) const {
+        double angle=rotation;
+        if(controls.turn_left)angle-=turn_rate*TICK_SECONDS;
+        if(controls.turn_right)angle+=turn_rate*TICK_SECONDS;
+        if(!controls.turn_left and !controls.turn_right) {
+            double target=nearest_multiple(angle,45.0),diff=angle_difference(angle,target),step=snap_rate*TICK_SECONDS;
+            if(abs(diff)<=step)angle=target;else angle+=diff<0.0?-step:step;
+        }
+        return normalise_angle(angle);
+    }
+
+	/* Advance one tick.
+	 *
+	 * `blocked` is whether the move this tick would hit something -- the caller
+	 * tests it against the world, so the physics here stays world-agnostic and
+	 * can be tested on its own.
+	 *
+	 * Returns a bitmask of vehicle_event.
+	 */
+	int tick(const vehicle_controls&in controls, uint64 tick_now, bool blocked,
+	         double&out dx, double&out dy,bool snow=false) {
+		int events = VEHICLE_EVENT_NONE;
+		last_impact_speed=0.0;
+		dx = 0.0;
+		dy = 0.0;
+
+		// --- Drive: a tap, on a cooldown. Holding the key does nothing. ---
+		bool stroke = false;
+		if (controls.drive and tick_now >= drive_ready_at) {
+			speed = speed + drive_boost;
+			if (speed > top_speed) speed = top_speed;
+			drive_ready_at = tick_now + drive_cooldown_ticks;
+			stroke = true;
+			events |= VEHICLE_EVENT_DRIVE;
+		} else if (tick_now < drive_ready_at) {
+			stroke = true;   // still in the power phase of the last stroke
+		}
+		driving = stroke;
+
+		// --- Speed decay ---
+		if (controls.brake) {
+			speed -= brake_decay * TICK_SECONDS;
+			if (speed < 0.0) speed = 0.0;
+			if (speed > VEHICLE_MIN_SPEED and !was_braking) events |= VEHICLE_EVENT_BRAKE;
+			was_braking = true;
+		} else {
+			was_braking = false;
+			if (!stroke) {
+				speed -= coast_decay * TICK_SECONDS;
+				if (speed < 0.0) speed = 0.0;
+			}
+		}
+
+		if(snow) { speed-=2.5*TICK_SECONDS;if(speed<0.0)speed=0.0;else if(speed>6.0)speed=6.0; }
+
+		if (bounce > 0.0) {
+			bounce -= bounce_decay * TICK_SECONDS;
+			if (bounce < 0.0) bounce = 0.0;
+		}
+
+		// The server's probe uses this same turn, rather than last tick's heading.
+		rotation=next_rotation(controls);
+
+		// --- Movement ---
+		double rad = to_radians(rotation);
+		if (speed > VEHICLE_MIN_SPEED) {
+			if (blocked) {
+				last_impact_speed=speed;
+				events |= VEHICLE_EVENT_CRASH;
+				if (speed >= throw_speed) {
+					// Hard enough to come off. You do not bounce -- you and the
+					// bike part company and both end up on the ground.
+					double over = (speed - throw_speed) / (top_speed - throw_speed);
+					if (over > 1.0) over = 1.0;
+					down_ticks = down_min_ticks + uint64(over * double(down_max_ticks - down_min_ticks));
+					thrown = true;
+					speed = 0.0;
+					bounce = 0.0;
+					events |= VEHICLE_EVENT_THROWN;
+				} else {
+					bounce = speed * crash_bounce;
+					speed = 0.0;
+				}
+			} else {
+				dx = sin(rad) * speed * TICK_SECONDS;
+				dy = cos(rad) * speed * TICK_SECONDS;
+			}
+		}
+		if (bounce > VEHICLE_MIN_SPEED) {
+			dx -= sin(rad) * bounce * TICK_SECONDS;
+			dy -= cos(rad) * bounce * TICK_SECONDS;
+		}
+
+		// --- Pitch glides toward its target rather than jumping ---
+		double target = pitch_for(speed);
+		pitch += (target - pitch) * (1.0 - exp(-VEHICLE_PITCH_SMOOTH * TICK_SECONDS));
+
+		bool now_moving = moving;
+		if (now_moving and !was_moving) events |= VEHICLE_EVENT_STARTED;
+		if (!now_moving and was_moving) events |= VEHICLE_EVENT_STOPPED;
+		was_moving = now_moving;
+
+		return events;
+	}
+
+	bool should_send(uint64 tick_now) const {
+		return tick_now % VEHICLE_SEND_EVERY_TICKS == 0;
+	}
+}
+
+/* The bicycle. Two wheels, one rider, muscle-driven, and the numbers the
+ * game was tuned with. Kept as constants so tests can name them.
+ */
+const double BIKE_PEDAL_BOOST   = 2.0;    // m/s gained per valid pedal
+const double BIKE_MAX_SPEED     = 15.0;   // m/s
+const uint64 BIKE_PEDAL_COOLDOWN_TICKS = 21;   // 0.35s at 60Hz
+const double BIKE_COAST_DECAY   = 1.5;
+const double BIKE_BRAKE_DECAY   = 8.0;
+const double BIKE_BOUNCE_DECAY  = 16.0;
+const double BIKE_TURN_RATE     = 120.0;
+const double BIKE_SNAP_RATE     = 360.0;
+const double BIKE_CRASH_BOUNCE  = 0.5;
+/* Above this, a crash does not bounce you -- it throws you off.
+ * 8 m/s is a bit under 30 km/h. Below it you jolt to a stop and stay on;
+ * above it you are on the ground and so is the bike.
+ */
+const double BIKE_THROW_SPEED   = 8.0;
+// Ticks spent on the ground, scaled by how fast you hit. Two seconds at the
+// threshold, up to four at full speed -- long enough to be a consequence,
+// short enough not to be a punishment you stop riding to avoid.
+const uint64 BIKE_DOWN_MIN_TICKS = 120;
+const uint64 BIKE_DOWN_MAX_TICKS = 240;
+
+class bicycle : vehicle {
+	bicycle() {
+		kind = "bike";
+		display_name = "a bicycle";
+		wheels = 2;
+		propulsion = "muscle";
+		terrain = "land";
+		seats = 1;
+		carries_cargo = false;
+		mass = 12.0;
+		sound_folder = "vehicles/bike";
+		top_speed = BIKE_MAX_SPEED;
+		drive_boost = BIKE_PEDAL_BOOST;
+		drive_cooldown_ticks = BIKE_PEDAL_COOLDOWN_TICKS;
+		coast_decay = BIKE_COAST_DECAY;
+		brake_decay = BIKE_BRAKE_DECAY;
+		bounce_decay = BIKE_BOUNCE_DECAY;
+		turn_rate = BIKE_TURN_RATE;
+		snap_rate = BIKE_SNAP_RATE;
+		crash_bounce = BIKE_CRASH_BOUNCE;
+		throw_speed = BIKE_THROW_SPEED;
+		down_min_ticks = BIKE_DOWN_MIN_TICKS;
+		down_max_ticks = BIKE_DOWN_MAX_TICKS;
+	}
+}
+
+/* The vehicle an item kind becomes when you get on it, or null.
+ *
+ * One place that knows which kinds ride: adding a cart is a class above and
+ * a line here.
+ */
+vehicle@ make_vehicle(const string&in item_kind) {
+	if (item_kind == "bike") return bicycle();
+	return null;
+}

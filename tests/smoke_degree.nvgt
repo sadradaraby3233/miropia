@@ -1,0 +1,100 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37581;
+const string KEY="degree-fixture-key",PASS="Fixture7!x",A="studyalpha",B="studybeta";
+game_server srv,cold;
+game_server@ host;
+session a,b,back;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=22) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();back.poll();wait(4);} }
+void ticks(uint64 n) { uint64 end=host.tick+n;while(host.tick<end)pump(1);pump(8); }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+json_object@ progress(const string&in name) { stored_account r;return host.accounts.load(name,r) and !r.work_data.empty()?parse_json(string_base64_decode(r.work_data)):null; }
+int purse(const string&in name) { stored_account r;return host.accounts.load(name,r)?r.money:-1; }
+string action(session@ s,const string&in prefix) {
+    string[]@ lines=s.menu_items.split("\n");for(uint i=0;i<lines.length();i++){
+        int split=lines[i].find("|");if(split>=0 and lines[i].substr(split+1).starts_with(prefix))return lines[i].substr(split+1);
+    }return "";
+}
+void pick(session@ s,const string&in op) { s.pick_menu(s.menu_name,op);pump(); }
+void there(const string&in name,int x,int y) { host.teleport(name,x,y,90,0);pump(); }
+void journal(session@ s) { s.work_journal();pump(); }
+void university(session@ s) { journal(s);pick(s,"study"); }
+void start(session@ s,const string&in board,const string&in id) { journal(s);pick(s,board);pick(s,"offer:"+id);pick(s,action(s,"accept:")); }
+void objective(session@ s,const string&in kind) { journal(s);pick(s,action(s,kind)); }
+void step(int x,int y) { there(A,x,y);objective(@a,"step:"); }
+void delivery(int x,int y,int tx,int ty) { there(A,x,y);objective(@a,"pickup:");there(A,tx,ty);a.use_selected(1);pump(); }
+void main() {
+    clean();@host=srv;
+    check("starts with the stock university and doctor board",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two separate people joined",a.in_world and b.in_world);
+    there(A,126,4);university(@a);
+    check("university first requires real training and a paid shift",a.menu_intro.find("one paid hospital helper shift")>=0 and action(@a,"study_borrow:").empty());
+    there(B,126,36);journal(@b);pick(@b,"doctor");
+    check("all three doctor cases exist but are credential-gated",!action(@b,"offer:doctor_arm").empty() and !action(@b,"offer:doctor_leg").empty() and !action(@b,"offer:doctor_round").empty() and b.menu_items.find("university diploma")>=0);
+    pick(@b,"offer:doctor_arm");pick(@b,"accept:doctor_arm:0");
+    check("the server rejects a case on an uncredentialed account even at reception",said(@b,"Earn and file the university diploma first") and progress(B) is null);
+    there(A,126,36);start(@a,"care","helper_training");objective(@a,"step:");step(168,46);delivery(171,43,170,46);step(168,46);
+    there(A,126,36);objective(@a,"finish:");university(@a);
+    check("induction alone does not qualify and Space delivers the training supply",field_bool(progress(A),"trained") and field_int(progress(A),"shifts")==0 and a.menu_intro.find("one paid hospital helper shift")>=0);
+    start(@a,"care","clinic_helper");step(153,36);delivery(136,37,153,36);delivery(131,37,158,36);delivery(141,65,158,36);step(153,36);
+    there(A,126,36);objective(@a,"finish:");university(@a);
+    check("paid helper shift unlocks the library step but no remote loan",field_int(progress(A),"shifts")==1 and purse(A)==44 and !action(@a,"study_library_guide").empty() and action(@a,"study_borrow:").empty());
+    pick(@a,"study_borrow:r:"+field_int(progress(A),"revision"));
+    check("server rejects borrowing away from the lending desk",said(@a,"Get beside the library lending desk") and !field_bool(progress(A),"borrowed"));
+    there(A,126,4);university(@a);pick(@a,action(@a,"study_borrow:"));university(@a);pick(@a,"study_credit");
+    check("real library checkout persists, and the CC BY-SA credit is available in-game",field_bool(progress(A),"borrowed") and a.menu_intro.find("Attribution-ShareAlike 4.0")>=0);
+    pick(@a,"study");pick(@a,"study_read");string mark=action(@a,"study_mark:");pick(@a,mark);
+    check("the first actual page is issued but cannot be marked before its reading time",a.menu_intro.find("From cells to organs")>=0 and said(@a,"Give the page time") and field_int(progress(A),"pages_read")==0);
+    ticks(STUDY_READ_TICKS);pick(@a,mark);pick(@a,mark);
+    check("a read page advances once and stale page actions are refused",field_int(progress(A),"pages_read")==1 and said(@a,"Your journal changed"));
+    pick(@a,"study_review");pick(@a,"study_review_page:0");
+    check("finished pages can be replayed without changing progress",a.menu_intro.find("From cells to organs")>=0 and field_int(progress(A),"pages_read")==1);
+    for(int i=1;i<4;i++) { university(@a);pick(@a,"study_read");ticks(STUDY_READ_TICKS);pick(@a,action(@a,"study_mark:")); }
+    json_object@ text=parse_json(read_whole("../server/data/foundations-of-anatomy.json"));
+    json_array@ questions=text.get_array("exam");
+    check("all four pages unlock the eight-question exam",field_int(progress(A),"pages_read")==4 and questions.length()==8);
+    pick(@a,"study_exam");int q0=field_int(cast<json_object@>(questions[0]),"correct");
+    pick(@a,action(@a,"study_answer:"+q0+":"));pick(@a,"study_exam");int q1=field_int(cast<json_object@>(questions[1]),"correct");
+    pick(@a,action(@a,"study_answer:"+((q1+1)%3)+":"));
+    check("a wrong answer restarts the exam and does not pass it",field_int(progress(A),"exam_index")==0 and !field_bool(progress(A),"exam_passed") and said(@a,"try the exam again from question one"));
+    for(uint i=0;i<questions.length();i++) {
+        pick(@a,"study_exam");int answer=field_int(cast<json_object@>(questions[i]),"correct");
+        pick(@a,action(@a,"study_answer:"+answer+":"));
+    }
+    check("answering all authored questions passes but does not issue the diploma",field_bool(progress(A),"exam_passed") and !field_bool(progress(A),"diploma") and a.right_hand.empty());
+    there(A,101,5);start(@a,"courier","library_returns");there(A,160,-17);university(@a);pick(@a,action(@a,"study_diploma:"));
+    check("an active job blocks claiming the diploma",said(@a,"Sign off your current assignment") and !field_bool(progress(A),"diploma"));
+    objective(@a,"cancel:");host.give(A,"book");a.use_hand(1,"book");pump();university(@a);pick(@a,action(@a,"study_diploma:"));
+    check("registrar will not replace a physical right-hand item",a.right_hand=="book" and said(@a,"Clear your right hand"));
+    a.use_hand(1);pump();university(@a);pick(@a,action(@a,"study_diploma:"));
+    check("registrar supplies the exact physical-feeling paper with its weight",a.right_hand=="eastgate_diploma" and abs(a.hands_kg-0.06)<0.001 and field_bool(progress(A),"diploma"));
+    a.use_selected(1);pump();
+    check("the diploma cannot be filed or consumed away from reception",a.right_hand=="eastgate_diploma" and !field_bool(progress(A),"credentialed"));
+    host.shutdown();@host=cold;check("cold server opens the student save",host.start(PORT+1,KEY,true));host.set_quiet();
+    back.sign_in("127.0.0.1",PORT+1,A,PASS);for(uint i=0;i<450 and !back.in_world;i++)pump(1);pump();
+    check("cold sign-in restores diploma, completed pages and exam",back.in_world and back.right_hand=="eastgate_diploma" and field_bool(progress(A),"exam_passed") and field_int(progress(A),"pages_read")==4);
+    there(A,126,36);string stage=path(A)+".tmp";bool blocked=directory_create(stage);back.use_selected(1);pump();
+    check("failed filing preserves paper and does not grant a credential",blocked and back.right_hand=="eastgate_diploma" and !field_bool(progress(A),"credentialed") and said(@back,"Nothing changed"));
+    if(blocked)directory_delete(stage);
+    back.use_selected(1);pump();
+    check("filing releases paper and grants only the in-game credential",back.right_hand.empty() and field_bool(progress(A),"credentialed") and !field_bool(progress(A),"diploma") and said(@back,"in-game credential only"));
+    start(@back,"doctor","doctor_arm");
+    there(A,153,36);objective(@back,"step:");there(A,136,37);objective(@back,"pickup:");
+    there(A,158,36);back.use_selected(1);pump();objective(@back,"case_options:");
+    check("the authored case issues its three fictional choices at the correct station",field_int(progress(A),"step")==2 and !action(@back,"case_choice:doctor_arm:"+field_int(progress(A),"revision")+":2").empty());
+    pick(@back,action(@back,"case_choice:doctor_arm:"+field_int(progress(A),"revision")+":0"));
+    check("the wrong case choice gives the authored retry without advancing",field_int(progress(A),"step")==2 and said(@back,"does not match the finding"));
+    objective(@back,"case_options:");pick(@back,action(@back,"case_choice:doctor_arm:"+field_int(progress(A),"revision")+":1"));
+    there(A,161,59);objective(@back,"pickup:");there(A,158,36);back.use_selected(1);pump();
+    there(A,153,36);objective(@back,"step:");there(A,126,36);objective(@back,"finish:");
+    check("full first doctor case pays 35 and increases only the doctor count",purse(A)==79 and back.money==79 and field_int(progress(A),"doctor_cases")==1 and field_int(progress(A),"shifts")==1 and field_int(progress(A),"deliveries")==0);
+    start(@back,"doctor","doctor_round");
+    check("the evening round now unlocks after one signed-off case",field_string(progress(A),"active")=="doctor_round");
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

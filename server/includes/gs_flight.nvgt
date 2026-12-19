@@ -1,0 +1,173 @@
+/* Airborne items use fixed ticks, sub-tile positions and a bounded life.
+ * The existing tile world still owns obstacles, floors and item reach. */
+const double FOOTBALL_REBOUND=0.65;
+class item_flight {
+    uint64 id,owner;
+    double x,y,h,vx,vy,vz,mass,rebound;
+    int tile_x,tile_y,tile_z,sounds;
+    uint64 until,sound_at;
+    uint64[] hit_players;
+    string[] hit_creatures;
+}
+int flight_tile(double m) { return int(floor(m/UNIT_M+0.5)); }
+mixin class gs_flight {
+    private int flight_index(uint64 id) {
+        for(uint i=0;i<flights.length();i++)if(flights[i].id==id)return int(i);return -1;
+    }
+    private bool item_airborne(world_item@ it) {
+        int at=flight_index(it.id);
+        return at>=0 and flights[at].h>w.floor_under(it.x,it.y,it.z)*UNIT_M+0.12;
+    }
+    private bool start_flight(connected_player@ p,world_item@ it,double speed,double up,double lift) {
+        if(@it==null or !it.fetch_for.empty() or @it.area!=null)return false;
+        int old=flight_index(it.id);if(old<0 and flights.length()>=96)return false;
+        double rad=to_radians(p.facing);
+        item_flight b;b.id=it.id;b.owner=p.peer_id;b.x=it.x*UNIT_M;b.y=it.y*UNIT_M;b.h=it.z*UNIT_M+lift;
+        // Lower a hand under a low ceiling rather than starting inside it.
+        while(b.h>it.z*UNIT_M and !w.passable(it.x,it.y,flight_tile(b.h)))b.h-=0.10;
+        if(b.h<it.z*UNIT_M)b.h=it.z*UNIT_M;
+        b.vx=sin(rad)*speed;b.vy=cos(rad)*speed;b.vz=up;b.tile_x=it.x;b.tile_y=it.y;b.tile_z=it.z;
+        item_detail@ d=details.get(it.kind);b.mass=@d==null or d.weight<=0.0?0.5:d.weight;
+        b.rebound=items.kind_of(it.kind).has("bouncy")?FOOTBALL_REBOUND:0.25;
+        b.until=clock.tick_count+6*TICK_RATE;b.sound_at=clock.tick_count+3;
+        if(old>=0)@flights[old]=@b;else flights.insert_last(@b);
+        return true;
+    }
+    private bool release_held_flight(connected_player@ p,int hand) {
+        string what=held(p,hand);item_kind@ k=items.kind_of(what);
+        if(what.empty() or (!k.throwable and !k.has("bouncy")))return false;
+        if(hand_has_contents(p,hand)){notify(p.peer_id,"Not with things inside it.");return true;}
+        item_detail@ d=details.get(what);double kg=@d==null or d.weight<0.05?0.05:d.weight;
+        double speed=9.0/sqrt(kg);speed=speed<2.0?2.0:(speed>14.0?14.0:speed);
+        if(p.arm_mend_at!=0)speed*=0.62;
+        uint64 id=items.drop(what,p.x,p.y,p.z,clock.tick_count);
+        if(!start_flight(p,items.by_id(id),speed,3.5,1.38)) {
+            items.remove(id);notify(p.peer_id,"You could not throw the "+k.display_name+"; you are still holding it.");return true;
+        }
+        set_held(p,hand,"");send_hands(p,"You throw the "+k.display_name+".");return true;
+    }
+    private string airborne_item_sound(world_item@ it,int x,int y,int z) {
+        return it.kind=="ball"?"items/drop/ball":"tiles/"+weather_surface(x,y,z)+"/land";
+    }
+    private double surface_slide(const string&in surface) {
+        if(w.is_water(surface))return 12.0;
+        if(surface=="carpet" or surface=="grass" or surface=="snow" or surface=="sand")return 3.4;
+        if(surface=="concrete" or surface=="wood" or surface=="pave")return 1.7;
+        return 2.4;
+    }
+    private double surface_rebound(const string&in surface) {
+        if(w.is_water(surface))return 0.0;
+        if(surface=="grass" or surface=="dirt" or surface=="sand" or surface=="mud")return 0.48;
+        if(surface=="carpet" or surface=="snow")return 0.55;
+        return 1.0;
+    }
+    private void flight_cue(item_flight@ b,const string&in sound,int x,int y,int z) {
+        if(sound.empty() or b.sounds>=5 or clock.tick_count<b.sound_at)return;
+        heard_at(null,sound,x,y,z,true);b.sounds++;b.sound_at=clock.tick_count+7;
+    }
+    private string stops_flight(item_flight@ b,world_item@ it,int x,int y,int z,double toward) {
+        if(!w.passable(x,y,z)) {
+            coordinate_map_area@ a=w.solid_at(x,y,z);return "walls/"+(@a==null?"standard":a.data2);
+        }
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ p=players[i];double bottom=p.z*UNIT_M,height=is_down(p)?0.45:(p.sitting?1.1:1.70);
+            if(!p.playing or p.peer_id==b.owner or p.x!=x or p.y!=y or b.h<bottom-0.08 or b.h>bottom+height+0.08)continue;
+            if(toward>=1.5 and b.hit_players.find(p.peer_id)<0) {
+                b.hit_players.insert_last(p.peer_id);connected_player@ owner=find_peer(b.owner);
+                if(@owner!=null and owner.playing)notify(owner.peer_id,"It hits "+p.display_name+".");
+                notify(p.peer_id,it.display_name+" hits you!");
+            }
+            return airborne_item_sound(it,x,y,z);
+        }
+        for(uint i=0;i<npcs.all.length();i++) {
+            npc@ n=npcs.all[i];double height=1.70;
+            if(@n.animal!=null)height=n.animal.species=="rabbit"?0.4:(n.animal.species=="deer"?1.45:0.90);
+            if(n.policy_hidden or n.x!=x or n.y!=y or b.h<n.z*UNIT_M-0.08 or b.h>n.z*UNIT_M+height+0.08)continue;
+            if(toward>=1.5 and b.hit_creatures.find(n.id)<0) {
+                b.hit_creatures.insert_last(n.id);connected_player@ owner=find_peer(b.owner);
+                if(@owner!=null and owner.playing) {
+                    notify(owner.peer_id,"It hits "+n.display_name+".");
+                    double impact=0.5*b.mass*toward*toward;
+                    if(impact>=3.0 and feature_on("injuries")) {
+                        if(@n.animal==null)register_npc_injury(owner,n);
+                        else impact_animal(owner,n,impact*0.7);
+                    }
+                }
+            }
+            return airborne_item_sound(it,x,y,z);
+        }
+        return "";
+    }
+    private bool simulate_flight(item_flight@ b,world_item@ it,uint ticks,bool settling=false) {
+        if(@it==null or it.x!=b.tile_x or it.y!=b.tile_y or it.z!=b.tile_z or !it.fetch_for.empty())return true;
+        for(uint step=0;step<ticks;step++) {
+            bool contact=false;
+            double next_x=b.x+b.vx*TICK_SECONDS,next_y=b.y+b.vy*TICK_SECONDS;
+            int x=flight_tile(b.x),y=flight_tile(b.y),z=flight_tile(b.h);
+            int nx=flight_tile(next_x),ny=flight_tile(next_y);
+            if(nx!=x) {
+                string hit=stops_flight(b,it,nx,y,z,abs(b.vx));
+                if(!hit.empty()){if(!settling)flight_cue(b,hit,nx,y,z);next_x=b.x;nx=x;b.vx=-b.vx*b.rebound;}
+            }
+            if(ny!=y) {
+                string hit=stops_flight(b,it,nx,ny,z,abs(b.vy));
+                if(!hit.empty()){if(!settling)flight_cue(b,hit,nx,ny,z);next_y=b.y;ny=y;b.vy=-b.vy*b.rebound;}
+            }
+            b.x=next_x;b.y=next_y;
+            double floor_m=w.floor_under(nx,ny,z)*UNIT_M;
+            double h=b.h+b.vz*TICK_SECONDS;
+            b.vz-=GRAVITY*TICK_SECONDS;
+            int nh=flight_tile(h);
+            if(nh!=z and !w.passable(nx,ny,nh) and h>=floor_m) {
+                coordinate_map_area@ ceiling=w.solid_at(nx,ny,nh);
+                if(!settling)flight_cue(b,"walls/"+(@ceiling==null?"standard":ceiling.data2),nx,ny,nh);
+                if(b.vz>0.0)b.vz=-b.vz*b.rebound;
+                else if(b.vz< -0.55)b.vz=-b.vz*b.rebound;
+                else { b.vz=0.0;floor_m=b.h; }
+                h=b.h;
+            }
+            bool resting=false;
+            if(h<=floor_m and b.vz<=0.0) {
+                string surface=weather_surface(nx,ny,flight_tile(floor_m));
+                if(b.vz< -0.55) { b.vz=-b.vz*b.rebound*surface_rebound(surface);contact=true; }else b.vz=0.0;
+                h=floor_m;
+                double speed=sqrt(b.vx*b.vx+b.vy*b.vy);
+                double left=speed-surface_slide(surface)*TICK_SECONDS*(it.kind=="ball"?1.0:2.8);
+                if(speed<0.10 or left<0.10){b.vx=0.0;b.vy=0.0;}else {b.vx*=left/speed;b.vy*=left/speed;}
+                resting=b.vz==0.0 and b.vx==0.0 and b.vy==0.0;
+            }
+            b.h=h;int nz=flight_tile(h);
+            if(w.passable(nx,ny,nz) and (it.x!=nx or it.y!=ny or it.z!=nz)) {
+                items.move_to(it,nx,ny,nz);b.tile_x=nx;b.tile_y=ny;b.tile_z=nz;
+            }
+            if(contact and !settling)flight_cue(b,airborne_item_sound(it,it.x,it.y,it.z),it.x,it.y,it.z);
+            if(resting) {
+                if(!settling and b.sounds==0)heard_at(null,airborne_item_sound(it,it.x,it.y,it.z),it.x,it.y,it.z,true);
+                return true;
+            }
+        }
+        return false;
+    }
+    private void finish_expired_flight(item_flight@ b,world_item@ it) {
+        if(@it==null or it.x!=b.tile_x or it.y!=b.tile_y or it.z!=b.tile_z)return;
+        int floor=w.floor_under(it.x,it.y,it.z);
+        if(w.passable(it.x,it.y,floor))items.move_to(it,it.x,it.y,floor);
+    }
+    private void advance_flights(uint ticks) {
+        for(int i=int(flights.length())-1;i>=0;i--) {
+            item_flight@ b=flights[i];world_item@ it=items.by_id(b.id);
+            if(clock.tick_count>=b.until) { finish_expired_flight(b,it);flights.remove_at(i); }
+            else if(simulate_flight(b,it,ticks))flights.remove_at(i);
+        }
+    }
+    private void settle_departing_flights(connected_player@ p) {
+        // Match precomputed reference throws: leaving cannot evade a care
+        // case from an item already thrown. Finish against the current scene.
+        for(int i=int(flights.length())-1;i>=0;i--) {
+            item_flight@ b=flights[i];if(b.owner!=p.peer_id)continue;
+            world_item@ it=items.by_id(b.id);
+            if(!simulate_flight(b,it,150,true))finish_expired_flight(b,it);
+            flights.remove_at(i);
+        }
+    }
+}

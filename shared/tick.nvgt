@@ -1,0 +1,68 @@
+/* tick.nvgt - the fixed timestep.
+ *
+ * Shared between client and server on purpose. If the two halves ever disagree
+ * about how long a tick is, every prediction and every snapshot silently drifts
+ * apart, and the symptom is a desync that looks like a physics bug.
+ *
+ * See aidocks/03-world-model.md, section 1.
+ */
+
+const uint TICK_RATE = 60;                            // ticks per second
+const double TICK_SECONDS = 1.0 / double(TICK_RATE);  // for speed * TICK_SECONDS
+const uint MAX_CATCHUP = 5;                           // never spiral on a stall
+
+const uint64 MICROS_PER_SECOND = 1000000;
+
+/* Converts wall time into a whole number of ticks, and is the only thing in
+ * the codebase permitted to read a clock.
+ *
+ * Derives the tick number from absolute elapsed time rather than accumulating
+ * subtractions. That matters more than it looks:
+ *
+ *   - Millisecond resolution cannot express a 60Hz tick. 1000/60 is 16 in
+ *     integer maths, so subtracting 16ms per tick runs the simulation at
+ *     62.5Hz -- a 4% speed error that a client and server would not share.
+ *     The timer's accuracy property is set to 1 for microseconds.
+ *   - Even in microseconds, 1000000/60 is 16666 with a remainder, so repeated
+ *     subtraction drifts. Computing target = elapsed * RATE / SECOND cannot
+ *     drift, because it never carries an error forward.
+ */
+class tick_clock {
+	private timer clock;
+	private uint64 ticks = 0;
+	private bool dropped = false;
+
+	void start() {
+		clock.accuracy = 1;   // microseconds; default is milliseconds
+		clock.restart();
+		ticks = 0;
+		dropped = false;
+	}
+
+	uint64 get_tick_count() const property { return ticks; }
+
+	// True if the last advance() threw away a backlog because the loop stalled.
+	bool get_stalled() const property { return dropped; }
+
+	uint64 get_elapsed_micros() const property { return uint64(clock.elapsed); }
+
+	/* How many ticks to run right now. Call once per loop iteration and run
+	 * the simulation exactly that many times.
+	 */
+	uint advance() {
+		dropped = false;
+		uint64 target = (uint64(clock.elapsed) * TICK_RATE) / MICROS_PER_SECOND;
+		if (target <= ticks) return 0;
+
+		uint64 todo = target - ticks;
+		if (todo > MAX_CATCHUP) {
+			// The loop stalled. Run a bounded number and skip the rest rather
+			// than spiralling: catching up 400 ticks would stall it again.
+			ticks = target;
+			dropped = true;
+			return MAX_CATCHUP;
+		}
+		ticks += todo;
+		return uint(todo);
+	}
+}

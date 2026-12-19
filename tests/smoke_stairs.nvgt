@@ -1,0 +1,261 @@
+/* A platform is a floor, and a staircase is a platform that is not flat.
+ *
+ * One map statement covers both, and the whole difference between them is
+ * whether its two z values are the same. This checks that the difference is
+ * the only difference:
+ *
+ *   a flat platform is a floor at its height, and you walk under it
+ *   a platform that is not flat is climbed, with page up and page down
+ *   what is underfoot on a staircase is the staircase
+ *   walking off the edge of a floor three metres up is a fall
+ *   climbing where there is nothing to climb says so
+ */
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+// Whole units on both sides, so heights compare exactly.
+bool near(int a, int b) { return a == b; }
+string m(int v) { return "" + v; }
+
+game_server srv;
+const uint16 PORT = 37547;
+
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+
+/* One climb, asked for the way a player asks and waited for.
+ *
+ * The server paces a climb against the same clock as a step, so an intent that
+ * arrives early is refused rather than queued -- exactly as a held key would
+ * be. So this asks until the height changes, which is what holding the key
+ * does, and gives up after a budget so a genuine refusal still returns.
+ */
+bool climb(session@ a, bool up) {
+	double from = srv.height_of("climber");
+	uint64 until = srv.tick + 45;
+	while (srv.tick < until) {
+		a.climb(up, false);
+		srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5);
+		if (!near(srv.height_of("climber"), from)) { pump(a, 4); return true; }
+	}
+	pump(a, 4);
+	return false;
+}
+
+// A step in the direction faced, asked for until it is taken.
+void step(session@ a) {
+	double sx, sy, sf;
+	srv.where_is("climber", sx, sy, sf);
+	double from_x = sx, from_y = sy;
+	uint64 until = srv.tick + 45;
+	while (srv.tick < until) {
+		a.move(1.0, 0.0, false);
+		srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5);
+		srv.where_is("climber", sx, sy, sf);
+		if (sx != from_x or sy != from_y) break;
+	}
+	pump(a, 6);
+}
+
+void main() {
+	/* ---------------------------------------------------------------- */
+	tlog("== THE WORLD KNOWS WHAT IS UNDER YOU ==");
+	/* Asked of a world built by hand, because what is being tested is the
+	 * geometry and not the map that happens to ship. A landing ten metres
+	 * square at six units up -- three metres -- and a staircase beside it
+	 * running the whole way from the ground to it.
+	 */
+	world w;
+	map_loader ml;
+	ml.init(@w);
+	check("a flat platform parses",
+		ml.add_statement("platform 0 0 20 20 6 6 wood the upstairs landing").empty(),
+		ml.add_statement("platform 0 0 20 20 6 6 wood x"));
+	check("and one that is not flat parses too",
+		ml.add_statement("platform 0 20 8 28 0 6 wood the staircase").empty(),
+		ml.add_statement("platform 0 20 8 28 0 6 wood x"));
+	check("a platform with no name is refused",
+		!ml.add_statement("platform 0 0 8 8 0 0 wood").empty());
+
+	// Under the landing is the ground: a floor over your head is a ceiling.
+	check("standing under a landing, the floor is the ground",
+		near(w.floor_under(10, 10, 0), 0), m(w.floor_under(10, 10, 0)));
+	check("and standing on it, the floor is the landing",
+		near(w.floor_under(10, 10, 6), 6), m(w.floor_under(10, 10, 6)));
+	check("off the edge of it there is nothing",
+		near(w.floor_under(40, 40, 6), 0), m(w.floor_under(40, 40, 6)));
+
+	/* On a staircase your feet are where you have climbed to. That is the
+	 * whole of what makes a stair a stair rather than a lift: it holds you at
+	 * any height between its ends, and nowhere else does.
+	 */
+	check("at the foot of the stairs you are on the ground",
+		near(w.floor_under(4, 24, 0), 0), m(w.floor_under(4, 24, 0)));
+	check("halfway up them you are halfway up",
+		near(w.floor_under(4, 24, 3), 3), m(w.floor_under(4, 24, 3)));
+	check("and no higher than they go",
+		near(w.floor_under(4, 24, 18), 6), m(w.floor_under(4, 24, 18)));
+
+	// Flat is a floor; not flat is a way up. Nothing else distinguishes them.
+	check("a flat platform is not something you climb",
+		@w.climb_under(10, 10, 6) == null);
+	check("one that is not flat is", @w.climb_under(4, 24, 0) != null);
+	check("and it is the one it says it is",
+		@w.climb_under(4, 24, 0) != null
+			and w.climb_under(4, 24, 0).data1 == "the staircase");
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== WHAT A PLATFORM SOUNDS LIKE, AND WHAT IT IS CALLED ==");
+	/* A wooden staircase inside a house sounds like wood while you are on it.
+	 * The platform is what your feet are on, so it beats the zone -- which is
+	 * the room, and is still the answer the moment you step off.
+	 */
+	check("standing on a wooden landing, footsteps are wood",
+		w.surface_at(10, 10, 6) == "wood", w.surface_at(10, 10, 6));
+	check("standing under it, they are not",
+		w.surface_at(10, 10, 0) != "wood", w.surface_at(10, 10, 0));
+	check("and on the stairs they are wood at any height",
+		w.surface_at(4, 24, 3) == "wood", w.surface_at(4, 24, 3));
+
+	/* A staircase names itself, because standing on one is somewhere to be
+	 * and "the staircase" is the answer that lets you find your way back to
+	 * it. A flat platform does not: an upstairs floor and the room built on
+	 * top of it are the same piece of ground, and the room is the better name.
+	 */
+	check("a staircase is announced as one",
+		w.describe(4, 24, 3) == "the staircase", w.describe(4, 24, 3));
+	check("but a floor is not announced instead of the room on it",
+		w.describe(10, 10, 6) != "the upstairs landing", w.describe(10, 10, 6));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== CLIMBING ONE ==");
+	string acct = "../server/players/climber.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	check("server starts", srv.start(PORT, "testkey0123456789testkey0123456789", true));
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "climber", "Hunter2!x", "c@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 400 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+
+	/* The same two platforms, in the live world. Well east of the house so
+	 * that nothing the shipped map lays out is underneath them.
+	 */
+	srv.w.add_platform("the upstairs landing", 60, 72, 60, 72, 6, 6, "wood");
+	srv.w.add_platform("the staircase", 60, 66, 52, 59, 0, 6, "wood");
+
+	// At the foot of the stairs, on the ground, facing north towards the top.
+	srv.teleport("climber", 62, 55, 0.0, 0);
+	pump(@a, 8);
+	check("standing at the foot of them, on the ground",
+		near(srv.height_of("climber"), 0), m(srv.height_of("climber")));
+
+	/* Six presses to a storey. Checked one at a time rather than in a loop
+	 * that only reports the total, so a climb that stops halfway says where.
+	 */
+	uint climbed = 0;
+	for (uint i = 0; i < 6; i++) if (climb(@a, true)) climbed++;
+	check("six presses climb it", climbed == 6, climbed + " of 6");
+	check("and land you on the floor above",
+		near(srv.height_of("climber"), 6), m(srv.height_of("climber")));
+
+	// The top is the top. Pressing again is not a refusal worth saying out
+	// loud, and it is certainly not a step into the air.
+	a.notices.resize(0);
+	climb(@a, true);
+	check("pressing again at the top goes no higher",
+		near(srv.height_of("climber"), 6), m(srv.height_of("climber")));
+	check("and does not throw you off", !srv.is_airborne("climber"));
+
+	// And down again, by the same amount.
+	climb(@a, false);
+	check("page down comes back down",
+		near(srv.height_of("climber"), 5), m(srv.height_of("climber")));
+	climb(@a, true);
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== WALKING ON AND OFF A FLOOR THREE METRES UP ==");
+	/* From the top of the stairs onto the landing. The two touch at y 30, so
+	 * one step north is a step from one onto the other, and the height has to
+	 * survive it -- if it did not, arriving upstairs would drop you back down.
+	 */
+	srv.teleport("climber", 62, 59, 0.0, 6);
+	pump(@a, 8);
+	check("at the top of the stairs", near(srv.height_of("climber"), 6),
+		m(srv.height_of("climber")));
+	step(@a);
+	check("one step north puts you on the landing",
+		near(srv.height_of("climber"), 6), m(srv.height_of("climber")));
+	check("and you are still standing on it", !srv.is_airborne("climber"));
+	check("with the landing underfoot",
+		srv.surface_beneath("climber") == "wood", srv.surface_beneath("climber"));
+
+	/* Off the far edge of it. Nothing is under you, so you fall -- which is
+	 * what walking off a landing is, and the fall damage already knows what
+	 * to do about a three metre drop.
+	 */
+	srv.teleport("climber", 66, 72, 0.0, 6);
+	pump(@a, 8);
+	check("at the far edge, still up", near(srv.height_of("climber"), 6),
+		m(srv.height_of("climber")));
+	step(@a);
+	check("one step off it and you are in the air", srv.is_airborne("climber"),
+		m(srv.height_of("climber")));
+	pump_ticks(@a, 90);
+	check("and you end up on the ground", near(srv.height_of("climber"), 0),
+		m(srv.height_of("climber")));
+	check("no longer falling", !srv.is_airborne("climber"));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== CLIMBING WHERE THERE IS NOTHING TO CLIMB ==");
+	/* Said, not refused in silence. There is no sound for the absence of a
+	 * staircase, and a key that quietly does nothing is indistinguishable
+	 * from a key that is not bound -- which is how the builder key looked to
+	 * the developer whose own account had no rank yet.
+	 */
+	srv.teleport("climber", 40, 40, 0.0, 0);
+	pump(@a, 8);
+	a.notices.resize(0);
+	a.climb(true, true);
+	pump(@a, 30);
+	check("you stay on the ground", near(srv.height_of("climber"), 0),
+		m(srv.height_of("climber")));
+	check("and are told why", any_notice(@a, "nothing to climb"),
+		a.notices.length() == 0 ? "(nothing at all)" : a.notices[0]);
+
+	// Under a landing is not on one: a floor over your head is a ceiling, and
+	// page up is not a way onto it.
+	srv.teleport("climber", 66, 66, 0.0, 0);
+	pump(@a, 8);
+	a.notices.resize(0);
+	a.climb(true, true);
+	pump(@a, 30);
+	check("nor can you climb a ceiling", near(srv.height_of("climber"), 0),
+		m(srv.height_of("climber")));
+	tlog("");
+
+	a.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

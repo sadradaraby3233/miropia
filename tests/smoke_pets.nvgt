@@ -1,0 +1,99 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37533;
+const string A="petfirst", B="petsecond", PASS="Fixture7!x";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=25) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(4); } }
+void ticks(uint64 n) { uint64 end=srv.tick+n; while (srv.tick<end) pump(1); pump(7); }
+bool noted(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+void main() {
+    const string fa="../server/players/"+A+".plinfo", fb="../server/players/"+B+".plinfo";
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    check("server loaded the pet catalog",srv.start(PORT,"pet-fixture-key",true)); srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,"first@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,"second@example.com",1994,4,4);
+    for (uint i=0;i<310 and (!a.in_world or !b.in_world);i++) pump(1);
+    check("two independent accounts joined",a.in_world and b.in_world);
+    npc@ dog=srv.npcs.by_id("plaza_dog");
+    if (@dog==null or @dog.animal==null) { check("Milo exists",false); srv.shutdown(); tlog(failures+" FAILURES"); tlog_close(); return; }
+    dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+1200; dog.animal.next_need=srv.tick+1200;
+    a.pets(); pump();
+    check("Alt+P lists all unowned adoptable dogs",a.menu_name=="pet:adoptable" and a.menu_items.find("plaza_dog")>=0 and a.menu_items.find("grove_finn")>=0);
+    a.pick_menu("pet:adoptable","plaza_dog"); pump();
+    check("adoption list gives spoken directions, not remote ownership",noted(@a,"Get beside the dog"));
+    a.pick_menu("animal:actions:plaza_dog","adopt"); pump();
+    check("remote adoption is refused",noted(@a,"no longer close enough") or noted(@a,"on foot while it is calm"));
+    srv.teleport(A,130,23,90,0); srv.teleport(B,131,22,90,0); pump();
+    a.pick_menu("animal:list","plaza_dog"); pump();
+    check("F7 offers adoption in person",a.menu_name=="animal:actions:plaza_dog" and a.menu_items.find("Adopt|adopt")>=0);
+    bool blocked=directory_create(fa+".tmp");
+    check("blocked the real save staging path",blocked);
+    a.notices.resize(0); a.pick_menu("animal:actions:plaza_dog","adopt"); pump();
+    stored_account record;
+    check("failed save leaves both ownership and the previous account untouched",noted(@a,"No owner changed") and srv.accounts.load(A,record) and record.pet_data.empty());
+    if (blocked) directory_delete(fa+".tmp");
+    a.notices.resize(0); a.pick_menu("animal:actions:plaza_dog","adopt"); pump();
+    check("adoption succeeds after the real account can save",noted(@a,"You adopt Milo") and srv.accounts.load(A,record) and !record.pet_data.empty());
+    b.notices.resize(0); b.pick_menu("animal:actions:plaza_dog","adopt"); pump();
+    check("a second account cannot adopt an already-owned dog",noted(@b,"already has an owner"));
+    b.notices.resize(0); b.pick_menu("animal:actions:plaza_dog","attack"); b.pick_menu("pet:mine","follow"); pump();
+    check("other players cannot attack or command the dog",noted(@b,"someone's pet") and noted(@b,"do not own a pet") and dog.animal.health==100);
+    a.pets(); pump();
+    check("only owner receives the Alt+P control menu",a.menu_name=="pet:mine" and a.menu_items.find("Brush your dog|groom")>=0 and a.menu_items.find("Let your dog roam nearby|roam")>=0);
+    a.notices.resize(0); a.pick_menu("pet:mine","status"); pump();
+    check("status speaks real needs and bond",noted(@a,"Hunger") and noted(@a,"bond 5"));
+    a.notices.resize(0); a.pick_menu("pet:mine","groom"); pump();
+    check("grooming requires the real brush",noted(@a,"You need a dog brush"));
+    // Start a real football balance action while still within reach of
+    // Milo. Informational actions remain available; physical ones must wait.
+    uint64 ball=srv.items.drop("ball",131,23,0,srv.tick);
+    double px,py,face;srv.where_is(A,px,py,face);
+    for(uint i=0;i<48 and a.active_balance==0 and px==130 and py==23;i++){
+        if(i%8==0)a.move(1,0,false,true);
+        ticks(1);srv.where_is(A,px,py,face);
+    }
+    uint64 balance=a.active_balance;
+    check("a real football challenge starts beside the owned dog",balance>0 and dog.within(px,py,2));
+    a.notices.resize(0);a.pick_menu("pet:mine","stay");a.pick_menu("pet:mine","food_bowl");
+    a.pick_menu("pet:mine","status");pump();
+    check("balance blocks dog handling and bowls but does not block spoken status",balance>0 and a.active_balance==balance
+        and noted(@a,"Get beside your dog to give that command") and noted(@a,"free yourself from what you are doing first")
+        and noted(@a,"bond 5") and dog.animal.activity!="sitting and staying");
+    a.balance_tap(balance,"up");a.balance_tap(balance,"right");a.balance_tap(balance,"down");pump();srv.items.remove(ball);
+    check("handling is possible again after actual balance recovery",a.active_balance==0 and a.balance_events.find("recovered")>=0);
+    a.notices.resize(0); a.pick_menu("pet:mine","pet"); pump();
+    check("praise raises the persisted bond",noted(@a,"Your bond grows.") and srv.accounts.load(A,record) and field_int(parse_json(string_base64_decode(record.pet_data)),"bond")==7);
+    a.pick_menu("pet:mine","stay"); pump();
+    dog.animal.next_step=0; int x=dog.x,y=dog.y; ticks(80);
+    check("stay is server-owned, not just a response",dog.x==x and dog.y==y and dog.animal.activity=="sitting and staying");
+    a.pick_menu("pet:mine","follow"); pump(); srv.teleport(A,124,23,90,0); pump();
+    int distance=dog.distance_to(int(a.x),int(a.y)); ticks(180);
+    check("owner's dog walks toward the owner",dog.distance_to(int(a.x),int(a.y))<distance and dog.within(int(a.x),int(a.y),2));
+    a.pick_menu("pet:mine","roam"); pump();
+    check("roam order persists",srv.accounts.load(A,record) and field_bool(parse_json(string_base64_decode(record.pet_data)),"roaming"));
+    a.leave(); b.leave(); pump(50); srv.shutdown();
+    check("owner record survived disconnect and shutdown",srv.accounts.load(A,record) and !record.pet_data.empty());
+    json_object@ data=parse_json(string_base64_decode(record.pet_data));
+    data.set("needs_at",double(TIME_STAMP)-60); data.set("hunger",25.0); data.set("thirst",25.0);
+    record.pet_data=string_base64_encode(data.stringify());
+    check("prepared disposable offline time for reload",srv.accounts.save(record));
+    game_server restarted;
+    check("fresh server loaded the pet catalog after a cold restart",restarted.start(PORT+1,"pet-fixture-key",true)); restarted.set_quiet();
+    npc@ reloaded=restarted.npcs.by_id("plaza_dog");
+    check("offline elapsed seconds advance actual pet needs",@reloaded!=null and @reloaded.animal!=null and reloaded.animal.hunger>35 and reloaded.animal.thirst>45);
+    session rejoined;
+    rejoined.sign_in("127.0.0.1",PORT+1,A,PASS);
+    for (int i=0;i<300 and !rejoined.in_world;i++) { restarted.poll(); rejoined.poll(); wait(4); }
+    rejoined.pets();
+    for (int i=0;i<50;i++) { restarted.poll(); rejoined.poll(); wait(4); }
+    check("same owner gets Alt+P access after server restart",rejoined.in_world and rejoined.menu_name=="pet:mine" and rejoined.menu_intro.find("Milo")>=0);
+    restarted.shutdown();
+    if (file_exists(fa)) file_delete(fa); if (file_exists(fb)) file_delete(fb);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

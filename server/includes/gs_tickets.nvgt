@@ -1,0 +1,282 @@
+/* Private, encrypted in-game Help Desk. No ticket text is put in chat, log
+ * lines, peer snapshots, or announcements to players outside the thread. */
+const int TICKET_LIMIT=1500,TICKET_REPLY_LIMIT=48,TICKET_PAGE_SIZE=14;
+const uint TICKET_BYTES_LIMIT=8*1024*1024;
+class ticket_message { string by,text; uint64 at; }
+class help_ticket {
+    int id,revision=1;
+    string owner,topic,assigned;
+    bool closed;
+    ticket_message@[] messages;
+}
+int help_hex_digit(const string&in c) {
+    return c>="0" and c<="9" ? character_to_ascii(c)-48 : character_to_ascii(c)-87;
+}
+string help_hex_bytes(const string&in hex) {
+    string bytes;
+    for (uint i=0;i+1<hex.length();i+=2) bytes+=ascii_to_character(help_hex_digit(hex[i])*16+help_hex_digit(hex[i+1]));
+    return bytes;
+}
+string help_hmac_sha256(const string&in key,const string&in text) {
+    string actual=key.length()>64?help_hex_bytes(string_hash_sha256(key)):key;
+    string inner,outer;
+    for (uint i=0;i<64;i++) {
+        uint octet=i<actual.length()?character_to_ascii(actual[i]):0;
+        inner+=ascii_to_character(octet^0x36); outer+=ascii_to_character(octet^0x5c);
+    }
+    return string_hash_sha256(outer+help_hex_bytes(string_hash_sha256(inner+text)));
+}
+bool equal_ticket_tag(const string&in a,const string&in b) {
+    if (a.length()!=64 or b.length()!=64) return false;
+    uint diff=0;
+    for (uint i=0;i<64;i++) diff|=character_to_ascii(a[i])^character_to_ascii(b[i]);
+    return diff==0;
+}
+
+mixin class gs_tickets {
+    private bool can_handle_tickets(connected_player@ p) { return staff_rank(p)!="normal"; }
+    private bool handles_ticket(connected_player@ p,help_ticket@ t) {
+        return can_handle_tickets(p) and (t.assigned.empty() or t.assigned==p.name or is_staff(p));
+    }
+    private string read_ticket_store(const string&in path) {
+        file f;
+        if (!f.open(path,"rb")) return "";
+        if (f.size>TICKET_BYTES_LIMIT) { f.close(); return ""; }
+        string body=f.read(); f.close(); return body;
+    }
+    private void load_help_desk(const string&in host_key) {
+        tickets.resize(0); ticket_path=players_dir()+"help-desk.dat"; ticket_digest="";
+        tickets_available=!host_key.empty() and host_key!="openworld-default-key";
+        if (!tickets_available) return;
+        ticket_key=string_hash_sha256("NVGT help desk encryption v1|"+host_key);
+        ticket_mac_key=help_hex_bytes(string_hash_sha256("NVGT help desk integrity v1|"+host_key));
+        string backup=ticket_path+".editor-bak";
+        bool recover=!file_exists(ticket_path) and file_exists(backup);
+        if (!recover and !file_exists(ticket_path) and !directory_exists(ticket_path)) return;
+        string raw=read_ticket_store(recover?backup:ticket_path);
+        if (!decode_tickets(raw) or (recover and !file_move(backup,ticket_path))) {
+            tickets.resize(0); tickets_available=false;
+            log("HELP DESK could not open its existing store; kept untouched."); return;
+        }
+        ticket_digest=string_hash_sha256(raw);
+    }
+    private bool decode_tickets(const string&in raw) {
+        if (!raw.starts_with("NVD1|") or raw.length()<71 or raw[69]!="|") return false;
+        string cipher=raw.substr(70);
+        if (!equal_ticket_tag(raw.substr(5,64),help_hmac_sha256(ticket_mac_key,cipher))) return false;
+        try {
+            string clear=secure_decode(cipher,ticket_key);
+            if (clear.length()<32) return false;
+            json_object@ doc=parse_json(clear.substr(32));
+            if (@doc==null) return false;
+            int count=field_int(doc,"count",-1);
+            if (count<0 or count>TICKET_LIMIT) return false;
+            int last=0;
+            for (int i=0;i<count;i++) {
+                if (!doc.is_object(""+i)) return false;
+                json_object@ rec=doc.get_object(""+i); help_ticket t;
+                t.id=field_int(rec,"id"); t.revision=field_int(rec,"revision");
+                t.owner=field_string(rec,"owner"); t.topic=field_string(rec,"topic"); t.assigned=field_string(rec,"assigned");
+                string state=field_string(rec,"state"); t.closed=state=="closed";
+                int length=field_int(rec,"length");
+                if (t.id<=last or t.revision<1 or t.revision>=2147483647 or !playername_valid(t.owner)
+                    or (!t.assigned.empty() and !playername_valid(t.assigned)) or !content_text(t.topic,90)
+                    or (state!="open" and state!="closed") or length<1 or length>TICKET_REPLY_LIMIT or !rec.is_object("replies")) return false;
+                json_object@ replies=rec.get_object("replies");
+                for (int k=0;k<length;k++) {
+                    if (!replies.is_object(""+k)) return false;
+                    json_object@ entry=replies.get_object(""+k);
+                    ticket_message m; m.by=field_string(entry,"by");m.text=field_string(entry,"text");
+                    double at=field_double(entry,"at",-1);
+                    if (!playername_valid(m.by) or !content_text(m.text,600) or at<0 or at>4102444800.0) return false;
+                    m.at=uint64(at); t.messages.insert_last(@m);
+                }
+                if (t.messages[0].by!=t.owner) return false;
+                last=t.id; tickets.insert_last(@t);
+            }
+            return true;
+        } catch { return false; }
+    }
+    private string encode_tickets(help_ticket@[]&in next) {
+        json_object doc; doc.set("count",int(next.length()));
+        for (uint i=0;i<next.length();i++) {
+            help_ticket@ t=next[i]; json_object rec,replies;
+            rec.set("id",t.id); rec.set("owner",t.owner); rec.set("topic",t.topic);
+            rec.set("revision",t.revision); rec.set("assigned",t.assigned); rec.set("state",t.closed?"closed":"open");
+            rec.set("length",int(t.messages.length()));
+            for (uint k=0;k<t.messages.length();k++) {
+                ticket_message@ m=t.messages[k]; json_object row;
+                row.set("by",m.by); row.set("text",m.text); row.set("at",double(m.at)); replies.set(""+k,row);
+            }
+            rec.set("replies",replies); doc.set(""+i,rec);
+        }
+        string raw=doc.stringify(); if (raw.length()>(TICKET_BYTES_LIMIT*3)/8) return "";
+        string nonce=string_base64_encode(random_bytes(24));
+        string cipher=secure_encode(nonce+raw,ticket_key);
+        if (cipher.empty() or cipher.length()>TICKET_BYTES_LIMIT-70) return "";
+        return "NVD1|"+help_hmac_sha256(ticket_mac_key,cipher)+"|"+cipher;
+    }
+    private bool save_help_tickets(connected_player@ p,help_ticket@[]&in next) {
+        string sealed=encode_tickets(next),old=read_ticket_store(ticket_path);
+        bool written=false;
+        if (!sealed.empty() and !directory_exists(ticket_path)) {
+            if (ticket_digest.empty() and !file_exists(ticket_path)) {
+                string stage=ticket_path+".editor-tmp"; file f;
+                if (f.open(stage,"wb")) {
+                    uint n=f.write(sealed); f.close();
+                    written=n==sealed.length() and read_ticket_store(stage)==sealed and file_copy(stage,ticket_path,false);
+                    file_delete(stage);
+                }
+            } else if (!old.empty() and string_hash_sha256(old)==ticket_digest) written=replace_authored(ticket_path,old,sealed);
+        }
+        if (!written or read_ticket_store(ticket_path)!=sealed) {
+            notify(p.peer_id,"The help desk could not save that change. Try again later."); return false;
+        }
+        tickets=next; ticket_digest=string_hash_sha256(sealed);
+        return true;
+    }
+    private void announce_ticket_inbox(connected_player@ p) {
+        if (!tickets_available or !feature_on("tickets") or !key_on("F11")) return;
+        int count=0;
+        for(uint i=0;i<tickets.length();i++) if (!tickets[i].closed and (tickets[i].owner==p.name or can_handle_tickets(p))) count++;
+        if (count>0) notify(p.peer_id,"You have "+count+" open "+(count==1?"help ticket":"help tickets")+". Press F11 to check.");
+    }
+    private string ticket_menu_entry(const string&in text,const string&in op) { return recipe_menu_text(text)+"|"+op+"\n"; }
+    private void ticket_home(connected_player@ p) {
+        string rows="File a ticket|new_form\nRead your tickets|mine:0";
+        if (can_handle_tickets(p)) rows+="\nOpen staff ticket inbox|inbox:0\nRead closed staff tickets|archive:0";
+        if (is_staff(p)) rows+="\nChange a player's staff rank|rank_form";
+        animal_menu(p,"ticket:home","Help Desk. Your rank: "+staff_label(staff_rank(p))+".",rows);
+    }
+    private int clamp_ticket_page(int page,int last) { return page<0?0:page>last?last:page; }
+    private void ticket_list(connected_player@ p,const string&in kind,int page) {
+        bool staff=kind!="mine",closed=kind=="archive";
+        if (staff and !can_handle_tickets(p)) { notify(p.peer_id,"The staff inbox is not available to your rank."); return; }
+        help_ticket@[] filtered;
+        for (uint pass=0;pass<(staff?1:2);pass++) {
+            for (int i=int(tickets.length())-1;i>=0;i--) {
+                help_ticket@ t=tickets[uint(i)];
+                if (staff?t.closed==closed:(t.owner==p.name and t.closed==(pass==1))) filtered.insert_last(t);
+            }
+        }
+        int count=int(filtered.length()), last=count==0?0:(count-1)/TICKET_PAGE_SIZE;
+        page=clamp_ticket_page(page,last);
+        string rows;
+        for (int i=page*TICKET_PAGE_SIZE;i<count and i<(page+1)*TICKET_PAGE_SIZE;i++) {
+            help_ticket@ t=filtered[uint(i)];
+            string summary="Ticket "+t.id+", "+t.topic+", "+(t.closed?"closed":"open");
+            if (staff) summary+=", from "+t.owner+", "+(t.assigned.empty()?"unclaimed":"assigned to "+t.assigned);
+            rows+=ticket_menu_entry(summary,"read:"+t.id+":0");
+        }
+        if (page>0) rows+=ticket_menu_entry("Previous page",kind+":"+(page-1));
+        if (page<last) rows+=ticket_menu_entry("Next page",kind+":"+(page+1));
+        rows+="Back to Help Desk|menu";
+        animal_menu(p,"ticket:list",(staff?(closed?"Closed staff tickets":"Open staff tickets"):"Your tickets")+". "+count+" total. Page "+(page+1)+".",rows);
+    }
+    private void ticket_thread(connected_player@ p,help_ticket@ t,int page) {
+        bool handles=handles_ticket(p,t), mine=t.owner==p.name;
+        int last=(int(t.messages.length())-1)/TICKET_PAGE_SIZE;
+        page=clamp_ticket_page(page,last);
+        string rows,revision=""+t.id+":"+t.revision;
+        if (!t.closed) {
+            if (mine or handles) rows+=ticket_menu_entry("Add a reply","reply_form:"+revision);
+            if (handles and t.assigned!=p.name) rows+=ticket_menu_entry("Assign to me","claim:"+revision);
+            if (mine or handles) rows+=ticket_menu_entry("Close this ticket","close:"+revision);
+        } else if (mine or handles) rows+=ticket_menu_entry("Reopen this ticket","reopen:"+revision);
+        int index=int(t.messages.length())-1-page*TICKET_PAGE_SIZE;
+        for (int i=index;i>=0 and i>index-TICKET_PAGE_SIZE;i--) rows+=ticket_menu_entry("Read message "+(i+1)+", from "+t.messages[uint(i)].by,"message:"+t.id+":"+i+":"+page);
+        if (page>0) rows+=ticket_menu_entry("Newer messages","read:"+t.id+":"+(page-1));
+        if (page<last) rows+=ticket_menu_entry("Older messages","read:"+t.id+":"+(page+1));
+        rows+="Back to Help Desk|menu";
+        animal_menu(p,"ticket:thread",recipe_menu_text("Ticket "+t.id+". "+t.topic+". "+(t.closed?"Closed":"Open")+". From "+t.owner+". "+(t.assigned.empty()?"Unclaimed.":"Assigned to "+t.assigned+".")),rows);
+    }
+    private int ticket_index(int id) {
+        for(uint i=0;i<tickets.length();i++) if(tickets[i].id==id) return int(i);
+        return -1;
+    }
+    private void create_help_ticket(connected_player@ p,const string&in subject,const string&in text) {
+        string topic=content_trim(subject),body=content_trim(text);
+        if (!content_text(topic,90) or !content_text(body,600)) { notify(p.peer_id,"Use a subject up to 90 bytes and a message up to 600 bytes."); return; }
+        int current=0, newest=0;
+        uint64 now=TIME_STAMP;
+        for(uint i=0;i<tickets.length();i++) {
+            help_ticket@ previous=tickets[i]; newest=previous.id;
+            if (previous.owner!=p.name) continue;
+            if (!previous.closed) current++;
+            uint64 filed=previous.messages[0].at;
+            if (now>=filed and now-filed<30) { notify(p.peer_id,"Please wait before filing another ticket."); return; }
+        }
+        if (current>=5) { notify(p.peer_id,"Reply to an open ticket before filing another. Five are already open."); return; }
+        if (tickets.length()>=TICKET_LIMIT or newest>=2147483646) { notify(p.peer_id,"The Help Desk is full. Contact a staff member."); return; }
+        help_ticket t;t.id=newest+1;t.owner=p.name;t.topic=topic;
+        ticket_message m;m.by=p.name;m.text=body;m.at=now;t.messages.insert_last(@m);
+        help_ticket@[] next=tickets; next.insert_last(@t);
+        if (!save_help_tickets(p,next)) return;
+        notify(p.peer_id,"Ticket "+t.id+" was filed. Press F11 to check for replies.");
+        for(uint i=0;i<players.length();i++) if (players[i].playing and players[i].name!=p.name and can_handle_tickets(players[i]))
+            notify(players[i].peer_id,"New help ticket "+t.id+". Press F11 for the staff inbox.");
+        log("HELP DESK ticket "+t.id+" created by "+p.name);
+    }
+    private void ticket_command(connected_player@ p,const string&in op,int id=0,int revision=0,int page=0,int message_index=-1,const string&in body="") {
+        if (!tickets_available) { notify(p.peer_id,"The Help Desk is unavailable right now."); return; }
+        if (op=="menu") { ticket_home(p); return; }
+        if (op=="mine" or op=="inbox" or op=="archive") { ticket_list(p,op,page); return; }
+        int index=ticket_index(id);
+        if (index<0 or (tickets[uint(index)].owner!=p.name and !can_handle_tickets(p))) {
+            notify(p.peer_id,"No ticket available with that number."); return;
+        }
+        help_ticket@ t=tickets[uint(index)];
+        if (op=="read") { ticket_thread(p,t,page); return; }
+        if (op=="message") {
+            if (message_index<0 or uint(message_index)>=t.messages.length()) return;
+            ticket_message@ m=t.messages[uint(message_index)]; json_object packet;
+            packet.set("action",ACT_TICKET_TEXT); packet.set("id",id); packet.set("page",page);
+            packet.set("text",m.by+": "+m.text);
+            send_to(p.peer_id,packet.stringify(),CH_EVENT); return;
+        }
+        if (t.revision!=revision or t.revision>=2147483646) { notify(p.peer_id,"That ticket changed. Reopen it before making another change."); return; }
+        bool mine=t.owner==p.name, handles=handles_ticket(p,t);
+        if (!(mine or handles) or (op=="claim" and !handles)) { notify(p.peer_id,"That ticket is assigned to someone else."); return; }
+        help_ticket changed;
+        changed.id=t.id; changed.owner=t.owner; changed.topic=t.topic; changed.assigned=t.assigned;
+        changed.revision=t.revision+1; changed.closed=t.closed; changed.messages=t.messages;
+        if (op=="claim" and !t.closed and t.assigned!=p.name) changed.assigned=p.name;
+        else if (op=="close" and !t.closed) changed.closed=true;
+        else if (op=="reopen" and t.closed) { changed.closed=false; changed.assigned=""; }
+        else if (op=="reply" and !t.closed) {
+            string text=content_trim(body); uint64 now=TIME_STAMP;
+            if (!content_text(text,600)) { notify(p.peer_id,"Write a reply up to 600 bytes."); return; }
+            if (t.messages.length()>=TICKET_REPLY_LIMIT) { notify(p.peer_id,"This thread is full. Refer to it from a new ticket."); return; }
+            ticket_message@ last=t.messages[t.messages.length()-1];
+            if (last.by==p.name and now>=last.at and now-last.at<2) { notify(p.peer_id,"Wait a moment between replies."); return; }
+            ticket_message m; m.by=p.name;m.text=text;m.at=now;changed.messages.insert_last(@m);
+        } else return;
+        help_ticket@[] next=tickets; @next[uint(index)]=@changed;
+        if (!save_help_tickets(p,next)) return;
+        notify(p.peer_id,"Ticket "+id+" updated.");
+        for(uint i=0;i<players.length();i++) {
+            connected_player@ ear=players[i]; if (!ear.playing or ear.name==p.name) continue;
+            if (ear.name==t.owner or (can_handle_tickets(ear) and (changed.assigned==ear.name or op=="reopen")))
+                notify(ear.peer_id,"Ticket "+id+" was updated. Press F11 to read it.");
+        }
+        log("HELP DESK ticket "+id+" "+op+" by "+p.name);
+    }
+    private bool handle_ticket_menu(connected_player@ p,const string&in menu,const string&in choice) {
+        if (!menu.starts_with("ticket:")) return false;
+        string[]@ split=choice.split(":"); if (split.length()==0) return true;
+        string op=split[0]; int arg=split.length()>1?parse_int(split[1]):0, arg2=split.length()>2?parse_int(split[2]):0;
+        int page=split.length()>3?parse_int(split[3]):0;
+        if (op=="mine" or op=="inbox" or op=="archive") ticket_command(p,op,0,0,arg);
+        else if (op=="read") ticket_command(p,op,arg,0,arg2);
+        else if (op=="message") ticket_command(p,op,arg,0,page,arg2);
+        else ticket_command(p,op,arg,arg2);
+        return true;
+    }
+    private void do_ticket(connected_player@ p,json_object@ j) {
+        string op=field_string(j,"op");
+        if (!tickets_available) { notify(p.peer_id,"The Help Desk is unavailable right now."); return; }
+        if (op=="create") create_help_ticket(p,field_string(j,"topic"),field_string(j,"text"));
+        else if (op=="set_rank") set_staff_rank(p,content_trim(field_string(j,"name")),field_string(j,"rank"));
+        else ticket_command(p,op,field_int(j,"id"),field_int(j,"revision"),field_int(j,"page"),field_int(j,"message",-1),field_string(j,"text"));
+    }
+}

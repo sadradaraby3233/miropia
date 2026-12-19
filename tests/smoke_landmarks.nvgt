@@ -1,0 +1,68 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../shared/landmark_cue.nvgt"
+const uint16 PORT=37599;
+const string KEY="landmarks-fixture-key",PASS="Fixture7!x",A="markalpha",B="markbeta";
+game_server srv,cold;
+game_server@ host;
+session a,b,r,s;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=25) { for(uint i=0;i<n;i++){host.poll();host.broadcast_snapshots();a.poll();b.poll();r.poll();s.poll();wait(4);} }
+void there(const string&in name,int x,int y,int facing=0,int z=0) { host.teleport(name,x,y,facing,z);pump(); }
+bool said(session@ stream,const string&in needle) { for(uint i=0;i<stream.notices.length();i++)if(stream.notices[i].find(needle)>=0)return true;return false; }
+string path(const string&in name) { return "../server/players/"+name+".plinfo"; }
+void clean() { if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B)); }
+string cue(session@ stream,int size=SIZING_METRES) {
+    json_object@ j=stream.landmark_direction;if(@j==null)return "";
+    return landmark_cue(field_string(j,"name"),field_int(j,"dx"),field_int(j,"dy"),field_int(j,"dz"),field_double(j,"facing"),size);
+}
+void main() {
+    string farsi;for(uint i=0;i<40;i++)farsi+="م";
+    check("name limit counts Unicode characters, not encoded bytes",valid_landmark_name(farsi) and !valid_landmark_name(farsi+"م") and !valid_landmark_name("bad\nname"));
+    clean();@host=srv;check("world starts",host.start(PORT,KEY,true));host.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two authenticated players joined",a.in_world and b.in_world);
+    there(A,120,20);there(B,123,20);
+    a.landmark("save","  Market door  ");pump();a.landmark("save","MARKET DOOR");pump();
+    a.landmark("list");b.landmark("list");pump();
+    check("save trims edges and refuses a case-insensitive collision",a.landmarks_fresh and a.landmark_names.length()==1 and a.landmark_names[0]=="Market door" and said(@a,"already exists"));
+    check("another player cannot list or guide to the first player's saved point",b.landmarks_fresh and b.landmark_names.length()==0);
+    b.landmark("guide","Market door");pump();
+    check("named lookup is private, not a shared world marker",@b.landmark_direction==null and said(@b,"You have no landmark by that name"));
+    b.landmark("save","Market door");pump();b.landmark("guide","market door");pump();
+    check("same display name can refer to different private points",cue(@b)=="You are at Market door.");
+    a.landmark("save","Zebra | ایستگاه");pump();a.landmark("save","Alley");pump();a.landmark("list");pump();
+    check("sort is stable and Unicode/punctuation survive the list packet intact",a.landmark_names.length()==3 and a.landmark_names[0]=="Alley" and a.landmark_names[2]=="Zebra | ایستگاه");
+    string stage=path(A)+".tmp";bool blocked=directory_create(stage);a.landmark("save","Not on disk");a.landmark("remove","Alley");pump();a.landmark("list");pump();
+    check("failed save and remove leave existing names intact",blocked and a.landmark_names.find("Not on disk")<0 and a.landmark_names.find("Alley")>=0 and said(@a,"could not be saved") and said(@a,"could not be removed"));
+    if(blocked)directory_delete(stage);
+    host.teleport(A,120,20,0,12);a.landmark("save","Airborne point");pump();
+    check("cannot save while airborne",said(@a,"Stop on clear ground"));
+    for(uint i=0;i<400 and host.is_airborne(A);i++)pump(1);
+    host.w.add_platform("Elevation test landing",100,101,20,21,4,4,"wood");
+    there(A,100,20,0,4);a.landmark("save","Upper desk");pump();
+    there(A,100,14,0,0);host.w.add("separate beacon",105,105,14,14,0,0,90,AREA_ZONE,"standard","concrete");
+    a.track("places");pump();string[]@ offered=a.trackables.split(";");
+    for(uint i=0;i<offered.length();i++)if(offered[i].ends_with(",separate beacon")){string[]@ row=offered[i].split(",");a.track_start("place",row[0],"separate beacon",105,14,0);break;}
+    pump();a.landmark("guide","upper desk");pump();
+    check("guide is relative to the latest authoritative position and facing",cue(@a).find("3 metres away, straight ahead, 2 metres above you")>=0 and field_int(a.landmark_direction,"dz")==4);
+    check("guide did not teleport, turn or affect the other player's reply",a.x==100 and a.y==14 and a.z==0 and a.facing==0 and cue(@b)=="You are at Market door.");
+    a.track("query");pump();bool still_tracking=false;
+    for(uint i=0;i<a.tracked.length();i++)if(a.tracked[i].find("separate beacon")>=0)still_tracking=true;
+    check("landmark directions leave ordinary tracking unchanged",still_tracking);
+    check("the cue can speak direct elevation, rear bearing, and the player's unit choice",landmark_cue("desk",0,0,-4,0,SIZING_METRES)=="desk: directly below you by 2 metres." and cue(@a,SIZING_UNITS).find("6 units")>=0 and landmark_cue("desk",0,-4,0,0,SIZING_METRES).find("behind you")>=0);
+    for(uint i=0;i<20;i++) { a.landmark("save","Fixture "+i);pump(3); } pump(35);
+    a.landmark("save","Overflow");pump();a.landmark("list");pump();
+    check("the per-player limit is 24 saved points",a.landmark_names.length()==24 and a.landmark_names.find("Overflow")<0 and said(@a,"up to 24 landmarks"));
+    a.landmark("remove","alley");pump();
+    host.shutdown();@host=cold;check("cold server starts",host.start(PORT+1,KEY,true));host.set_quiet();
+    r.sign_in("127.0.0.1",PORT+1,A,PASS);s.sign_in("127.0.0.1",PORT+1,B,PASS);
+    for(uint i=0;i<450 and (!r.in_world or !s.in_world);i++)pump(1);
+    r.landmark("list");s.landmark("list");pump();
+    check("cold login remembers both separate lists and keeps confirmed removal",r.landmark_names.length()==23 and r.landmark_names.find("Alley")<0 and r.landmark_names.find("Zebra | ایستگاه")>=0 and s.landmark_names.length()==1);
+    r.landmark("guide","Market door");s.landmark("guide","Market door");pump();
+    check("authentication recovers each original authoritative position independently",field_int(r.landmark_direction,"dx")==20 and field_int(r.landmark_direction,"dy")==6 and cue(@s)=="You are at Market door.");
+    host.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

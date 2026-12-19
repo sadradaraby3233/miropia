@@ -1,0 +1,956 @@
+/* game_server.nvgt - the authoritative server, as a class.
+ *
+ * Owns the world, the accounts, and every outcome. Clients send intent over a
+ * socket and are told what happened. Nothing here trusts anything a client
+ * says beyond "this is what I would like to do".
+ *
+ * Separate from server.nvgt so both halves can include it: server.nvgt is the
+ * standalone entry point, and the client constructs one of these in-process for
+ * single player and connects to it over the loopback. There is no offline code
+ * path to drift out of step with the online one, per aidocks/05.
+ */
+
+#include "world.nvgt"
+#include "accounts.nvgt"
+#include "mapfile.nvgt"
+#include "inventory.nvgt"
+#include "items.nvgt"
+#include "itemfiles.nvgt"
+#include "npcs.nvgt"
+#include "fires.nvgt"
+#include "playername.nvgt"
+#include "../../shared/net_protocol.nvgt"
+#include "../../shared/mathutil.nvgt"
+#include "../../shared/tick.nvgt"
+#include "../../shared/movement.nvgt"
+#include "../../shared/vehicle.nvgt"
+#include "../../shared/entity.nvgt"
+#include "gs_session.nvgt"
+#include "gs_movement.nvgt"
+#include "gs_hands.nvgt"
+#include "gs_people.nvgt"
+#include "gs_cooking.nvgt"
+#include "gs_riding.nvgt"
+#include "gs_body.nvgt"
+#include "gs_flight.nvgt"
+#include "gs_ball.nvgt"
+#include "gs_props.nvgt"
+#include "gs_senses.nvgt"
+#include "gs_tracking.nvgt"
+#include "gs_builder.nvgt"
+#include "gs_crafting.nvgt"
+#include "gs_water.nvgt"
+#include "gs_fire.nvgt"
+#include "gs_survival.nvgt"
+#include "gs_animals.nvgt"
+#include "gs_animal_controls.nvgt"
+#include "gs_pets.nvgt"
+#include "gs_staff.nvgt"
+#include "gs_policy.nvgt"
+#include "gs_content.nvgt"
+#include "gs_authored.nvgt"
+#include "gs_tickets.nvgt"
+#include "gs_activities.nvgt"
+#include "gs_workshop.nvgt"
+#include "gs_work.nvgt"
+#include "gs_escort.nvgt"
+#include "gs_npc_care.nvgt"
+#include "npc_memories.nvgt"
+#include "gs_study.nvgt"
+#include "gs_npc_life.nvgt"
+#include "gs_weather.nvgt"
+#include "gs_landmarks.nvgt"
+#include "gs_social.nvgt"
+
+const double HEARING_RANGE = 30.0;      // metres a chat line carries
+
+/* Two things the loop does on a timer rather than in response to anything,
+ * both taken from the reference server's run loop.
+ *
+ * A peer that connects and never authenticates holds a connection slot for
+ * ever; thirty seconds is far longer than a handshake needs. And a world only
+ * written when somebody signs out is a world that loses an evening to a power
+ * cut -- a minute is the reference's interval too, and the cost is one small
+ * file per player who is actually playing.
+ */
+const uint64 AUTH_TIMEOUT_TICKS = 30 * TICK_RATE;
+
+/* The first of several candidate paths that exists, or "".
+ *
+ * NVGT sets the working directory to the running script's folder, so the
+ * same file is at a different relative path depending on whether the server
+ * was started standalone (server/), by the client (client/) or by a test
+ * (tests/). Every loader asks this once rather than repeating the guesswork.
+ */
+string first_existing(const string[]&in candidates) {
+	for (uint i = 0; i < candidates.length(); i++)
+		if (file_exists(candidates[i])) return candidates[i];
+	return "";
+}
+
+// The same, for the server's own folder.
+string server_file(const string&in name) {
+	if(!server_private_root.empty())return first_existing({server_private_root+name});
+	return first_existing({name, "../server/" + name, "server/" + name});
+}
+
+enum peer_state { PEER_NEW = 0, PEER_CHALLENGED, PEER_PLAYING }
+
+class connected_player : entity {
+	uint64 peer_id = 0;
+	// When the socket opened, so a peer that never signs in can be swept.
+	uint64 connected_tick = 0;
+	peer_state state = PEER_NEW;
+	string pending_name;      // claimed at hello, not yet proven
+	string nonce;
+
+	stored_account account;
+	string build_token, build_statement, build_map_digest;
+	uint64 build_expires;
+	int build_request;
+	content_draft@ content_edit;
+	activity_progress@ activity;
+	workshop_draft@ workshop;
+	work_journal@ journal;
+	care_record@ care;
+	npc_memory_book npc_memories;
+	saved_landmark@[] landmarks;
+	bool landmarks_unreadable;
+	social_preferences@ social;
+	string[] social_names,social_labels;
+	held_private_message@[] held_private;
+	string patient;
+	int issued_page=-1,issued_exam=-1;
+	uint64 issued_page_tick;
+	uint64 npc_voice,npc_voice_until,next_npc_voice,next_npc_greeting,next_npc_bike_warning;
+	int npc_voice_radius;
+	npc@ npc_voice_source;
+	string[] greeting_contacts;
+	string last_weather,last_weather_climate;
+	uint64 weather_next_slip;
+	uint64 next_activity_notice;
+	bool animal_survey = false;
+	int last_animal_x = 0, last_animal_y = 0, last_animal_z = 0;
+	uint64 next_animal_action = 0, last_whistle = 0;
+	double facing = 0.0;
+	double vz = 0.0, jump_speed = 0.0;
+	int jump_course;
+	bool airborne = false;
+	uint64 last_chat_tick = 0;
+	// When the last step was taken or attempted. Blocked steps count too,
+	// which is what makes bumping a wall run at walking pace.
+	uint64 last_step_tick = 0;
+	// A step asked for before the cadence allowed it, waiting for its tick.
+	// Direction only; taken by step_walkers() the moment it is due.
+	bool step_pending = false;
+	double pending_forward = 0.0, pending_strafe = 0.0;
+	bool pending_running = false;
+	// Whether the waiting step came from a press rather than a held key, so it
+	// is granted on the press floor when its tick comes rather than on the
+	// walking cadence.
+	bool pending_tapped = false;
+	/* What this player is following, and where in the list they are.
+	 *
+	 * An item is held by id so it can be looked up again wherever it has got
+	 * to; a place is held by name and position, because the areas the world
+	 * returns are not addressable afterwards and a place does not move anyway.
+	 */
+	string track_kind;        // "item", "place", or empty for nothing
+	uint64 track_item = 0;
+	string track_place,track_place_key;
+	// A person is followed by their id, because they walk and a remembered
+	// position would be where they used to be.
+	string track_person;
+	double track_x = 0.0, track_y = 0.0, track_z = 0.0;
+	// When the tracked thing's position last went out. Zero means "now": a
+	// choice is answered on the tick it is made, not up to 700 ms later.
+	uint64 last_track_ping = 0;
+	/* The pitch this player's beacon is heard at.
+	 *
+	 * Chosen fresh every time they sign in rather than stored on the account:
+	 * it is a way of telling people apart in a room this evening, not a
+	 * feature of who they are, and re-rolling it costs nothing.
+	 */
+	int beacon_pitch = BEACON_PITCH_MIDDLE;
+	// Who last sent us a private message, for /r. The display name, so the
+	// reply is addressed the way they are spoken of. Not persisted: a reply
+	// to somebody who has since left has nowhere to go anyway.
+	string last_pm_from;
+	// Which language channel this player talks and listens on.
+	// Empty until they join; see the note in session.nvgt about reading a
+	// global const from a constructor.
+	string channel;
+	inventory carrying;
+	int money = 20;
+	// The job in hand: who for, what, how many, what it pays. Empty = none.
+	string job_npc;
+	string job_resource;
+	int job_count = 0;
+	int job_pay = 0;
+	// Hands are server truth now: what you are holding decides what you can do,
+	// and that is not a decision to leave with the client.
+	string left_hand;
+	string right_hand;
+	uint64 last_gather_tick = 0;
+	// Whether the hands were heavy enough to be felt last time they changed,
+	// so it is said when it starts and when it stops and not in between.
+	bool burdened = false;
+	// What you are riding, if anything. Empty means on foot. The vehicle is
+	// under you, not in a hand, so the hand it came from is free; `ride` is
+	// its physics and its numbers, null on foot.
+	string vehicle;
+	vehicle@ ride;
+	vehicle_controls controls;
+	/* Sliding along the ground after coming off something moving.
+	 *
+	 * Speed in metres a second, and the heading carrying you. Nothing you press
+	 * does anything until it has run out, because you are not on your feet.
+	 */
+	double slide_speed = 0.0;
+	int slide_dir = 0;          // degrees, always a multiple of 45
+	/* How far through the current tile the slide has got.
+	 *
+	 * Speed is a rate and stays real; where the body is is a tile and stays
+	 * whole. See `travel` in shared/units.nvgt.
+	 */
+	travel slid;
+	/* How far through the current tile a fall or a jump has got.
+	 *
+	 * Gravity is a rate in metres a second and height is a whole number of
+	 * units, so something has to hold the difference. Without it, `z += vz *
+	 * TICK_SECONDS` on an integer truncated: a fall dropped a whole tile every
+	 * tick, which is about thirty times too fast and reached the ground before
+	 * the tick loop had run twice.
+	 */
+	travel fell;
+	// And how far through the current tile a ride has got, for the same reason.
+	travel rode;
+	int rode_course=-1;
+	uint64 last_ride_graze;
+	// And a jump's forward carry, which is a speed across a world of tiles too.
+	travel flew;
+	uint64 last_scrape_tick = 0;
+	bool get_sliding() const property { return slide_speed > 0.0; }
+	// Thrown from a bike: on the ground until this tick. Zero means standing.
+	uint64 down_until = 0;
+	bool down_told = false;
+	uint64 balance_id,balance_until,balance_next;
+	uint64 prop_recover_until,next_prop_trip;
+	int balance_arrows,balance_taps;
+	bool get_riding() const property { return !vehicle.empty(); }
+	// The body. A broken leg is a tick it mends at; zero means whole.
+	int health = HEALTH_MAX;
+	// When your pulse was last heard. Zero means it is not being heard.
+	uint64 last_heartbeat_tick = 0;
+	uint64 bone_mend_at = 0;
+	uint64 arm_mend_at = 0, rib_mend_at = 0, skull_mend_at = 0;
+	uint64 last_head_bump = 0;
+	int head_bumps = 0;
+	uint64 last_heal_tick = 0;
+	bool get_leg_broken() const property { return bone_mend_at != 0; }
+	// Pending save: set by any action that changes persistent state, cleared
+	// by flush_dirty() at the end of each tick. Non-blocking: the action
+	// handler marks dirty and moves on; the write happens once per tick.
+	bool needs_save = false;
+	// Posture. Sitting is what getting on a bike needs, and what walking
+	// cannot do; it is not saved, because you stand up when you come back.
+	double thirst = 0.0;       // how thirsty; 0 = fine, 1000 = blackout
+	double hunger = 0.0;       // how hungry; 0 = fine, 1000 = blackout
+	double dirtiness = 0.0;    // how dirty; 0 = clean, 100 = filthy
+	double wetness = 0.0;      // how wet; 0 = dry, 100 = dripping
+	bool shower_last; // zone transition, not a timer
+	// Posture. Sitting is what getting on a bike needs, and what walking
+	// cannot do; it is not saved, because you stand up when you come back.
+	bool sitting = false;
+	// The loose item being dragged, by id. Zero means none.
+	uint64 dragging = 0;
+
+	string last_fire_snapshot;
+	string get_name() const property { return account.name; }
+	bool get_playing() const property { return state == PEER_PLAYING; }
+}
+
+class game_server : gs_session, gs_movement, gs_hands, gs_people, gs_cooking, gs_riding, gs_body, gs_senses, gs_tracking, gs_builder, gs_crafting, gs_water, gs_fire, gs_survival, gs_animals, gs_animal_controls, gs_pets, gs_staff, gs_policy, gs_content, gs_authored, gs_tickets, gs_activities, gs_workshop, gs_work, gs_escort, gs_npc_care, gs_study, gs_npc_life, gs_weather, gs_landmarks, gs_social, gs_flight, gs_ball, gs_props {
+	world w;
+	private item_flight@[] flights;
+	private prop_motion@[] props;
+	private uint64 next_balance_id;
+	account_registry accounts;
+	item_catalogue items;
+	item_details details;
+	crafting_book recipes;
+	npc_registry npcs;
+	private dictionary pets_by_owner, pets_by_dog;
+	private string[] adoptable_dogs;
+	private int pet_home_x, pet_home_y, pet_home_z;
+	private string pet_home_label, pet_home_hint;
+	private int[] pet_trail_x, pet_trail_y;
+	fire_registry fires;
+	map_loader loader;
+	private bool loopback_listener = false;
+	private string solo_builder_name, policy_path;
+	private string[] disabled_systems, disabled_keys;
+	private int policy_revision;
+	private help_ticket@[] tickets;
+	private string ticket_path,ticket_key,ticket_mac_key,ticket_digest;
+	private bool tickets_available;
+	private activity_card@[] activity_catalog;
+	private string activity_file,activity_backup,activity_observed_digest,activity_valid_digest;
+	private int activity_revision;
+	private work_order@[] work_board;
+	private induction_escort@ escort;
+	private bool care_available;
+	private degree_course@ degree;
+	private npc_stroll@[] strolls;
+	private weather_catalog@ weather;
+	private string weather_clock_path,weather_kind;
+	private uint64 weather_epoch,weather_start,last_weather_phase,weather_tick_due,weather_send_due,weather_flush_due,weather_wet_due;
+	private double weather_snow,weather_surface_wet;
+	private bool weather_save_allowed;
+	private uint64 npc_voice_counter,next_people_step,next_people_voice;
+	private uint64 net_bytes_sent,net_bytes_received;
+	private uint64 activity_recheck;
+	private double thirst_per_minute=5.0, hunger_per_minute=4.0;
+
+	// This is called only by the in-process solo client, never by a packet.
+	// A source-run dedicated server has no implicit operator or builder.
+	void set_solo_builder(const string&in account) {
+		solo_builder_name = loopback_listener and playername_valid(account) ? playername_normalise(account) : "";
+	}
+	private network net;
+	private connected_player@[] players;
+	private tick_clock clock;
+	private bool running = false;
+	uint64 next_animal_locators = 0;
+	private bool log_to_console = true;
+
+	/* Bootstrap admins, from server/admins.txt, one name per line.
+	 *
+	 * Read from a file rather than granted by a command on purpose. A
+	 * bootstrap path through chat is a privilege-escalation path: if the first
+	 * admin could be created in-game, so could the second by anyone who found
+	 * the trick. aidocks/05 section 7.
+	 */
+	private string[] bootstrap_admins;
+
+	bool start(uint16 port = DEFAULT_PORT, const string&in key = "",
+	           bool local_only = false, uint16 max_players = 32) {
+		if (!load_map()) return false;
+		recover_content_files();
+		load_item_json();
+		load_recipe_json();
+		// Before anything is dropped: a thing big enough to walk into puts an
+		// area in the map as it lands, and it needs somewhere to put it.
+		items.init(@w);
+		place_map_items();
+		load_npcs_file();
+		accounts.init(key.empty() ? "openworld-default-key" : key, players_dir());
+		bool ok = local_only ? net.setup_local_server(port, 8, max_players)
+		                     : net.setup_server(port, 8, max_players);
+		if (!ok) return false;
+		net_bytes_sent=0;net_bytes_received=0;flights.resize(0);props.resize(0);next_balance_id=0;
+		loopback_listener=local_only; solo_builder_name="";
+		find_log_dir();
+		load_bootstrap_admins();
+		clock.start();
+		load_pets();
+		load_policy();
+		load_survival_rules();
+		load_help_desk(key);
+		load_activities();
+		load_work_orders();
+		load_study();
+		load_induction_escort();
+		restore_npc_care();
+		load_npc_life();
+		load_weather();
+		running = true;
+		next_animal_locators = 0;
+		log("listening on port " + port + (local_only ? " (local only)" : ""));
+		return true;
+	}
+
+	/* Load the map from text, falling back to the built-in room.
+	 *
+	 * A map that will not parse is reported line by line rather than silently
+	 * producing an empty world -- an empty world and a missing file are
+	 * indistinguishable once you are standing in one.
+	 */
+	double spawn_x = 2.0, spawn_y = 1.0, spawn_z = 0.0, spawn_facing = 0.0;
+
+	private string editable_map_path, editable_map_digest;
+	private bool load_map() {
+		loader.init(@w);
+		string path = server_file("map/starting.map");
+        if (path.empty()) {
+            string[] suffixes={".builder-bak",".editor-bak"};
+            for (uint i=0;i<suffixes.length();i++) {
+                string backup=server_file("map/starting.map"+suffixes[i]);
+                if (backup.empty()) continue;
+                string dest=backup.substr(0,backup.length()-suffixes[i].length());
+                if (!directory_exists(dest) and file_move(backup,dest)) { path=dest; break; }
+            }
+        }
+		if (path.empty()) {
+			log("map: no map file found. The world needs one; see server/map/README.md");
+			return false;
+		}
+		string loaded=read_whole(path);
+		map_load_result r = loader.load(path);
+		editable_map_path=path;
+		editable_map_digest=!loaded.empty() and loaded==read_whole(path) ? string_hash_sha256(loaded) : "";
+		for (uint k = 0; k < r.problems.length(); k++) log("map: " + r.problems[k]);
+		if (r.statements == 0) { log("map: " + path + " has no statements"); return false; }
+		spawn_x = r.spawn_x; spawn_y = r.spawn_y;
+		spawn_z = r.spawn_z; spawn_facing = r.spawn_facing;
+		log("map: " + r.statements + " statements from " + path);
+		return true;
+	}
+
+	/* Read the map again over an emptied world, and tell everyone standing in it.
+	 * For the builder's undo: a statement cannot be run backwards.
+	 *
+	 * place_map_items is deliberately not run again -- that would resurrect
+	 * every item already picked up and duplicate the rest. False means the file
+	 * would not read and the world is now empty, which the caller must say.
+	 */
+	bool reload_world() {
+		bool[] door_open;
+		for (uint i=0;i<loader.doors.all.length();i++) door_open.insert_last(loader.doors.all[i].is_open);
+		w.clear();
+		loader.reset();
+		if (!load_map()) return false;
+		// Undo only removes a tail statement. Earlier door indices and
+		// the identity of any loose items and live fires stay the same.
+		for (uint i=0;i<loader.doors.all.length() and i<door_open.length();i++) {
+			loader.doors.all[i].is_open=door_open[i]; loader.doors.all[i].apply();
+		}
+		items.restore_world_frames();
+		if(feature_on("fire"))fires.restore_world_heat(@w);
+		string msg = world_packet();
+		for (uint i = 0; i < players.length(); i++)
+			if (players[i].playing) send_to(players[i].peer_id, msg, CH_EVENT);
+		return true;
+	}
+
+	/* Put the things the map says are lying about into the world.
+	 *
+	 * After the catalogue, never before: an item dropped before its kind is
+	 * known gets no display name, and would be picked up as its raw id.
+	 */
+	private void place_map_items() {
+		uint placed = 0;
+		for (uint i = 0; i < loader.item_placements.length(); i++) {
+			item_decl@ d = loader.item_placements[i];
+			items.drop(d.kind, d.x, d.y, d.z, 0);
+			placed++;
+		}
+		if (placed > 0) log("items: " + placed + " placed in the world");
+	}
+
+	// People are data, and a missing file is a poorer world, not a broken one.
+	/* Items and recipes as JSON, one file each, from server/items and
+	 * server/recipes. The only place item kinds come from -- see itemfiles.
+	 */
+	private void load_item_json() {
+		string dir = content_dir("items");
+		string[] problems;
+		uint n = load_item_files(@items, @details, dir, problems);
+		for (uint k = 0; k < problems.length(); k++) log("items: " + problems[k]);
+		log(n > 0 ? "items: " + n + " kinds from " + dir
+		          : "items: none found; things describe themselves");
+	}
+
+	private void load_recipe_json() {
+		string dir = content_dir("recipes");
+		string[] problems;
+		uint n = load_recipe_files(@recipes, dir, problems);
+		for (uint k = 0; k < problems.length(); k++) log("recipes: " + problems[k]);
+		log(n > 0 ? "recipes: " + n + " from " + dir : "recipes: none found");
+	}
+
+	// People, one JSON file each in server/npcs -- the same shape as the items.
+	private void load_npcs_file() {
+		npcs.all.resize(0);
+		string dir = content_dir("npcs");
+		string[] problems;
+		uint n = load_npcs(@npcs, dir, problems);
+		for (uint k = 0; k < problems.length(); k++) log("npcs: " + problems[k]);
+		log(n > 0 ? "npcs: " + n + " from " + dir : "npcs: none found");
+	}
+
+	void set_quiet() { log_to_console = false; }
+
+	/* One log file per day, named for the date so old ones can be pruned by
+	 * name without parsing them.
+	 *
+	 * Every line carries both the tick and the wall clock. The tick is what
+	 * correlates a line with the simulation; the timestamp is what correlates
+	 * it with a player saying "it happened around nine". Neither alone is
+	 * enough when someone reports something that went wrong.
+	 *
+	 * This is one of the few places allowed to read a clock -- a log entry is
+	 * a statement about the real world, not a simulation event.
+	 */
+	private string log_dir = "";
+	private string log_day = "";
+
+	private string two(int n) { return n < 10 ? "0" + n : "" + n; }
+
+	private string today() {
+		return DATE_YEAR + "-" + two(DATE_MONTH) + "-" + two(DATE_DAY);
+	}
+
+	private void find_log_dir() {
+		string[] candidates = {"logs/", "../server/logs/", "server/logs/"};
+		for (uint i = 0; i < candidates.length(); i++) {
+			// The README is the marker. A find_files length test used to sit
+			// beside this one, comparing an unsigned count against zero, which
+			// is true whatever is there and so tested nothing at all.
+			if (file_exists(candidates[i] + "README.md")) {
+				log_dir = candidates[i];
+				return;
+			}
+		}
+		log_dir = "";   // no logs directory found; console only
+	}
+
+	private void log(const string&in line) {
+		if (log_to_console) println("[server] " + line);
+		if (log_dir.empty()) return;
+		string day = today();
+		string stamp = two(TIME_HOUR) + ":" + two(TIME_MINUTE) + ":" + two(TIME_SECOND);
+		file f;
+		// Appended, not held open: a server that is killed should still have
+		// everything up to the moment it died on disk.
+		if (!f.open(log_dir + day + ".log", "ab")) return;
+		// Written with ascii_to_character(10) rather than an escape in a
+		// literal: that escape has been mangled four times between a
+		// generating script and this file, arriving as a real line break
+		// and silently ending the string. string(1, 10) is not a character
+		// constructor either -- it yields the text "1 10", which is what
+		// turned this whole log into a single line.
+		f.write(stamp + "  tick " + clock.tick_count + "  " + line + ascii_to_character(10));
+		f.close();
+	}
+
+	uint get_player_count() const property {
+		uint n = 0;
+		for (uint i = 0; i < players.length(); i++) if (players[i].playing) n++;
+		return n;
+	}
+
+	uint64 get_tick() const property { return clock.tick_count; }
+
+	private connected_player@ find_peer(uint64 peer_id) {
+		for (uint i = 0; i < players.length(); i++)
+			if (players[i].peer_id == peer_id) return players[i];
+		return null;
+	}
+
+	private connected_player@ find_name(const string&in name) {
+		string n = name.lower();
+		for (uint i = 0; i < players.length(); i++)
+			if (players[i].playing and players[i].name == n) return players[i];
+		return null;
+	}
+
+	private void send_to(uint64 peer_id, const string&in message, uint8 channel = CH_CONTROL) {
+		net.send(peer_id, message, channel, channel != CH_INTENT and channel != CH_SNAPSHOT);
+		net_bytes_sent+=message.length();
+	}
+
+	/* Say something to everyone who could hear it.
+	 *
+	 * Range-limited because a shared world is not one room. It also keeps
+	 * bandwidth proportional to what a player can actually perceive, which is
+	 * the same reason interest management exists in bigger games.
+	 */
+	private void broadcast(const string&in message, uint8 channel,
+	                       double from_x = 0.0, double from_y = 0.0,
+	                       double range = 0.0, uint64 except = 0) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ p = players[i];
+			if (!p.playing or p.peer_id == except) continue;
+			if (range > 0.0 and !p.within(from_x, from_y, range)) continue;
+			send_to(p.peer_id, message, channel);
+		}
+	}
+
+	/* One iteration. Drains every queued event rather than one per call --
+	 * handling a single event per frame lets bursts pile up and arrive late.
+	 */
+	void poll() {
+		if (!running) return;
+		uint ticks = clock.advance();
+		while (true) {
+			const network_event@ e = net.request(0);
+			if (e.type == event_none) break;
+			if (e.type == event_connect) on_connect(e.peer_id);
+			else if (e.type == event_disconnect or e.type == event_disconnect_timeout)
+				on_disconnect(e.peer_id);
+			else if (e.type == event_receive) { net_bytes_received+=e.message.length();on_message(e.peer_id,e.message); }
+		}
+		if (ticks > 0) {
+			advance_ball_balance();
+			advance_flights(ticks);advance_props(ticks);
+			step_walkers();
+			step_physics(ticks);
+			if(feature_on("bag"))step_underfoot(ticks);
+			// What left first moves first: the bicycle is already going when
+			// the rider lets go of it, so it keeps its head start.
+			step_rolling_things(ticks);
+			step_sliding(ticks);
+			step_heartbeats();
+			step_riders(ticks);
+			step_body();
+			if (feature_on("cooking")) step_cooking(ticks);
+			step_fires(ticks);
+			if(feature_on("survival"))step_survival(ticks);
+			step_tracking();
+			// Sweep peers that connected but never authenticated.
+			drop_silent_peers();
+			// Write every changed account to disk now, once per tick.
+			// Non-blocking: the action handler set a dirty flag and moved on;
+			// this is the single batch that honours it.
+			flush_dirty();
+			// People keep their routines whether or not anyone is watching --
+			// and the world is handed over with them, because a wall that
+			// stops a player has to stop somebody walking to work as well.
+			step_weather();
+			step_npc_life();
+			step_animals();
+			step_activities();
+			step_induction_escort();
+			step_npc_recovery();
+			step_animal_locators();
+		}
+	}
+
+	private void on_message(uint64 peer_id, const string&in raw) {
+		connected_player@ p = find_peer(peer_id);
+		if (@p == null) return;
+		json_object@ j = decode(raw);
+		if (@j == null) return;               // malformed: shrug, never crash
+		string action = action_of(j);
+
+		if (action == ACT_HELLO) { do_hello(p, j); return; }
+		if (action == ACT_EXISTS) { do_exists(p, j); return; }
+		if (action == ACT_REGISTER) { do_register(p, j); return; }
+		if (action == ACT_AUTH) { do_auth(p, j); return; }
+
+		// Everything past here needs a proven identity.
+		if (!p.playing) { deny(peer_id, "Not signed in."); return; }
+		if (!policy_allows(p,action,j)) { notify(p.peer_id,"That control is disabled in this world."); return; }
+		if (action==ACT_SPACE and use_work_supply(p))return;
+		if (patient_carry_blocks(p,action) or work_supply_blocks(p,action,j) or balance_blocks(p,action)) return;
+
+		if (action == ACT_MOVE) do_move(p, j);
+		else if (action == ACT_TURN) do_turn(p, j);
+		else if (action == ACT_JUMP) do_jump(p, j);
+		else if (action == ACT_CLIMB) do_climb(p, j);
+		else if(action==ACT_LOOK) {
+            if(field_bool(j,"describe"))notify(p.peer_id,"You are in "+w.describe(p.x,p.y,p.z)+". The floor is "+weather_surface(p.x,p.y,p.z)+".");
+            else send_state(p,"");
+        }
+		else if (action == ACT_CHAT) do_chat(p, j);
+		else if (action == ACT_CHANNEL) do_channel(p, j);
+		else if (action == ACT_GATHER) do_gather(p, j);
+		else if (action == ACT_INVENTORY) send_inventory(p);
+		else if (action == ACT_HAND) do_hand(p, j);
+		else if (action == ACT_PICKUP) do_pickup(p, j);
+		else if (action == ACT_THROW) do_throw(p, j);
+		else if (action == ACT_TAKEOUT) do_take_out(p, j);
+		else if (action == ACT_TIME) do_time(p);
+		else if (action == ACT_WEATHER_ASK) describe_weather(p);
+		else if (action == ACT_LANDMARK) do_landmark(p,j);
+		else if (action == ACT_SOCIAL) do_social(p,j);
+		else if(action==ACT_BALANCE_TAP)do_balance_tap(p,j);
+		else if(action==ACT_SERVER_STATS) {
+			json_object reply;reply.set("action",ACT_SERVER_STATS_REPLY);reply.set("uptime_seconds",double(clock.elapsed_micros/1000000));
+			reply.set("online",int(player_count));reply.set("sent_bytes",double(net_bytes_sent));reply.set("received_bytes",double(net_bytes_received));
+			send_to(p.peer_id,reply.stringify(),CH_CONTROL);
+		} else if(action==ACT_PING) {
+			int id=field_int(j,"id");if(id>0) { json_object pong;pong.set("action",ACT_PONG);pong.set("id",id);send_to(p.peer_id,pong.stringify(),CH_CONTROL); }
+		}
+		else if (action == ACT_TALK) do_talk(p, j);
+		else if (action == ACT_TRADE) do_trade(p);
+		else if (action == ACT_BUY) do_buy(p, j);
+		else if (action == ACT_SELL) do_sell(p, j);
+		else if (action == ACT_HEALTH) do_health(p);
+		else if (action == ACT_SIT) do_sit(p);
+		else if (action == ACT_DRAG) do_drag(p);
+		else if (action == ACT_USE) do_use(p);
+		else if (action == ACT_PEEK) do_peek(p, j);
+		else if(action==ACT_SPIRE_FORWARD)do_forward_spire(p);
+		else if (action == ACT_SPIRE) do_look(p, j);
+		else if (action == ACT_MENU_ASK) do_menu_ask(p, j);
+		else if (action == ACT_MENU_PICK) do_menu_pick(p, j);
+		else if (action == ACT_GIVE) do_give(p, j);
+		else if (action == ACT_BARTER) do_barter(p, j);
+		else if (action == ACT_TRACK) do_track(p, j);
+		else if (action == ACT_ANIMAL) do_animal(p,j);
+		else if (action == ACT_PET and field_string(j,"op")=="menu") open_pet_menu(p);
+		else if (action == ACT_INTERACT) do_interact(p);
+		else if (action == ACT_SPACE) do_space(p, j);
+		else if (action == ACT_NEARBY) do_nearby(p);
+		else if (action == ACT_BUILD) do_build(p, j);
+		else if (action == ACT_CONTENT) do_content(p,j);
+		else if (action == ACT_TICKET) do_ticket(p,j);
+		else if (action == ACT_ACTIVITY) do_activity(p,j);
+		else if (action == ACT_WORKSHOP) workshop_wire(p,j);
+		else if (action == ACT_WORK_JOURNAL) open_work_journal(p);
+		else if (action == ACT_UNBUILD) do_unbuild(p, j);
+		else if (action == ACT_DROP) do_drop(p, j);
+		else if (action == ACT_DESCRIBE) do_describe(p, j);
+		else if (action == ACT_JOB) do_job(p);
+		else if (action == ACT_MOUNT) do_mount(p, j);
+		else if (action == ACT_DISMOUNT) do_dismount(p);
+		else if (action == ACT_RIDE) do_ride(p, j);
+		else if (action == ACT_THIRST) do_thirst(p);
+		else if (action == ACT_HUNGER) do_hunger(p);
+		else if (action == ACT_DIRTY) do_dirtiness(p);
+		else if (action == ACT_BYE) net.disconnect_peer(peer_id);
+	}
+
+	/* Send a notice, optionally with a sound for the client to play.
+	 *
+	 * The sound is a logical name, not a path -- the client resolves it, so the
+	 * server never needs to know what files exist.
+	 */
+	/* Every notice carries the purse.
+	 *
+	 * Money changes server-side and the client had no way to hear about it, so
+	 * its copy went stale the moment anything was bought -- the notice said
+	 * "you have 14 left" while F-money still answered 20. Sending it with
+	 * every notice is a few bytes and removes a whole class of the two halves
+	 * disagreeing.
+	 */
+	/* THE RULE FOR SOUNDS A PLAYER MAKES
+	 *
+	 * Whoever made the sound hears it as themselves -- not positioned, as
+	 * the reference plays its own steps, landings and standing up. Everyone
+	 * else in earshot hears it in 3D, from where it happened. So every such
+	 * sound leaves the server twice: a sound-only notice to its maker, and a
+	 * "heard" event to the others, which the client positions.
+	 */
+	/* Something audible happened at a point.
+	 *
+	 * Sent one listener at a time rather than broadcast, because how buried it
+	 * is depends on who is listening: the same crash is clear to the person in
+	 * the room and muffled to the one behind the wall. That is a fact about
+	 * the pair, so it cannot be computed once and fanned out.
+	 */
+	void heard_at(connected_player@ p, const string&in sound, double x, double y, double z, bool include_actor = false, int range = int(HEARING_RANGE)) {
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ ear = players[i];
+			if (!ear.playing or (!include_actor and ear.peer_id == p.peer_id)) continue;
+			if (!ear.within(x, y, range)) continue;
+			json_object h;
+			h.set("action", ACT_HEARD);
+			h.set("sound", sound);
+			h.set("x", x); h.set("y", y); h.set("z", z);
+			h.set("blocked", w.blockage_between(ear.x, ear.y, ear.z, x, y, z));
+			send_to(ear.peer_id, h.stringify(), CH_EVENT);
+		}
+	}
+	void heard_by_others(connected_player@ p, const string&in sound) {
+		heard_at(p, sound, p.x, p.y, p.z);
+	}
+	// Both halves of the rule at once: the maker hears it, so does everyone else.
+	void body_sound(connected_player@ p, const string&in sound) {
+		notify(p.peer_id, "", sound);
+		heard_by_others(p, sound);
+	}
+
+	/* The parts of the world a client is told about in bulk: the doors and
+	 * their states, the ambience boxes, and the music.
+	 *
+	 * One place rather than two, because it is sent from two -- on join, and
+	 * again to everybody when the builder adds one of them. Built twice, the
+	 * two would drift and a built ambience would arrive without the music.
+	 */
+	string world_packet() {
+		json_object wd;
+		wd.set("action", ACT_WORLD);
+		wd.set("doors", loader.doors.serialise_positions());
+		wd.set("states", loader.doors.serialise_states());
+		wd.set("ambiences", loader.serialise_ambiences());
+		wd.set("music", loader.serialise_default_music());
+		wd.set("music_zones", loader.serialise_music_zones());
+		return wd.stringify();
+	}
+
+	void notify(uint64 peer_id, const string&in text, const string&in sound = "") {
+		json_object n;
+		n.set("action", ACT_NOTICE);
+		n.set("text", text);
+		if (!sound.empty()) n.set("sound", sound);
+		connected_player@ p = find_peer(peer_id);
+		if (@p != null) {
+			n.set("money", p.money);
+			n.set("health", p.health);
+			n.set("leg", p.leg_broken);
+			n.set("ribs", p.rib_mend_at != 0);
+		}
+		send_to(peer_id, n.stringify(), CH_EVENT);
+	}
+
+	/* Tell everyone where everyone else is.
+	 *
+	 * 20Hz, not 60: snapshots are superseded constantly, so sending three times
+	 * as many buys nothing a client can hear. aidocks/05 section 4.
+	 */
+	void broadcast_snapshots() {
+		if (!running or clock.tick_count % 3 != 0) return;
+		for (uint i = 0; i < players.length(); i++) {
+			connected_player@ me = players[i];
+			if (!me.playing) continue;
+			/* One delimited string rather than nested JSON.
+			 *
+			 * "name,x,y,z,surface;..." Names are already restricted to
+			 * [a-z0-9_-] by account validation, so neither delimiter can occur
+			 * inside one and no escaping is needed. The surface travels too, so
+			 * a player walking on gravel is heard on gravel rather than on
+			 * whatever the listener happens to be standing on.
+			 */
+			string list;
+			for (uint k = 0; k < players.length(); k++) {
+				connected_player@ other = players[k];
+				if (!other.playing or other.peer_id == me.peer_id) continue;
+				if (!other.within(me.x, me.y, HEARING_RANGE)) continue;
+				if (!list.empty()) list += ";";
+				list += other.account.display_name + "," + other.x + "," + other.y
+					+ "," + other.z + "," + weather_surface(other.x, other.y, other.z)
+					+ "," + (other.riding ? "bike" : "-")
+					+ "," + other.beacon_pitch
+					// How much wall is between the two of them. Per listener,
+					// because it is a fact about the pair and not about either.
+					+ "," + w.blockage_between(me.x, me.y, me.z, other.x, other.y, other.z);
+			}
+			// NPCs go in the same list as players. To the ear there is no
+			// difference between somebody walking past and somebody walking
+			// past, and the client should not have to care either.
+			npc@[]@ people = npcs.within(me.x, me.y, HEARING_RANGE);
+			for (uint k = 0; k < people.length(); k++) {
+				if (!list.empty()) list += ";";
+				list += people[k].display_name + "," + people[k].x + ","
+					+ people[k].y + "," + people[k].z + "," + weather_surface(people[k].x, people[k].y, people[k].z)
+					+ ",-," + people[k].beacon_pitch
+					+ "," + w.blockage_between(me.x, me.y, me.z,
+						people[k].x, people[k].y, people[k].z);
+			}
+			json_object j;
+			j.set("action", ACT_PEERS);
+			j.set("list", list);
+			// Sent with every snapshot so F1 never has to ask and wait.
+			j.set("online", int(player_count));
+			send_to(me.peer_id, j.stringify(), CH_SNAPSHOT);
+		}
+	}
+
+	/* Move a player, for tests.
+	 *
+	 * Walking somewhere is not what a cooking test is testing. Only reachable
+	 * from code that holds the server object, so a client cannot send it.
+	 */
+	void teleport(const string&in display_name, int x, int y, double facing = -1.0,
+	              int z = -1) {
+		connected_player@ p = find_name(display_name.lower());
+		if (@p == null) return;
+		p.x = x; p.y = y;
+		if (facing >= 0.0) p.facing = facing;
+		// A step asked for where they used to be is not a step from here.
+		cancel_pending_step(p);finish_balance(p,"canceled");p.prop_recover_until=0;p.rode.reset();p.rode_course=-1;
+		/* A height above whatever is underneath is a drop: the physics takes
+		 * it from here. Above *whatever is underneath*, because putting
+		 * somebody on the upstairs landing is not dropping them three metres.
+		 */
+		if (z >= 0) {
+			p.z=z;p.vz=0.0;p.jump_speed=0.0;p.airborne=false;p.fell.reset();p.flew.reset();
+			if (z > w.floor_under(x, y, z)) { p.airborne = true; send_flag(p, "falling"); }
+		}
+		send_state(p, "");
+	}
+
+	/* Where the server thinks somebody is, for tests.
+	 *
+	 * Asserting on the client's copy confuses two different failures: a step
+	 * that was refused, and a step that happened and whose state packet went
+	 * astray. Snapshots are unreliable by design, so the difference is real
+	 * and a test that cannot tell them apart reports the wrong bug.
+	 */
+	// Whether somebody is off the ground, for tests. A fall and a step that
+	// was refused leave a body in the same place and mean different things.
+	bool is_airborne(const string&in display_name) {
+		connected_player@ p = find_name(display_name.lower());
+		return @p == null ? false : p.airborne;
+	}
+
+	// What is underfoot where somebody is standing, for tests.
+	string surface_beneath(const string&in display_name) {
+		connected_player@ p = find_name(display_name.lower());
+		return @p == null ? "" : w.surface_at(p.x, p.y, p.z);
+	}
+
+	// How high somebody is standing, for tests. -1 for nobody by that name,
+	// which no real height ever is.
+	int height_of(const string&in display_name) {
+		connected_player@ p = find_name(display_name.lower());
+		return @p == null ? -1 : p.z;
+	}
+
+	bool where_is(const string&in display_name, double&out x, double&out y,
+	              double&out facing) {
+		x = 0.0; y = 0.0; facing = 0.0;
+		connected_player@ p = find_name(display_name.lower());
+		if (@p == null) return false;
+		x = p.x; y = p.y; facing = p.facing;
+		return true;
+	}
+
+	/* Lay a thing where the player standing there can actually reach it, and
+	 * hand back its id. For tests.
+	 *
+	 * The tile one step ahead, in the direction they face, because that is now
+	 * the only place a thing can be taken from. Every test that wanted a thing
+	 * in reach used to drop one on the player's own feet, which was reachable
+	 * under the old radius and is not under the new rule -- so this exists so
+	 * that the formula for "in reach" lives in one place and a test cannot
+	 * quietly disagree with the server about it.
+	 */
+	uint64 drop_in_front(const string&in display_name, const string&in kind) {
+		connected_player@ p = find_name(display_name.lower());
+		if (@p == null) return 0;
+		double rad = to_radians(p.facing);
+		return items.drop(kind, p.x + sin(rad) * STEP_LENGTH,
+			p.y + cos(rad) * STEP_LENGTH, p.z, clock.tick_count);
+	}
+
+	/* Put something in a player's bag, for tests.
+	 *
+	 * Walking to a mud patch and gathering twice is not what a crafting test
+	 * is testing. Only reachable from code holding the server object, so a
+	 * client cannot send it.
+	 */
+	void give(const string&in display_name, const string&in kind, int how_many = 1) {
+		connected_player@ p = find_name(display_name.lower());
+		if (@p == null) return;
+		p.carrying.add(kind.lower(), how_many);
+	}
+
+	/* Stop the world.
+	 *
+	 * Accounts are written first, because destroying the socket disconnects
+	 * every peer at the ENet level without ever handing us a disconnect event
+	 * -- so nothing else would save them.
+	 */
+	void shutdown() {
+		for(uint i=0;i<players.length();i++)if(players[i].playing)release_npc_patient(players[i],true);
+		persist_all();
+		save_offline_pets();
+		flush_weather_clock();
+		running = false;
+		net.destroy(true);
+	}
+}

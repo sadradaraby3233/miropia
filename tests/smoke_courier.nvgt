@@ -1,0 +1,82 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37563;
+const string KEY="courier-fixture-key",PASS="Fixture7!x",A="courieralpha",B="courierbeta";
+game_server srv,cold;
+session a,b,returned;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=25) { for(uint i=0;i<n;i++){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(4);} }
+void cold_pump(uint n) { for(uint i=0;i<n;i++){cold.poll();cold.broadcast_snapshots();returned.poll();wait(4);} }
+bool said(session@ s,const string&in needle) {
+    for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;
+    return false;
+}
+void clean() {
+    string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);}
+}
+json_object@ profile(game_server@ server,const string&in name) {
+    stored_account r;return server.accounts.load(name,r) and !r.work_data.empty()?parse_json(string_base64_decode(r.work_data)):null;
+}
+int purse(game_server@ server,const string&in name) { stored_account r;return server.accounts.load(name,r)?r.money:-1; }
+string action(session@ s,const string&in prefix) {
+    string[]@ lines=s.menu_items.split("\n");
+    for(uint i=0;i<lines.length();i++){int split=lines[i].find("|");if(split>=0 and lines[i].substr(split+1).starts_with(prefix))return lines[i].substr(split+1);}
+    return "";
+}
+void pick(session@ s,const string&in op) { s.pick_menu(s.menu_name,op);pump(); }
+void browse(session@ s) { s.work_journal();pump();pick(s,"courier"); }
+void start(session@ s,const string&in id) { browse(s);pick(s,"offer:"+id);pick(s,action(s,"accept:")); }
+void main() {
+    clean();
+    check("starts on the stock Eastgate map",srv.start(PORT,KEY,true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    check("two independent people joined",a.in_world and b.in_world);
+    browse(@a);
+    check("all five public courier routes are on the board",a.menu_name=="work:courier" and !action(@a,"offer:library_returns").empty() and !action(@a,"offer:clinic_supplies").empty() and !action(@a,"offer:civic_mail").empty() and !action(@a,"offer:eastgate_round").empty() and !action(@a,"offer:ward_loop").empty());
+    pick(@a,"offer:library_returns");
+    check("remote route does not offer start",action(@a,"accept:").empty());
+    pick(@a,"start_guide:library_returns");
+    check("directions narrate the exact market approach",said(@a,"Dispatch is straight inside"));
+    pick(@a,"accept:library_returns:0");
+    check("remote acceptance is refused by the server",said(@a,"Get beside") and profile(@srv,A) is null);
+    srv.teleport(A,95,59,90,0);pump();browse(@a);pick(@a,"offer:civic_mail");
+    check("prior completions gate civic mail even at dispatch",action(@a,"accept:").empty());
+    pick(@a,"accept:civic_mail:0");check("server checks that experience requirement",said(@a,"Complete 1 courier run") and profile(@srv,A) is null);
+    srv.teleport(A,101,5,90,0);srv.teleport(B,101,5,90,0);pump();start(@a,"library_returns");start(@b,"clinic_supplies");
+    check("separate routes save independently and package weight is not a physical item",field_string(profile(@srv,A),"active")=="library_returns" and field_string(profile(@srv,B),"active")=="clinic_supplies" and abs(a.hands_kg-2.1)<0.001 and abs(b.hands_kg-3.4)<0.001 and a.left_hand.empty() and a.right_hand.empty());
+    a.work_journal();pump();pick(@a,"step:library_returns:1");
+    check("remote delivery cannot clear virtual cargo",field_int(profile(@srv,A),"step")==0 and abs(a.hands_kg-2.1)<0.001);
+    srv.teleport(A,126,4,90,0);pump();pick(@a,"finish:library_returns:1");
+    check("sign-off cannot skip the handoff at the same tile",purse(@srv,A)==20 and field_int(profile(@srv,A),"step")==0);
+    a.work_journal();pump();string step=action(@a,"step:");pick(@a,step);
+    check("handoff records the receipt and releases only that cargo, no pay yet",field_int(profile(@srv,A),"step")==1 and a.hands_kg<0.001 and abs(b.hands_kg-3.4)<0.001 and purse(@srv,A)==20 and said(@a,"record the receipt"));
+    pick(@a,step);check("old journal action does not replay",said(@a,"Your journal changed") and field_int(profile(@srv,A),"step")==1);
+    a.work_journal();pump();string finish=action(@a,"finish:");
+    string temp="../server/players/"+A+".plinfo.tmp";bool blocked=directory_create(temp);pick(@a,finish);
+    check("failed payout save keeps journal and balance unchanged",blocked and said(@a,"Nothing changed") and field_int(profile(@srv,A),"step")==1 and purse(@srv,A)==20);
+    if(blocked)directory_delete(temp);
+    pick(@a,finish);pick(@a,finish);
+    check("sign-off pays exact wages once and records one run",purse(@srv,A)==28 and a.money==28 and field_int(profile(@srv,A),"deliveries")==1 and field_int(profile(@srv,A),"earned")==8 and field_string(profile(@srv,A),"active").empty());
+    srv.teleport(A,95,59,90,0);pump();start(@a,"civic_mail");
+    check("civic mail unlocks with exact weight of both pending parcels",field_string(profile(@srv,A),"active")=="civic_mail" and abs(a.hands_kg-3.0)<0.001);
+    srv.teleport(A,126,4,90,0);pump();a.work_journal();pump();pick(@a,action(@a,"step:"));
+    check("multi-stop assignment sheds only the delivered parcel",field_int(profile(@srv,A),"step")==1 and abs(a.hands_kg-1.3)<0.001);
+    b.work_journal();pump();pick(@b,action(@b,"cancel:"));
+    check("abandonment clears cargo without paying or counting a run",purse(@srv,B)==20 and field_int(profile(@srv,B),"deliveries")==0 and field_string(profile(@srv,B),"active").empty() and b.hands_kg<0.001);
+    npc@ mara=srv.npcs.by_id("mara");mara.x=b.x;mara.y=b.y;mara.z=b.z;
+    b.work_journal();pump();pick(@b,"legacy");
+    check("the journal still opens Mara's original gathering work",said(@b,"Bring me 5 dirt"));
+    for(int i=0;i<5;i++)srv.give(B,"dirt");
+    b.work_journal();pump();pick(@b,"legacy");
+    check("legacy gathering pays into the same purse without joining the courier ledger",b.money==40 and field_int(profile(@srv,B),"deliveries")==0);
+    srv.shutdown();
+    check("cold server opens the same save",cold.start(PORT+1,KEY,true));cold.set_quiet();
+    returned.sign_in("127.0.0.1",PORT+1,A,PASS);
+    for(uint i=0;i<450 and !returned.in_world;i++)cold_pump(1);
+    returned.work_journal();cold_pump(28);
+    check("cold login has remaining cargo, saved wages and the exact second stop",returned.in_world and returned.money==28 and abs(returned.hands_kg-1.3)<0.001 and field_int(profile(@cold,A),"step")==1 and !action(@returned,"guide:civic_mail").empty());
+    cold.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

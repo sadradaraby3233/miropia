@@ -1,0 +1,247 @@
+// M5 and M6: people with routines, talking, and money that a client cannot invent.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37466;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+/* What somebody said. ACT_SPOKE lands in `notices` rather than in the chat
+ * buffer: a person talking to you is a thing that happened to you, not chatter
+ * to be filed away and scrolled back through.
+ */
+bool spoken(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+string last_spoken(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+// How many of a kind the bag reports.
+int carried(session@ a, const string&in kind) {
+	if (a.carrying.empty()) return 0;
+	string[]@ entries = a.carrying.split(";");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() >= 2 and f[0] == kind) return parse_int(f[1]);
+	}
+	return 0;
+}
+
+void main() {
+	tlog("== PEOPLE WITH ROUTINES ==");
+	npc_registry reg;
+	string[] problems;
+	uint n = load_npcs(@reg, "../server/npcs/", problems);
+	check("all authored people and animals loaded",n==find_files("../server/npcs/*.json").length() and @reg.by_id("baker_nilo")!=null and @reg.by_id("plaza_dog")!=null,""+n);
+	check("cleanly", problems.length() == 0, problems.length() > 0 ? problems[0] : "");
+	npc@ mara = reg.by_id("mara");
+	check("found by id", @mara != null);
+	check("has a route, not a spot", mara.schedule.length() >= 3,
+		"" + mara.schedule.length());
+	tlog("");
+
+	tlog("-- somewhere different at different hours --");
+	npc_stop@ morning = mara.stop_for_hour(9);
+	npc_stop@ evening = mara.stop_for_hour(19);
+	check("morning and evening differ",
+		morning.x != evening.x or morning.y != evening.y,
+		morning.x + "," + morning.y + " vs " + evening.x + "," + evening.y);
+	check("overnight falls back to the last stop of the day",
+		mara.stop_for_hour(3).x == 24, "" + mara.stop_for_hour(3).x);
+	tlog("");
+
+	tlog("-- and they actually walk there --");
+	mara.x = 24; mara.y = 24;
+	int start_x = mara.x;
+	for (uint i = 0; i < 400; i++) mara.advance(9, 60);
+	check("moved toward the morning stop", abs(mara.x - 6) <= 2,
+		mara.x + "," + mara.y);
+	/* Arriving is not standing still.
+	 *
+	 * This used to assert that advance() went quiet once the stop was reached.
+	 * It does not any more: somebody who has got where they are going drifts
+	 * about near it rather than freezing on the spot, which is what makes a
+	 * person sound like a person rather than a fixture. What still has to be
+	 * true is that the drifting stays near the post -- a wander that walked
+	 * off would be a schedule that did not mean anything.
+	 */
+	for (uint i = 0; i < 400; i++) mara.advance(9, 60);
+	check("stays near the stop once there",
+		abs(mara.x - 6) <= NPC_WANDER_RADIUS + NPC_ARRIVED
+		and abs(mara.y - 18) <= NPC_WANDER_RADIUS + NPC_ARRIVED,
+		mara.x + "," + mara.y);
+	tlog("");
+
+	tlog("-- more than one thing to say --");
+	check("a default line", !mara.line_for("default").empty());
+	check("a topic line", mara.line_for("work") != mara.line_for("default"));
+	check("unknown topics fall back", mara.line_for("weather") == mara.line_for("default"));
+	tlog("");
+
+	tlog("== MONEY ==");
+	string acct = "../server/players/trader.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "trader", "Hunter2!x", "t@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	check("starts with money", a.money > 0, "" + a.money);
+	int started_with = a.money;
+	tlog("");
+
+	tlog("-- nobody to trade with, out here --");
+	a.notices.resize(0);
+	a.ask_trade();
+	pump(@a);
+	check("told nobody is here", last_notice(@a).find("nobody") >= 0, last_notice(@a));
+	tlog("");
+
+	// Use an empty, directional Eastgate fixture, not the occupied spawn.
+	npc@ tomas=srv.npcs.by_id("tomas");
+	tomas.schedule.resize(0);tomas.walk_path.resize(0);tomas.x=122;tomas.y=20;tomas.z=0;
+	srv.teleport("trader",120,20,90,0);pump(@a,8);
+
+	tlog("-- talking --");
+	a.notices.resize(0);
+	a.talk("shop");
+	pump(@a);
+	check("he answers on topic", last_notice(@a).lower().find("bread") >= 0, last_notice(@a));
+	check("with his name attached", last_notice(@a).find("Tomas") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("-- what he deals in --");
+	a.ask_trade();
+	pump(@a);
+	check("an offer came back", !a.trader_name.empty(), a.trader_name);
+	check("he sells bread", a.trader_sells.find("bread") >= 0, a.trader_sells);
+	check("and buys stone", a.trader_buys.find("stone") >= 0, a.trader_buys);
+	tlog("");
+
+	tlog("-- buying --");
+	a.notices.resize(0);
+	a.buy("bread");
+	pump(@a);
+	check("bought it", last_notice(@a).find("You buy") >= 0, last_notice(@a));
+	check("it cost money", a.money < started_with, started_with + " -> " + a.money);
+	a.ask_inventory();
+	pump(@a);
+	check("and it is in the bag", a.carrying_text.find("bread") >= 0, a.carrying_text);
+	tlog("");
+
+	tlog("-- a client cannot invent money --");
+	a.notices.resize(0);
+	for (uint i = 0; i < 12; i++) { a.buy("sack"); pump(@a, 6); }
+	check("runs out rather than going negative", a.money >= 0, "" + a.money);
+	check("and is told why", last_notice(@a).find("you have") >= 0
+		or last_notice(@a).find("You buy") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("-- buying what he does not sell --");
+	a.notices.resize(0);
+	a.buy("bicycle");
+	pump(@a);
+	check("refused", last_notice(@a).find("does not sell") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("-- selling --");
+	int before_sale = a.money;
+	srv.drop_in_front("trader", "stone");
+	a.pick_up(0); pump(@a, 20);
+	a.use_hand(0, ""); pump(@a, 20);       // stow it so it is in the bag
+	a.notices.resize(0);
+	a.sell("stone");
+	pump(@a);
+	check("sold", last_notice(@a).find("You sell") >= 0, last_notice(@a));
+	check("and was paid", a.money > before_sale, before_sale + " -> " + a.money);
+	tlog("");
+
+	tlog("-- selling what you do not have --");
+	a.notices.resize(0);
+	a.sell("stone");
+	pump(@a);
+	check("refused", last_notice(@a).find("not carrying") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("-- money survives signing out --");
+	int final_money = a.money;
+	a.leave();
+	for (uint i = 0; i < 60; i++) { srv.poll(); wait(5); }
+	session again;
+	again.sign_in("127.0.0.1", PORT, "trader", "Hunter2!x");
+	for (uint i = 0; i < 300 and !again.in_world; i++) { srv.poll(); again.poll(); wait(5); }
+	check("came back with the same purse", again.money == final_money,
+		final_money + " -> " + again.money);
+	tlog("");
+
+	tlog("== ENTER IS THE MAIN INTERACTION KEY ==");
+	/* Enter on somebody opens what you can do with them, and the server builds
+	 * that list from their own file: no work in the menu for somebody with no
+	 * job, no trade for somebody who neither buys nor sells.
+	 */
+	again.menu_fresh = false; again.menu_items = "";
+	again.use_here(); pump(@again, 20);
+	check("enter on a person opens their menu", again.menu_fresh, "[" + again.menu_name + "]");
+	check("named for them", again.menu_intro.find("Tomas") >= 0, again.menu_intro);
+	// The person's id rides in the menu name, so a menu left open while they
+	// walk away cannot land on whoever is nearest by the time it closes.
+	check("and about them by name", again.menu_name == "person:tomas", again.menu_name);
+	check("talking is in it", again.menu_items.find("|talk") >= 0, again.menu_items);
+	check("so is trading, because he trades", again.menu_items.find("|trade") >= 0, again.menu_items);
+	check("and giving him something", again.menu_items.find("|give") >= 0, again.menu_items);
+	tlog("");
+
+	tlog("== GIVING SOMETHING AWAY ==");
+	srv.give("trader", "stone", 1);
+	again.ask_inventory(); pump(@again, 12);
+	int had = carried(@again, "stone");
+	again.notices.resize(0);
+	again.give_item("stone"); pump(@again, 20);
+	check("it leaves your bag", carried(@again, "stone") == had - 1,
+		had + " -> " + carried(@again, "stone"));
+	check("and they say something of their own", spoken(@again, "kind of you"), last_spoken(@again));
+	tlog("");
+
+	tlog("== OFFERING SOMETHING IN EXCHANGE ==");
+	/* Read out of what they already buy and sell rather than a barter table.
+	 * Tomas buys stone at 4, and the best thing he stocks that 4 covers is a
+	 * juice box at 4 -- so that is what comes back, with nobody having written
+	 * a stone-for-juice rule anywhere.
+	 */
+	srv.give("trader", "stone", 1);
+	again.ask_inventory(); pump(@again, 12);
+	again.notices.resize(0);
+	again.barter_item("stone"); pump(@again, 20);
+	check("the best thing the price covers comes back",
+		spoken(@again, "juice box"), last_spoken(@again));
+	again.ask_inventory(); pump(@again, 12);
+	check("and the swap actually happened", carried(@again, "juice_box") == 1
+		and carried(@again, "stone") == 0,
+		carried(@again, "juice_box") + " juice, " + carried(@again, "stone") + " stone");
+
+	// Something he does not buy at all is refused by name.
+	srv.give("trader", "mug", 1);
+	again.ask_inventory(); pump(@again, 12);
+	again.notices.resize(0);
+	again.barter_item("mug"); pump(@again, 20);
+	check("and something he does not want, he does not take",
+		spoken(@again, "do not need"), last_spoken(@again));
+	tlog("");
+
+	again.leave(); srv.shutdown();
+	if(file_exists(acct))file_delete(acct);
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

@@ -1,0 +1,61 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37571;
+const string KEY="escort-fixture-key",PASS="Fixture7!x",A="escortalpha",B="escortbeta";
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label);if(!ok)failures++; }
+void pump(uint n=22) { for(uint i=0;i<n;i++){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();wait(5);} }
+void ticks(uint64 n) { uint64 end=srv.tick+n;while(srv.tick<end)pump(1);pump(8); }
+bool said(session@ s,const string&in needle) { for(uint i=0;i<s.notices.length();i++)if(s.notices[i].find(needle)>=0)return true;return false; }
+bool saw_open(session@ s,const string&in door) { for(uint i=0;i<s.door_events.length();i++)if(s.door_events[i].starts_with(door+",open,"))return true;return false; }
+bool saw_guide(session@ s,npc@ guide) {
+    for(uint i=0;i<s.others.length();i++)if(s.others[i].name==guide.display_name and s.others[i].x==guide.x and s.others[i].y==guide.y)return true;
+    return false;
+}
+void clean() { string[] names={A,B};for(uint i=0;i<names.length();i++){string path="../server/players/"+names[i]+".plinfo";if(file_exists(path))file_delete(path);} }
+string action(session@ s,const string&in prefix) {
+    string[]@ lines=s.menu_items.split("\n");for(uint i=0;i<lines.length();i++){
+        int split=lines[i].find("|");if(split>=0 and lines[i].substr(split+1).starts_with(prefix))return lines[i].substr(split+1);
+    }
+    return "";
+}
+void pick(session@ s,const string&in op) { s.pick_menu(s.menu_name,op);pump(); }
+void start(session@ s) { s.work_journal();pump();pick(s,"care");pick(s,"offer:helper_training");pick(s,action(s,"accept:")); }
+void objective(session@ s,const string&in kind) { s.work_journal();pump();pick(s,action(s,kind)); }
+void main() {
+    clean();check("server loads the pinned hospital escort",srv.start(PORT,KEY,true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!a.in_world or !b.in_world);i++)pump(1);
+    npc@ n=srv.npcs.by_id("orderly_darya");
+    check("the original orderly waits at 127,37",@n!=null and n.x==127 and n.y==37);
+    if(@n==null){srv.shutdown();clean();tlog("1 FAILURES");tlog_close();return;}
+    srv.teleport(A,126,36,90,0);srv.teleport(B,126,36,90,0);pump();start(@a);start(@b);
+    objective(@a,"step:");objective(@b,"step:");
+    check("escort directions are private and second learner gets ordinary directions",said(@a,"Orderly Darya says, Follow my footsteps") and !said(@b,"Follow my footsteps") and said(@b,"Nurse Roya is waiting"));
+    srv.teleport(A,101,5,90,0);pump();int px=n.x,py=n.y;ticks(70);
+    check("walking guide waits when the learner is out of range",n.x==px and n.y==py);
+    srv.teleport(A,px,py,90,0);pump();
+    bool gradual=true;int changes=0;
+    for(uint i=0;i<100 and !said(@a,"This is the practice bay");i++) {
+        px=n.x;py=n.y;uint64 end=srv.tick+12;
+        while(srv.tick<end)pump(1);
+        if(n.x!=px or n.y!=py){changes++;if(abs(n.x-px)>1 or abs(n.y-py)>1)gradual=false;}
+        if(!n.within(a.x,a.y,3))srv.teleport(A,px,py,90,0);
+    }
+    pump();
+    check("orderly moves tile by tile through the shared hospital to the real bay",gradual and changes>36 and n.x==168 and n.y==47 and saw_guide(@a,n));
+    check("imaging doors open for both clients while only the learner hears arrival",saw_open(@a,"the imaging doors") and saw_open(@b,"the imaging doors") and said(@a,"This is the practice bay") and !said(@b,"This is the practice bay"));
+    check("walking to the bay neither pays nor automatically checks in with the nurse",a.money==20 and b.money==20);
+    objective(@a,"step:");
+    check("learner can now check in with Nurse Roya through J",said(@a,"training mannequin, not a patient"));
+    for(uint i=0;i<140 and (n.x!=127 or n.y!=37);i++)ticks(12);
+    check("after the arrival pause the orderly walks all the way home",n.x==127 and n.y==37);
+    objective(@b,"cancel:");srv.teleport(B,126,36,90,0);pump();start(@b);int old_len=int(b.notices.length());objective(@b,"step:");ticks(50);
+    check("a second escort can start once the guide has returned",int(b.notices.length())>old_len and said(@b,"Follow my footsteps") and n.x>127);
+    b.leave();pump();
+    for(uint i=0;i<55 and (n.x!=127 or n.y!=37);i++)ticks(12);
+    check("disconnect interrupts the second escort and returns the guide",n.x==127 and n.y==37);
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

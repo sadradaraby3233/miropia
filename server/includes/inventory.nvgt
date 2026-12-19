@@ -1,0 +1,85 @@
+/* inventory.nvgt - what a player is carrying.
+ *
+ * Server-side, because what you have is exactly the kind of thing a client
+ * would otherwise be free to invent. Stored on the account as
+ * "item,count;item,count" and sent to the client in the same shape.
+ *
+ * Counted rather than one entry per object: forty pieces of dirt is a number,
+ * not forty things to read out. Objects that are individually distinct come
+ * later, when there is something that makes two of them differ.
+ */
+
+class inventory {
+	private string[] names;
+	private int[] counts;
+
+	void clear() { names.resize(0); counts.resize(0); }
+
+	int count_of(const string&in item) const {
+		int i = names.find(item.lower());
+		return i < 0 ? 0 : counts[i];
+	}
+
+	void add(const string&in item, int how_many = 1) {
+		if (how_many <= 0) return;
+		string key = item.lower();
+		int i = names.find(key);
+		if (i < 0) { names.insert_last(key); counts.insert_last(how_many); return; }
+		counts[i] += how_many;
+	}
+
+	bool take(const string&in item, int how_many = 1) {
+		string key = item.lower();
+		int i = names.find(key);
+		if (i < 0 or counts[i] < how_many) return false;
+		counts[i] -= how_many;
+		if (counts[i] <= 0) { names.remove_at(i); counts.remove_at(i); }
+		return true;
+	}
+
+	uint get_kinds() const property { return names.length(); }
+	string[]@ names_list() const { string[] copy = names; return copy; }
+
+	int get_total() const property {
+		int n = 0;
+		for (uint i = 0; i < counts.length(); i++) n += counts[i];
+		return n;
+	}
+
+	string serialise() const {
+		string s;
+		for (uint i = 0; i < names.length(); i++) {
+			if (!s.empty()) s += ";";
+			s += names[i] + "," + counts[i];
+		}
+		return s;
+	}
+
+	void deserialise(const string&in blob) {
+		clear();
+		if (blob.empty()) return;
+		string[]@ entries = blob.split(";");
+		for (uint i = 0; i < entries.length(); i++) {
+			string[]@ f = entries[i].split(",");
+			if (f.length() < 2) continue;
+			int n = parse_int(f[1]);
+			if (n > 0) { names.insert_last(f[0]); counts.insert_last(n); }
+		}
+	}
+
+	/* Spoken form.
+	 *
+	 * The catalogue is passed in so names are said the way they are spoken
+	 * rather than the way they are stored -- without it this read "20
+	 * boiled_water", underscore and all, to a player who only ever hears it.
+	 */
+	string describe(item_catalogue@ cat = null) const {
+		if (names.length() == 0) return "You are carrying nothing.";
+		string s = "You are carrying ";
+		for (uint i = 0; i < names.length(); i++) {
+			if (i > 0) s += i == names.length() - 1 ? " and " : ", ";
+			s += counts[i] + " " + (@cat == null ? names[i] : cat.display_of(names[i]));
+		}
+		return s + ".";
+	}
+}

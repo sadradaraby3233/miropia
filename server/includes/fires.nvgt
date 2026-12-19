@@ -1,0 +1,179 @@
+/* fires.nvgt - a fire is a heat source with a life of its own.
+ *
+ * Lifted from Survive the Wild's fire system, which gets the shape right: a
+ * fire has fuel, the fuel runs down, at a fifth left it settles into
+ * something smaller, and when it is gone it goes out. Feeding it puts fuel
+ * back. What the ground is worth as fuel decides how long an unfed one lasts
+ * (world.nvgt's table), and a fire will not start on water.
+ *
+ * Two things are ours rather than the reference's:
+ *
+ *   - **Fuel is counted in ticks, not seconds.** Nothing in gameplay reads a
+ *     wall clock (aidocks/03 section 1). The table is written in seconds
+ *     because that is how a person thinks about a campfire; it is multiplied
+ *     up once, here, and never divided back down.
+ *   - **A lit fire is a real heat source.** While it burns, its area is in
+ *     the coordinate map with AREA_HEAT, so gs_cooking's `w.heat_at` finds it
+ *     exactly as it finds the stove. Light a fire, hold a pan over it, and
+ *     the egg cooks -- with no line anywhere joining fire to cooking. When it
+ *     goes out the area is unframed, which is the doors' mechanism.
+ *
+ * The client is never told how much fuel is left. It is told where each fire
+ * is and whether it is burning or dying, which is all it needs to make the
+ * sound; how long you have got is something you judge by ear, which is the
+ * point of it having two sounds at all.
+ */
+
+#include "world.nvgt"
+#include "../../shared/entity.nvgt"
+#include "../../shared/tick.nvgt"
+
+// Below this share of its biggest ever fuel, a fire is dying and sounds it.
+const double FIRE_LOW_SHARE = 0.2;
+
+// How close you have to be to feed one, or to be cooking over it.
+// How close you have to be to feed or use a fire, in units. Three, which is a
+// metre and a half, as it was.
+const int FIRE_REACH = 3;
+
+// How far the heat reaches, each way from the middle, in metres.
+/* How far the heat reaches from the fire, in units.
+ *
+ * Two, so the box is five tiles across with the fire in the middle. Written in
+ * whole units rather than converted from metres: 0.9 m truncated to a box that
+ * reached one tile on one side and none on the other, which is a fire you can
+ * cook over from the west and not from the east.
+ */
+const int FIRE_HEAT_RADIUS = 2;
+
+class world_fire : entity {
+	uint64 id = 0;
+	uint64 fuel = 0;        // ticks of burning left
+	uint64 most_fuel = 0;   // the most it has ever held, for the low mark
+	bool low = false;
+	// Its heat, in the coordinate map. Unframed when it goes out.
+	coordinate_map_area@ heat;
+
+	/* What it sounds like now. Deliberately a method rather than a virtual
+	 * property: `get_state() property` would create a property named `state`
+	 * that shadows any member of that name, and the error it produces points
+	 * nowhere near the cause.
+	 */
+	string stage() const { return low ? "low" : "burn"; }
+
+	bool at_the_low_mark() const {
+		return most_fuel > 0 and double(fuel) <= double(most_fuel) * FIRE_LOW_SHARE;
+	}
+
+	void feed(uint64 ticks) {
+		fuel += ticks;
+		if (fuel > most_fuel) most_fuel = fuel;
+	}
+}
+
+class fire_registry {
+	private world_fire@[] alight;
+	private uint64 next_id = 1;
+
+	uint get_count() const property { return alight.length(); }
+	void pause_heat(){
+		for(uint i=0;i<alight.length();i++)if(@alight[i].heat!=null){alight[i].heat.unframe();@alight[i].heat=null;}
+	}
+	void restore_world_heat(world@ w) {
+		for (uint i=0;i<alight.length();i++) {
+			world_fire@ f=alight[i];
+			@f.heat=w.add_heat_ref("a fire",f.x-FIRE_HEAT_RADIUS,f.x+FIRE_HEAT_RADIUS,
+				f.y-FIRE_HEAT_RADIUS,f.y+FIRE_HEAT_RADIUS,f.z,f.z+FIRE_HEAT_RADIUS);
+		}
+	}
+
+	/* Light one. Returns null when this ground will not take a fire.
+	 *
+	 * `seconds` is what the ground is worth; a fire is lit with that much fuel
+	 * and grows only by being fed.
+	 */
+	world_fire@ light(world@ w, int x, int y, int z, double seconds) {
+		if (seconds <= 0.0) return null;
+		world_fire@ f = world_fire();
+		f.id = next_id++;
+		f.kind = "fire";
+		f.display_name = "a fire";
+		f.x = x; f.y = y; f.z = z;
+		f.feed(uint64(seconds * double(TICK_RATE)));
+		@f.heat = w.add_heat_ref("a fire",
+			x - FIRE_HEAT_RADIUS, x + FIRE_HEAT_RADIUS,
+			y - FIRE_HEAT_RADIUS, y + FIRE_HEAT_RADIUS,
+			z, z + FIRE_HEAT_RADIUS);
+		alight.insert_last(@f);
+		return f;
+	}
+
+	// The nearest fire you could reach, or null. Nearest rather than first
+	// found, so feeding one of two fires feeds the one you are standing at.
+	world_fire@ within_reach(int x, int y, int z) {
+		world_fire@ best = null;
+		int best_d = FIRE_REACH * FIRE_REACH;
+		for (uint i = 0; i < alight.length(); i++) {
+			world_fire@ f = alight[i];
+			int dx = f.x - x, dy = f.y - y, dz = f.z - z;
+			int d = dx * dx + dy * dy + dz * dz;
+			if (d <= best_d) { best_d = d; @best = @f; }
+		}
+		return best;
+	}
+
+	/* Burn down by `ticks`, and hand back the fires that went out so the
+	 * caller can make the sound and tell everybody.
+	 *
+	 * `changed` comes back true when anything a client can hear is different:
+	 * a fire settled, recovered, was lit or died. The whole list is only
+	 * broadcast when that happens, so a camp burning quietly costs nothing.
+	 */
+	world_fire@[]@ step(uint ticks, bool&out changed) {
+		world_fire@[] went_out;
+		changed = false;
+		for (int i = int(alight.length()) - 1; i >= 0; i--) {
+			world_fire@ f = alight[i];
+			f.fuel = f.fuel > uint64(ticks) ? f.fuel - uint64(ticks) : 0;
+			if (f.fuel == 0) {
+				if (@f.heat != null) f.heat.unframe();
+				went_out.insert_last(@f);
+				alight.remove_at(uint(i));
+				changed = true;
+				continue;
+			}
+			bool now_low = f.at_the_low_mark();
+			if (now_low == f.low) continue;
+			f.low = now_low;
+			changed = true;
+		}
+		return went_out;
+	}
+
+	// "id,x,y,z,state;..." -- everything alight, for the client's loops.
+	string serialise() const {
+		string s;
+		for (uint i = 0; i < alight.length(); i++) {
+			world_fire@ f = alight[i];
+			if (!s.empty()) s += ";";
+			s += f.id + "," + f.x + "," + f.y + "," + f.z + "," + f.stage();
+		}
+		return s;
+	}
+
+	/* The same, with how buried each one is from where this listener stands.
+	 * A fire on the other side of a wall is a muffled fire, and only the
+	 * listener's position can say which those are.
+	 */
+	string serialise_for(world@ w, int ex, int ey, int ez, int range) const {
+		string s;
+		for (uint i = 0; i < alight.length(); i++) {
+			world_fire@ f = alight[i];
+			if(!f.within(ex,ey,range))continue;
+			double blockage=w.blockage_between(ex,ey,ez,f.x,f.y,f.z);
+			if (!s.empty()) s += ";";
+			s += f.id+","+f.x+","+f.y+","+f.z+","+f.stage()+","+format_float(blockage,"",0,2);
+		}
+		return s;
+	}
+}

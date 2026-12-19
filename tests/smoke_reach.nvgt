@@ -1,0 +1,455 @@
+/* Things have a size and a place, and reaching for one is directional.
+ *
+ * Four claims, all of which used to be false:
+ *
+ *   a doorway is a place you can be, and it says which rooms it joins
+ *   the bathroom can be walked into and crossed
+ *   a thing is taken from the tile one step ahead, and from nowhere else
+ *   a thing big enough to walk into is walked into, and a small one is
+ *   walked over -- and some small ones do not survive that
+ */
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+
+game_server srv;
+const uint16 PORT = 37541;
+
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+void pump_ticks(session@ a, uint64 n) {
+	uint64 until = srv.tick + n;
+	while (srv.tick < until) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+	pump(a, 3);
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+bool any_notice(session@ s, const string&in needle) {
+	for (uint i = 0; i < s.notices.length(); i++)
+		if (s.notices[i].lower().find(needle.lower()) >= 0) return true;
+	return false;
+}
+
+// Stand somewhere facing a heading, and let the state come back.
+void stand(session@ a, int x, int y, double facing) {
+	srv.teleport("reacher", x, y, facing);
+	pump(a, 8);
+}
+
+/* Take one step in the direction faced, the way a held key does.
+ *
+ * Move intents travel on the unreliable channel on purpose: a lost one is
+ * superseded by the next, and the real client sends one every iteration for as
+ * long as the key is down. A test that sends exactly one and then asserts is
+ * demanding a guarantee the protocol does not make -- and it duly lost one
+ * intent in ten here, which read as a step that had been blocked by something
+ * nobody could find.
+ *
+ * So this asks the way a player does, and stops the moment the server has
+ * moved the body. A step that is genuinely refused simply spends the budget,
+ * which is what the bump assertions want.
+ */
+void step(session@ a) {
+	double sx, sy, sf;
+	srv.where_is("reacher", sx, sy, sf);
+	double from_x = sx, from_y = sy;
+	uint64 until = srv.tick + 45;
+	while (srv.tick < until) {
+		a.move(1.0, 0.0, false);
+		srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5);
+		srv.where_is("reacher", sx, sy, sf);
+		if (sx != from_x or sy != from_y) break;
+	}
+	pump(a, 6);
+}
+
+/* Problems the shipped map reported about being walked, if any.
+ *
+ * Kept apart from parse errors: a statement that will not parse and a room
+ * nobody fits in are different failures with different fixes.
+ */
+map_load_result shipped;
+uint ml_problems_about_walking() {
+	uint n = 0;
+	for (uint i = 0; i < shipped.problems.length(); i++)
+		if (shipped.problems[i].find("nowhere to stand") >= 0
+			or shipped.problems[i].find("no room to walk") >= 0
+			or shipped.problems[i].find("nobody can walk through") >= 0) n++;
+	return n;
+}
+
+/* How long four steps take, in ticks.
+ *
+ * Measured rather than calculated, because what is being tested is that the
+ * server grants steps at the slower pace -- not that a formula returns a bigger
+ * number, which the checks above already cover.
+ */
+uint64 ticks_for_four_steps(session@ a) {
+	uint64 began = srv.tick;
+	for (uint i = 0; i < 4; i++) step(@a);
+	return srv.tick - began;
+}
+
+void main() {
+	string acct = "../server/players/reacher.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	check("server starts", srv.start(PORT, "testkey0123456789testkey0123456789", true));
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "reacher", "Hunter2!x", "r@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 400 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== A DOORWAY IS SOMEWHERE YOU CAN BE ==");
+	// The front door stands at x 1.5..3, y 4..4.4, between the bedroom and
+	// the world. Nobody wrote a doorway statement for it; it was generated.
+	world w;
+	map_loader ml;
+	ml.init(@w);
+	shipped = ml.load("../server/map/starting.map");
+	// Clear of the bed and the wardrobe: within a metre of either, naming the
+	// furniture is the right answer and the whole point of REACH.
+	check("the bedroom is the bedroom", w.describe(8, 4, 0) == "your bedroom",
+		w.describe(8, 4, 0));
+	check("the front doorway names the room it belongs to",
+		w.describe(4, 12, 0) == "the doorway of your bedroom",
+		w.describe(4, 12, 0));
+	// The bathroom door has a named room on both sides, so it says both.
+	check("an inside doorway names both rooms",
+		w.describe(12, 5, 0) == "the doorway between your bedroom and your bathroom",
+		w.describe(12, 5, 0));
+	check("and the bathroom is still the bathroom",
+		w.describe(15, 5, 0) == "your bathroom", w.describe(15, 5, 0));
+	/* The doorway must not become the answer to what the floor is made of.
+	 * It is not a zone for exactly this reason: footsteps in a doorway are
+	 * the room's, because a door is not a surface.
+	 */
+	check("a doorway is not a surface", w.surface_at(4, 12, 0) == "carpet",
+		w.surface_at(4, 12, 0));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== A ROOM NOBODY FITS IN IS REPORTED AT LOAD ==");
+	/* The failure this catches has no sound of its own. A room whose walls are
+	 * closer together than a stride reads perfectly well in the file, and what
+	 * the player gets is a wall the moment they come through the door with
+	 * nothing anywhere saying why. The author is the one who can fix it and
+	 * the loader is the only thing that can notice.
+	 */
+	{
+		file bad;
+		bad.open("_narrow.map", "wb");
+		string nl = ascii_to_character(10);
+		bad.write("name nowhere" + nl);
+		bad.write("surface concrete" + nl);
+		bad.write("bounds 20 20 10" + nl);
+		bad.write("spawn 1 1" + nl);
+		// Half a metre of clear floor between the walls: a body fits and
+		// cannot take a step across it.
+		bad.write("zone 0 1.1 0 4 0 3 carpet the cupboard" + nl);
+		bad.write("wall -0.4 0 -0.4 4.4 0 3 standard the west side" + nl);
+		bad.write("wall 1.1 1.5 -0.4 4.4 0 3 standard the east side" + nl);
+		// And a doorway too narrow to get through even when it is open.
+		bad.write("wall -0.4 2.4 4 4.4 0 3 standard the north side" + nl);
+		bad.write("wall 2.6 4 4 4.4 0 3 standard the north side again" + nl);
+		bad.write("door 2.4 2.6 4 4.4 0 3 door1 the pinched door" + nl);
+		bad.close();
+
+		world narrow;
+		map_loader nml;
+		nml.init(@narrow);
+		map_load_result nr = nml.load("_narrow.map");
+		string said;
+		for (uint i = 0; i < nr.problems.length(); i++) said += nr.problems[i] + " | ";
+		check("a room too narrow to walk in is named", said.find("the cupboard") >= 0, said);
+		check("and so is a door too narrow to pass", said.find("the pinched door") >= 0, said);
+		file_delete("_narrow.map");
+	}
+	// And the real map has neither problem, which is the assertion that
+	// matters: the check is only worth having if it stays quiet when it should.
+	check("the shipped map reports no such trouble", ml_problems_about_walking() == 0,
+		"" + ml_problems_about_walking());
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== A DOOR IS AS WIDE TO WALK THROUGH AS IT IS TO DESCRIBE ==");
+	/* The bedroom door runs x 3 to 5 -- three tiles of opening. All three have
+	 * to work.
+	 *
+	 * THIS IS THE TEST THAT USED TO FAIL, AND WHY IT CANNOT NOW
+	 * ---------------------------------------------------------
+	 * A body used to be a circle of radius 0.3 m needing clearance on both
+	 * sides, and applying that at a threshold quietly took a body's width out
+	 * of the hole: a door three strides wide left one stride you could
+	 * actually use. The fix was not to special-case doorways -- it was to stop
+	 * bodies having a width at all. A body is one tile, so the tiles a door
+	 * opens are exactly the tiles you can walk through, and the count below
+	 * cannot come out at anything but three without the map itself changing.
+	 */
+	{
+		world lanes_w;
+		map_loader lanes_ml;
+		lanes_ml.init(@lanes_w);
+		lanes_ml.load("../server/map/starting.map");
+		for (uint i = 0; i < lanes_ml.doors.all.length(); i++) {
+			lanes_ml.doors.all[i].is_open = true;
+			lanes_ml.doors.all[i].apply();
+		}
+		uint open_lanes = 0;
+		string which;
+		for (int x = 2; x <= 6; x++) {
+			bool clear = true;
+			for (int y = 10; y <= 14; y++)
+				if (!lanes_w.passable(x, y, 0)) clear = false;
+			if (!clear) continue;
+			open_lanes++;
+			which += " " + x;
+		}
+		check("all three lanes of the doorway are walkable", open_lanes == 3,
+			open_lanes + " lanes:" + which);
+
+		// Shut, it is a wall again -- and a thin slab must not be strided over.
+		for (uint i = 0; i < lanes_ml.doors.all.length(); i++) {
+			lanes_ml.doors.all[i].is_open = false;
+			lanes_ml.doors.all[i].apply();
+		}
+		bool got_through = false;
+		for (int x = 0; x <= 10; x++) {
+			for (int y = 6; y <= 11; y++) {
+				// Only from somewhere a body could actually be standing.
+				if (!lanes_w.passable(x, y, 0)) continue;
+				for (int h = 0; h < 8; h++) {
+					int course = h * 45;
+					move_result m = lanes_w.try_move(x, y, 0,
+						heading_dx(course), heading_dy(course));
+					if (!m.blocked and y < 12 and m.y > 12) got_through = true;
+				}
+			}
+		}
+		check("and a shut one cannot be strided over", !got_through);
+	}
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== THE BATHROOM CAN BE WALKED INTO AND CROSSED ==");
+	// Out of the bedroom, through the connecting door, and across the floor.
+	stand(@a, 11, 5, 90.0);              // facing east at the bathroom door
+	a.use_here(); pump(@a, 20);          // it starts closed
+	check("the bathroom door opens", a.door_events.length() > 0 or a.place.find("doorway") >= 0,
+		a.place);
+	int before = a.x;
+	step(@a);
+	check("and you can step into the doorway", a.x > before, before + " -> " + a.x);
+	check("which is announced as the threshold",
+		a.place == "the doorway between your bedroom and your bathroom", a.place);
+	int crossed = a.x;
+	// Two strides in. A third puts the east wall within reach, and being named
+	// after the wall is right when you are beside it.
+	for (uint i = 0; i < 2; i++) step(@a);
+	check("and walk on into the bathroom", a.place == "your bathroom",
+		a.place + " on " + a.surface);
+	check("without being stopped at the wall", a.x > crossed + 1,
+		crossed + " -> " + a.x);
+	/* linoleum, not "tile": the map used to name a surface that had no sounds
+	 * behind it at all, so every step in the bathroom was silent.
+	 */
+	check("the floor is not the carpet next door", a.surface == "linoleum", a.surface);
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== A THING IS TAKEN FROM THE TILE IN FRONT ==");
+	// A mug two steps north of an empty patch of concrete, well away from
+	// the house and everything the map lays out.
+	srv.teleport("reacher", 50, 50, 0.0);
+	pump(@a, 8);
+	srv.items.drop("mug", 50, 52, 0, 1);         // two tiles north
+	pump(@a, 8);
+
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("two steps away is out of reach", a.carrying.find("mug") < 0,
+		a.carrying + " / " + last_notice(@a));
+
+	// One step away, but facing the other way.
+	stand(@a, 50, 51, 180.0);
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("one step away but facing away is out of reach", a.carrying.find("mug") < 0,
+		a.carrying + " / " + last_notice(@a));
+
+	// Standing on it is not reaching for it either.
+	stand(@a, 50, 52, 0.0);
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("standing on it is out of reach", a.carrying.find("mug") < 0,
+		a.carrying + " / " + last_notice(@a));
+
+	// One step away, facing it: this is the only arrangement that works.
+	stand(@a, 50, 51, 0.0);
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("one step ahead and faced is picked up", a.carrying.find("mug") >= 0,
+		a.carrying + " / " + last_notice(@a));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== BIG THINGS ARE WALKED INTO, SMALL ONES WALKED OVER ==");
+	check("a bicycle is solid because of how big it is", srv.items.kind_of("bike").solid,
+		srv.items.kind_of("bike").across + " across, "
+		+ srv.items.kind_of("bike").height + " tall");
+	check("a match is not", !srv.items.kind_of("match").solid,
+		"" + srv.items.kind_of("match").height);
+
+	// A bicycle two steps north. Walking at it stops a step short of it.
+	srv.items.drop("bike", 25.0, 27.5, 0.0, 1);
+	stand(@a, 25.0, 25.0, 0.0);
+	a.notices.resize(0);
+	for (uint i = 0; i < 4; i++) step(@a);
+	check("you are stopped by it", a.blocked_this_tick or a.y < 26.7, "y=" + a.y);
+	check("and it is the bicycle that stopped you", a.blocker_material == "metal",
+		a.blocker_material + " at y=" + a.y);
+
+	// A match on the ground is walked straight over.
+	srv.items.drop("match", 25.0, 20.0, 0.0, 1);
+	stand(@a, 25.0, 19.0, 0.0);
+	step(@a);
+	step(@a);
+	double mx, my, mf;
+	srv.where_is("reacher", mx, my, mf);
+	check("a match on the ground does not stop you", my > 20.0, "y=" + my);
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== AND SOME OF THEM DO NOT SURVIVE IT ==");
+	/* Walking over one is not standing on one. A stride takes the foot off
+	 * it well inside the time it takes to break, and the count starts again
+	 * rather than carrying on.
+	 */
+	world_item@ crossed_match = srv.items.nearest_within(25.0, 20.0, 0.0, 0.3);
+	check("the match walked over is still a match",
+		@crossed_match != null and crossed_match.kind == "match",
+		@crossed_match == null ? "gone" : crossed_match.kind);
+
+	// Stand on one and stay there.
+	srv.items.drop("match", 30.0, 30.0, 0.0, 1);
+	srv.teleport("reacher", 30.0, 30.0, 0.0);
+	a.notices.resize(0);
+	pump_ticks(@a, 20);
+	world_item@ still = srv.items.nearest_within(30.0, 30.0, 0.0, 0.3);
+	check("a moment underfoot does not break it",
+		@still != null and still.kind == "match", @still == null ? "gone" : still.kind);
+	pump_ticks(@a, 60);
+	world_item@ broken = srv.items.nearest_within(30.0, 30.0, 0.0, 0.3);
+	check("standing on it does", @broken != null and broken.kind == "broken_match",
+		@broken == null ? "gone" : broken.kind);
+	check("and you are told what you did", any_notice(@a, "tread on"), last_notice(@a));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== SOMETHING ABOVE YOUR HEAD IS STILL IN FRONT OF YOU ==");
+	/* The towel hangs on tile 15,1 at four units up -- two metres. Height is
+	 * not a reason to refuse: an arm goes up, and being in the tile in front
+	 * is the whole of the requirement.
+	 */
+	check("it is well above head height",
+		@srv.items.nearest_within(15, 1, 4, 1) != null, "not where expected");
+	stand(@a, 15, 2, 180.0);            // in the bathroom, facing the towel
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("standing in front of it is enough, with both feet down",
+		a.carrying.find("towel") >= 0, a.carrying + " / " + last_notice(@a));
+
+	// And it is still directional: facing away does not reach it.
+	a.drop("towel"); pump(@a, 20);
+	stand(@a, 7.5, 1.25, 0.0);          // facing away from it
+	a.notices.resize(0);
+	a.use_here(); pump(@a, 20);
+	check("facing away from it does not", a.carrying.find("towel") < 0,
+		a.carrying + " / " + last_notice(@a));
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== WHAT YOUR HANDS ARE FULL OF SLOWS YOU DOWN ==");
+	/* The rule is shared, so it can be checked without a socket at all: both
+	 * halves run this same function and a disagreement between them would be a
+	 * walk that asks at one pace and is granted at another.
+	 */
+	check("a pot in one hand costs nothing", carry_extra_ticks(1.4) == 0,
+		"" + carry_extra_ticks(1.4));
+	check("nor does a pot and a pan together", carry_extra_ticks(2.6) == 0,
+		"" + carry_extra_ticks(2.6));
+	check("a crate is felt", carry_extra_ticks(4.0) > 0, "" + carry_extra_ticks(4.0));
+	check("a bicycle is felt a great deal more",
+		carry_extra_ticks(12.0) > carry_extra_ticks(4.0) * 4,
+		carry_extra_ticks(12.0) + " vs " + carry_extra_ticks(4.0));
+	check("but it never stops you outright",
+		carry_extra_ticks(1000.0) <= uint64(CARRY_MAX_EXTRA_TICKS),
+		"" + carry_extra_ticks(1000.0));
+
+	// And over the wire: the same walk, once empty handed and once with a bike.
+	srv.teleport("reacher", 20.0, 20.0, 0.0);
+	pump(@a, 10);
+	uint64 light = ticks_for_four_steps(@a);
+	srv.give("reacher", "bike", 1);
+	a.ask_inventory(); pump(@a, 20);
+	a.use_hand(0, "bike"); pump(@a, 30);
+	check("the bike is in a hand", a.left_hand == "bike", "[" + a.left_hand + "]");
+	check("and the world says it is heavy", a.hands_kg > CARRY_FREE_KG, "" + a.hands_kg);
+	check("and says so out loud, once", any_notice(@a, "heavy"), last_notice(@a));
+	srv.teleport("reacher", 20.0, 20.0, 0.0);
+	pump(@a, 10);
+	uint64 laden = ticks_for_four_steps(@a);
+	check("the same walk takes longer carrying it", laden > light,
+		light + " ticks empty handed, " + laden + " with a bike");
+
+	// Put it away and the pace comes back.
+	a.notices.resize(0);
+	a.use_hand(0, ""); pump(@a, 30);
+	check("and putting it away says so too", any_notice(@a, "light again"), last_notice(@a));
+	check("the load is gone", !carrying_heavy(a.hands_kg), "" + a.hands_kg);
+	tlog("");
+
+	/* ---------------------------------------------------------------- */
+	tlog("== DRAGGING ASKS THE SAME QUESTION ==");
+	srv.teleport("reacher", 35.0, 30.0, 0.0);
+	pump(@a, 8);
+	a.notices.resize(0);
+	a.drag(); pump(@a, 20);
+	check("nothing in front, nothing to drag", any_notice(@a, "nothing in front"),
+		last_notice(@a));
+	srv.drop_in_front("reacher", "box");
+	pump(@a, 8);
+	a.notices.resize(0);
+	a.drag(); pump(@a, 20);
+	check("a crate in front is taken hold of", a.dragging == "box",
+		a.dragging + " / " + last_notice(@a));
+	/* The crate is solid, so its collision has to travel with it. Walk away
+	 * and it follows; the space it used to block has to be walkable again.
+	 */
+	srv.teleport("reacher", 35.0, 30.0, 180.0);
+	pump(@a, 8);
+	step(@a);
+	step(@a);
+	world_item@ crate = srv.items.nearest_within(35.0, 29.5, 0.0, 1.2);
+	check("and it comes along", @crate != null and crate.kind == "box",
+		@crate == null ? "left behind" : crate.kind + " at " + crate.x + "," + crate.y);
+	// try_move with no delta asks whether a body could stand there at all.
+	check("its old place is walkable again",
+		!srv.w.try_move(35.0, 30.75, 0.0, 0.0, 0.0).blocked,
+		srv.w.try_move(35.0, 30.75, 0.0, 0.0, 0.0).blocker_name);
+	tlog("");
+
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+	a.leave();
+	srv.shutdown();
+}

@@ -1,0 +1,43 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT = 37531;
+game_server srv;
+session a, b;
+int failures = 0;
+void check(const string&in name, bool ok) { tlog((ok ? "  PASS  " : "  FAIL  ") + name); if (!ok) failures++; }
+void pump(uint count = 25) { for (uint i=0;i<count;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(4); } }
+void main() {
+    const string first = "../server/players/gatefirst.plinfo", second = "../server/players/gatesecond.plinfo";
+    if (file_exists(first)) file_delete(first);
+    if (file_exists(second)) file_delete(second);
+    check("Eastgate game server loaded", srv.start(PORT, "eastgate-fixture-key", true));
+    srv.set_quiet();
+    check("stock spawn preserved", srv.spawn_x == 6 and srv.spawn_y == 4 and srv.spawn_z == 0);
+    check("library room resolved", srv.w.describe(128,1,0) == "Eastgate Public Library");
+    check("civic plaza and fountain have distinct usable surfaces",
+        srv.w.describe(127,25,0) == "Eastgate civic plaza" and srv.w.surface_at(131,25,0) == "shallow");
+    check("hospital reception resolves", srv.w.describe(123,34,0) == "hospital reception and waiting room");
+    check("the plaza approach to the main hospital doors can be traversed", !srv.w.try_move(142,29,0,1,0).blocked);
+    check("loaded 48 items and all six recipes", srv.items.kind_count == 48 and srv.recipes.count == 6);
+    npc@ milo = srv.npcs.by_id("plaza_dog");
+    npc@ greeter = srv.npcs.by_id("eastgate_reception");
+    check("28 Eastgate NPCs load as distinct people and animal species", srv.npcs.all.length() == 28
+        and @greeter != null and @greeter.animal == null and @milo != null and @milo.animal != null and milo.animal.species == "dog");
+    if (@milo != null and @milo.animal != null) milo.animal.thirst = 88;
+    a.create_account("127.0.0.1", PORT, "gatefirst", "Fixture7!x", "first@example.com", 1994,4,4);
+    b.create_account("127.0.0.1", PORT, "gatesecond", "Fixture7!x", "second@example.com", 1994,4,4);
+    for (int i=0;i<290 and (!a.in_world or !b.in_world);i++) pump(1);
+    check("two independent clients enter the starting bedroom", a.in_world and b.in_world and a.place == "your bedroom" and b.place == "your bedroom");
+    srv.teleport("gatefirst",127,25,0,0); srv.teleport("gatesecond",126,26,0,0); pump(45);
+    check("both clients receive the Eastgate location", a.place == "Eastgate civic plaza" and b.place == "Eastgate civic plaza");
+    bool witness = false;
+    for (uint i=0;i<b.others.length();i++) if (b.others[i].name == "gatefirst") witness = true;
+    check("the second client sees the first in Eastgate", witness);
+    uint64 until = srv.tick + 240;
+    while (srv.tick < until) pump(1);
+    check("Milo can route to the fountain and drink", @milo != null and @milo.animal != null and milo.animal.thirst < 70);
+    a.leave(); b.leave(); pump(35); srv.shutdown();
+    if (file_exists(first)) file_delete(first);
+    if (file_exists(second)) file_delete(second);
+    tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES"); tlog_close();
+}

@@ -1,0 +1,126 @@
+/* measure.nvgt - saying how big, how far and how heavy, in whatever the
+ * player asked for.
+ *
+ * THE WORLD IS ALWAYS UNITS. THIS IS ONLY HOW IT IS SAID.
+ * ------------------------------------------------------
+ * Every coordinate, every dimension and every distance in this game is a whole
+ * number of 50 cm units, and nothing here changes that. What a player picks in
+ * the settings decides how a number is *spoken*, and the conversion happens at
+ * the moment of speaking and nowhere earlier.
+ *
+ * That separation is the whole design. A preference that reached back into the
+ * world model would be a second coordinate system that only some players have,
+ * and every distance check in the game would have to know which one was in
+ * force. Here the model has one answer and the sentence has several, which is
+ * the same shape as the game holding weights in kilograms and saying them in
+ * pounds.
+ *
+ * The same goes for weight. What a thing weighs is a fact about the thing and
+ * is always kilograms; pounds are a way of saying it.
+ */
+
+#include "units.nvgt"
+
+/* How sizes and distances are said.
+ *
+ * Metres by default, because that is what the world is built in and what the
+ * map files read as. Coordinate units are offered because they are what a map
+ * author actually works in -- "six units" is a line you can go and edit, where
+ * "three metres" is a sum you have to do first.
+ */
+const int SIZING_METRES = 0;
+const int SIZING_CENTIMETRES = 1;
+const int SIZING_FEET = 2;
+const int SIZING_UNITS = 3;
+
+const string[] SIZING_NAMES = {
+	"Metres", "Centimetres", "Feet and inches", "Coordinate units"
+};
+
+const int WEIGHT_KILOGRAMS = 0;
+const int WEIGHT_POUNDS = 1;
+
+const string[] WEIGHT_NAMES = { "Kilograms", "Pounds" };
+
+const double INCHES_PER_UNIT = 19.685039;   // 50 cm
+const double POUNDS_PER_KG = 2.2046226;
+
+/* A number with as few decimal places as still say something.
+ *
+ * "3 metres" rather than "3.0 metres", and "1.5 metres" rather than "1.5000".
+ *
+ * Small values get a second place, because one is not enough for them: a
+ * mouthful of water weighs 0.02 kg, and to one decimal place that is "0
+ * kilograms" -- a number that is not merely imprecise but wrong, and wrong in
+ * the direction of telling a player that a thing they are holding weighs
+ * nothing. Above a whole unit one place is plenty and two is clutter.
+ *
+ * round() takes a precision argument in NVGT and is not a drop-in for the
+ * one-argument kind, so this does it by hand.
+ */
+string trim_number(double v) {
+	double magnitude = v < 0.0 ? -v : v;
+	double scale = magnitude < 1.0 ? 100.0 : 10.0;
+	double scaled = floor(v * scale + 0.5);
+	int whole = int(scaled / scale);
+	int rest = int(scaled) - whole * int(scale);
+	if (rest < 0) rest = -rest;
+	if (rest == 0) return "" + whole;
+	// A hundredths value of 5 is "0.05", not "0.5"; the leading nought only
+	// disappears when there really are two significant places.
+	if (scale > 10.0 and rest < 10) return whole + ".0" + rest;
+	if (scale > 10.0 and rest % 10 == 0) return whole + "." + (rest / 10);
+	return whole + "." + rest;
+}
+
+// "1 metre" but "2 metres", without every call site spelling it out.
+string plural(const string&in value, const string&in one,
+                      const string&in many) {
+	return value + " " + (value == "1" ? one : many);
+}
+
+/* How far or how big, said the way this player asked for it.
+ *
+ * Takes whole units, because that is what everything in the world holds. The
+ * only place a fraction appears is in the sentence this returns.
+ */
+string say_size(int units, int metric) {
+	if (metric == SIZING_UNITS)
+		return plural("" + units, "unit", "units");
+	if (metric == SIZING_CENTIMETRES)
+		return plural("" + to_cm(units), "centimetre", "centimetres");
+	if (metric == SIZING_FEET) {
+		/* Feet and inches, said the way a person says them: whole feet with
+		 * the remaining inches after, and inches alone when there are no feet.
+		 * "Nought feet eight inches" is not how anyone speaks.
+		 */
+		int total = int(floor(abs(units) * INCHES_PER_UNIT + 0.5));
+		int feet = total / 12;
+		int inches = total - feet * 12;
+		string sign = units < 0 ? "minus " : "";
+		if (feet == 0) return sign + plural("" + inches, "inch", "inches");
+		if (inches == 0) return sign + plural("" + feet, "foot", "feet");
+		return sign + plural("" + feet, "foot", "feet") + " "
+			+ plural("" + inches, "inch", "inches");
+	}
+	return plural(trim_number(to_metres(units)), "metre", "metres");
+}
+
+/* The same, for something already at arm's length in the sentence: "2 metres
+ * away". Kept apart so the wording lives in one place rather than being built
+ * by concatenation at four call sites.
+ */
+string say_distance(int units, int metric) {
+	return say_size(units, metric) + " away";
+}
+
+/* What a thing weighs, said the way this player asked for it.
+ *
+ * Kilograms in, always: the item files hold kilograms, the carrying rule
+ * works in kilograms, and the wire carries kilograms. Pounds exist only here.
+ */
+string say_weight(double kg, int metric) {
+	if (metric == WEIGHT_POUNDS)
+		return plural(trim_number(kg * POUNDS_PER_KG), "pound", "pounds");
+	return plural(trim_number(kg), "kilogram", "kilograms");
+}

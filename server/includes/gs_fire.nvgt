@@ -1,0 +1,166 @@
+/* gs_fire.nvgt - striking a light, feeding it, and letting it go out.
+ *
+ * The verbs. What a fire *is* lives in fires.nvgt; this is the half a player
+ * can reach: space with something that lights, T with a match and its box,
+ * space with firewood while standing at one.
+ *
+ * WHAT LIGHTS A FIRE IS A PROPERTY OF THE THING
+ * ---------------------------------------------
+ * There is no list of fire-starting items here. An item file says
+ * `"lights": {}` and it lights one on its own; `"needs": "matchbox"` and it
+ * wants the box in the other hand; `"strikes_on": ["wood"]` and rough ground
+ * will do instead. `"burns": {"for": 100}` is what makes something firewood.
+ * Adding a lighter or a fuel is a file in server/items, not a branch in here
+ * -- the same rule space already follows (gs_water.nvgt).
+ *
+ * WHAT THE PLAYER HEARS, AND WHERE IT COMES FROM
+ * ----------------------------------------------
+ * In-range listeners get the fire's current stage and their own occlusion.
+ * Lighting, feeding and extinction are distinct events at the fire itself;
+ * walking into or out of earshot starts or stops only the loop.
+ *
+ * Part of game_server; see game_server.nvgt.
+ */
+
+mixin class gs_fire {
+	void send_fires() {
+		for(uint i=0;i<players.length();i++) {
+			connected_player@ ear=players[i];
+			if(!ear.playing)continue;
+			string packed=feature_on("fire")?fires.serialise_for(@w,ear.x,ear.y,ear.z,to_units(HEARING_RANGE)):"";
+			if(ear.last_fire_snapshot==packed)continue;
+			ear.last_fire_snapshot=packed;
+			json_object j;j.set("action",ACT_FIRES);j.set("list",packed);
+			send_to(ear.peer_id,j.stringify(),CH_EVENT);
+		}
+	}
+
+	/* Light one where the player is standing.
+	 *
+	 * Refused with a reason every time it is refused. A key that sometimes
+	 * does nothing and never says why is indistinguishable from a key that is
+	 * not bound, and there is nothing here to look at.
+	 */
+	private bool strike(connected_player@ p, const string&in how) {
+		if (@fires.within_reach(p.x, p.y, p.z) != null) {
+			notify(p.peer_id, "There is already a fire here.");
+			return false;
+		}
+		string surface = w.surface_at(p.x, p.y, p.z);
+		double seconds = w.fire_seconds_from(surface);
+		if (seconds <= 0.0) {
+			notify(p.peer_id, "Nothing will catch on the " + surface + ".");
+			return false;
+		}
+		world_fire@ f = fires.light(@w, p.x, p.y, p.z, seconds);
+		if (@f == null) {
+			notify(p.peer_id, "Nothing will catch on the " + surface + ".");
+			return false;
+		}
+		notify(p.peer_id, how + " The fire catches.");
+		heard_at(p,"fire/start",f.x,f.y,f.z,true,to_units(HEARING_RANGE));
+		send_fires();
+		log("FIRE " + p.name + " lit a fire on " + surface + " at "
+			+ p.x + "," + p.y + "," + p.z);
+		return true;
+	}
+
+	/* Space, with something in hand that lights.
+	 *
+	 * Returns true when the press was answered, whether or not a fire came of
+	 * it -- being told why it did not is an answer.
+	 */
+	private bool light_from_hand(connected_player@ p, int hand) {
+		string what = held(p, hand);
+		item_detail@ d = details.get(what);
+		if (@d == null or !d.lights) return false;
+		if(!feature_on("fire")){notify(p.peer_id,"Fires are paused in this world.");return true;}
+		int other = hand == 0 ? 1 : 0;
+		string striker = held(p, other);
+		string surface = w.surface_at(p.x, p.y, p.z);
+		string how;
+
+		if (d.light_needs.empty())
+			// No article, and none needed: you know what is in your own hand,
+			// and item names here are bare ids with their underscores spoken
+			// as spaces. "You work firestarter" is what naming it would give.
+			how = "You strike a spark.";
+		else if (striker == d.light_needs)
+			how = "You strike " + items.display_of(what) + " on "
+				+ items.display_of(striker) + ".";
+		else if (d.strikes_on(surface))
+			how = "You strike " + items.display_of(what) + " on the " + surface + ".";
+		else {
+			notify(p.peer_id, "You need " + items.display_of(d.light_needs)
+				+ " in your other hand, or somewhere rough to strike "
+				+ items.display_of(what) + " on.");
+			return true;
+		}
+
+		bool lit = strike(p, how);
+		// Used up by lighting something, and only by lighting something. A
+		// match spent on ground that was never going to catch would be a
+		// punishment for asking a question the game answers with a refusal.
+		if (lit and d.light_consumed) {
+			set_held(p, hand, "");
+			send_hands(p);
+		}
+		return true;
+	}
+
+	/* T, with a match in one hand and its box in the other.
+	 *
+	 * The same striking as space, reached the other way round, because putting
+	 * two things together is what T means and a match and a box is the most
+	 * obvious pair in the game.
+	 */
+	private bool try_light_with_both(connected_player@ p) {
+		if (p.left_hand.empty() or p.right_hand.empty()) return false;
+		for (int hand = 0; hand < 2; hand++) {
+			item_detail@ d = details.get(held(p, hand));
+			if (@d == null or !d.lights or d.light_needs.empty()) continue;
+			if (held(p, hand == 0 ? 1 : 0) != d.light_needs) continue;
+			light_from_hand(p, hand);
+			return true;
+		}
+		return false;
+	}
+
+	/* Space, holding firewood, standing at a fire.
+	 *
+	 * Comes before using the thing for the same reason filling a pot comes
+	 * before drinking from it: somebody stood over a fire holding a log means
+	 * to put the log on the fire.
+	 */
+	private bool feed_nearby_fire(connected_player@ p, int hand) {
+		string what = held(p, hand);
+		if (what.empty()) return false;
+		item_detail@ d = details.get(what);
+		if (@d == null or !d.burnable) return false;
+		world_fire@ f = fires.within_reach(p.x, p.y, p.z);
+		if (@f == null) return false;
+		if(!feature_on("fire")){notify(p.peer_id,"Fires are paused in this world.");return true;}
+		f.feed(uint64(d.burns_for * double(TICK_RATE)));
+		// Fed back above the low mark, it stops sounding like it is dying.
+		bool was_low = f.low;
+		f.low = f.at_the_low_mark();
+		set_held(p, hand, "");
+		send_hands(p, "You put " + items.display_of(what) + " on the fire.", "fire/burn");
+		heard_at(p,"fire/burn",f.x,f.y,f.z,false,to_units(HEARING_RANGE));
+		if (was_low != f.low) send_fires();
+		return true;
+	}
+
+	// Stages change on the tick. Range and occlusion refresh twice a second.
+	private void step_fires(uint ticks) {
+		if (fires.count == 0 or !feature_on("fire")) return;
+		bool changed = false;
+		world_fire@[]@ went_out = fires.step(ticks, changed);
+		for(uint i=0;i<went_out.length();i++) {
+			world_fire@ f=went_out[i];
+			heard_at(null,"fire/out",f.x,f.y,f.z,true,to_units(HEARING_RANGE));
+			log("FIRE the fire at "+f.x+","+f.y+" went out");
+		}
+		if(changed or clock.tick_count%30<ticks)send_fires();
+	}
+}

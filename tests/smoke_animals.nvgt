@@ -1,0 +1,85 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT = 37532;
+game_server srv;
+session a,b;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=25) {
+    for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); b.poll(); wait(4); }
+}
+void ticks(uint64 n) { uint64 until=srv.tick+n; while (srv.tick<until) pump(1); pump(8); }
+bool noted(session@ s,const string&in text) {
+    for (uint i=0;i<s.notices.length();i++) if (s.notices[i].find(text)>=0) return true;
+    return false;
+}
+bool near_sound(session@ s,const string&in logical) {
+    for (uint i=0;i<s.heard.length();i++) if (s.heard[i].starts_with(logical+",")) return true;
+    return false;
+}
+void give_bag(const string&in name,session@ s,const string&in item) {
+    srv.drop_in_front(name,item); s.pick_up(0); pump(25);
+}
+void main() {
+    const string f="../server/players/animalfirst.plinfo", g="../server/players/animalsecond.plinfo";
+    if (file_exists(f)) file_delete(f); if (file_exists(g)) file_delete(g);
+    check("server starts with the complete Eastgate catalog",srv.start(PORT,"animal-fixture-key",true)); srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,"animalfirst","Fixture7!x","first@example.com",1994,4,4);
+    b.create_account("127.0.0.1",PORT,"animalsecond","Fixture7!x","second@example.com",1994,4,4);
+    for (int i=0;i<300 and (!a.in_world or !b.in_world);i++) pump(1);
+    check("both clients signed in",a.in_world and b.in_world);
+    npc@ dog=srv.npcs.by_id("plaza_dog");
+    check("stock Milo is an animal, not a human shopkeeper",@dog!=null and @dog.animal!=null and dog.animal.species=="dog");
+    if (@dog==null or @dog.animal==null) { srv.shutdown(); tlog(failures+" FAILURES"); tlog_close(); return; }
+    dog.x=132; dog.y=23; dog.animal.next_step=srv.tick+1200; dog.animal.next_need=srv.tick+600; dog.animal.hunger=72; dog.animal.thirst=50;
+    srv.teleport("animalfirst",126,23,90,0); srv.teleport("animalsecond",126,25,90,0); pump();
+    a.notices.resize(0); b.notices.resize(0);
+    a.animals("survey"); pump();
+    check("A survey names the animal and its relative direction for the requester",noted(@a,"Hungry Milo the dog, ahead") and !noted(@b,"Milo the dog, ahead"));
+    a.animals("track_list"); pump();
+    check("Shift+A offers the animal tracking picker",a.menu_fresh and a.menu_name=="animal:track" and a.menu_items.find("plaza_dog")>=0);
+    a.tracked.resize(0); a.pick_menu(a.menu_name,"plaza_dog"); pump();
+    check("tracker starts against the actual animal",a.tracked.length()>0 and a.tracked[0].find("Milo the dog")>=0);
+    a.track("query"); pump();
+    check("generic follow query resolves the animal position",a.tracked.length()>1 and a.tracked[a.tracked.length()-1].find("Milo the dog")>=0);
+
+    a.menu_fresh=false; a.animals("list"); pump();
+    check("F7 opens the nearby animal list",a.menu_fresh and a.menu_name=="animal:list");
+    a.pick_menu("animal:list","plaza_dog"); pump();
+    check("Milo menu shows care actions and real condition",a.menu_name=="animal:actions:plaza_dog" and a.menu_intro.find("healthy, hungry")>=0 and a.menu_items.find("Offer water")>=0);
+    a.notices.resize(0); a.pick_menu(a.menu_name,"feed"); pump();
+    check("server rejects feeding from outside reach",noted(@a,"Get beside the animal"));
+    srv.teleport("animalfirst",130,23,0,0); pump();
+    give_bag("animalfirst",@a,"carrot");
+    a.pick_menu("animal:actions:plaza_dog","feed"); pump();
+    check("feed menu lists a real supply and its bag source",a.menu_name=="animal:feed:plaza_dog" and a.menu_items.find("bag:carrot")>=0);
+    double hunger=dog.animal.hunger;
+    a.pick_menu(a.menu_name,"bag:carrot"); pump();
+    check("feeding spends only the actor's carrot and changes real hunger",dog.animal.hunger<hunger-10 and a.carrying.find("carrot,")<0 and !noted(@b,"eats the carrot"));
+    double still=dog.animal.hunger;
+    a.notices.resize(0); a.pick_menu("animal:feed:plaza_dog","bag:carrot"); pump();
+    check("replaying a consumed choice does not feed the dog again",noted(@a,"no longer have") and dog.animal.hunger>still-2);
+    give_bag("animalfirst",@a,"water_bottle"); a.use_hand(0,"water_bottle"); pump();
+    double thirst=dog.animal.thirst;
+    a.pick_menu("animal:actions:plaza_dog","water"); pump();
+    check("water menu finds the actual held bottle",a.menu_items.find("left:water_bottle")>=0);
+    a.pick_menu("animal:water:plaza_dog","left:water_bottle"); pump();
+    check("drinking consumes the claimed held supply",a.left_hand.empty() and dog.animal.thirst<thirst);
+
+    srv.teleport("animalfirst",124,23,0,0); pump();
+    give_bag("animalfirst",@a,"whistle"); a.use_hand(0,"whistle"); pump();
+    a.notice_sounds.resize(0); b.heard.resize(0); b.notice_sounds.resize(0);
+    a.use_selected(0); pump();
+    check("whistle is centered for the actor but heard at source by the witness",
+        a.notice_sounds.find("items/use/whistle")>=0 and near_sound(@b,"items/use/whistle") and b.notice_sounds.find("items/use/whistle")<0);
+    check("free dog accepts a reachable whistle",dog.animal.called and noted(@a,"heard your whistle"));
+    int before=dog.distance_to(int(a.x),int(a.y)); dog.animal.next_step=0; ticks(140);
+    check("dog walks closer rather than teleporting to the call",dog.distance_to(int(a.x),int(a.y))<before);
+    a.notices.resize(0); a.pick_menu("animal:actions:plaza_dog","attack"); pump();
+    check("nearby attack changes animal health and threat state",dog.animal.health<100 and dog.animal.threatened and noted(@a,"gets defensive"));
+    const int health=a.health; ticks(100);
+    check("dog reacts on the world clock; bystander stays unhurt",a.health<health and b.health==HEALTH_MAX);
+    a.leave(); b.leave(); pump(40); srv.shutdown();
+    if (file_exists(f)) file_delete(f); if (file_exists(g)) file_delete(g);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

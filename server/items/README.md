@@ -29,9 +29,7 @@ Where a thing does more than sit there:
 
 | Field | Means |
 |---|---|
-| `name` | The lowercase id used by maps, recipes and saves |
-| `display` | Optional spoken label. Keep punctuation simple: no commas or semicolons |
-| `use.does` | `support_leg` or `support_skull` applies the matching fracture support. `restore_health` restores up to `use.amount` health points. Hold the item and use it |
+| `name` | The id, and the only name it has. Lowercase; underscores are spoken as spaces, so `water_bottle` is heard as "water bottle" |
 | `description` | A sentence about the thing itself |
 | `class` | What sort of thing it is. `container` implies containing; the rest is description |
 | `weight` | Kilograms, and the two hands read it: past `CARRY_FREE_KG` in the hands, every step takes longer. The bag is exempt |
@@ -51,7 +49,7 @@ Where a thing does more than sit there:
 `weight` is kilograms and it is not decoration. What the two hands hold is
 added up, and past `CARRY_FREE_KG` (3 kg) each step takes
 `CARRY_TICKS_PER_KG` longer, capped so a load is never a full stop. The rule
-lives in the server's movement rules (`OpenWorld.Server` `Movement`), because the client has to ask for steps at the
+lives in `shared/movement.nvgt`, because the client has to ask for steps at the
 pace the server will grant them.
 
 Set it so that the things carried in a hand *to use them* stay free -- a pot at

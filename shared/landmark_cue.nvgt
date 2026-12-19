@@ -1,0 +1,14 @@
+#include "measure.nvgt"
+/* Offsets and facing come from the same authoritative server tick. */
+string landmark_cue(const string&in name,int dx,int dy,int dz,double facing,int sizing) {
+    if(dx==0 and dy==0) {
+        if(dz==0)return "You are at "+name+".";
+        return name+": directly "+(dz>0?"above":"below")+" you by "+say_size(abs(dz),sizing)+".";
+    }
+    string[] directions={"straight ahead","ahead to your right","to your right","behind to your right","behind you","behind to your left","to your left","ahead to your left"};
+    int distance=int(floor(sqrt(double(dx)*dx+double(dy)*dy)+0.5));
+    double bearing=atan2(double(dx),double(dy))*180.0/3.141592653589793;
+    int relative=(int(floor((bearing-facing)/45.0+0.5))%8+8)%8;
+    string elevation=dz==0?"":", "+say_size(abs(dz),sizing)+(dz>0?" above you":" below you");
+    return name+": "+say_distance(distance,sizing)+", "+directions[uint(relative)]+elevation+".";
+}

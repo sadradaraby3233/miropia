@@ -1,7 +1,0 @@
-{
-  "recipe": "arm_splint",
-  "requires": {
-    "wood": 1,
-    "clay": 1
-  }
-}

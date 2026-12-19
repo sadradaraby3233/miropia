@@ -1,0 +1,418 @@
+/* itemfiles.nvgt - items and recipes as JSON, one file each.
+ *
+ * server/items/<name>.json says what a thing is:
+ *
+ *     {
+ *       "name": "clay",
+ *       "description": "Workable clay.",
+ *       "class": "material",
+ *       "weight": 1.0,
+ *       "flags": ["throwable"],
+ *       "contains": []
+ *     }
+ *
+ * and, where a thing does more than sit there:
+ *
+ *     "opens_into": { "becomes": "opened_water_bottle",
+ *                     "gives": { "stored_water": 50, "cap": 1 } }
+ *     "holds":      { "water": 10, "boiled_water": 10 }
+ *     "use":        { "does": "drink", "consumes": "water", "amount": 1 }
+ *     "cooks":      { "into": "fried_egg", "burns_into": "burnt_egg",
+ *                     "cook_ticks": 300, "burn_ticks": 300 }
+ *     "lights":     { "needs": "matchbox", "strikes_on": ["wood", "stone"],
+ *                     "consumed": true }
+ *     "burns":      { "for": 100 }
+ *     "size":       { "across": 1.7, "height": 1.0, "material": "metal" }
+ *     "crushes":    { "into": "broken_match", "ticks": 45,
+ *                     "sound": "walls/branch" }
+ *
+ * server/recipes/<name>.json says what two things make:
+ *
+ *     { "recipe": "clay", "requires": { "mud": 1, "dirt": 1 }, "makes": 1 }
+ *
+ * ONE FILE EACH, ON PURPOSE
+ * -------------------------
+ * A file per item rather than one big list, because content is edited by
+ * people: two authors adding two items touch two files and never collide, and
+ * a broken item is one broken file rather than a broken catalogue. The loaders
+ * below are forgiving for the same reason -- a file that will not parse is
+ * reported by name and skipped, and the rest of the world still loads.
+ *
+ * `class` says what sort of thing it is and `flags` say what it affords --
+ * throwable, heavy, rideable, heatable, containing. A class of
+ * container implies containing, because a thing the file calls a container
+ * that could not contain anything would be a lie in the file.
+ *
+ * THIS IS THE ONLY PLACE ITEMS ARE DEFINED
+ * ----------------------------------------
+ * There used to be a second, data/items.txt, and for a while both were read:
+ * flags from there, descriptions from here. Two sources for one kind of thing
+ * is how a mug ends up throwable in one file and not in the other, so the text
+ * file is gone and everything it held is a file in server/items now.
+ */
+
+#include "items.nvgt"
+
+/* Where the content lives, wherever the process was started from.
+ *
+ * NVGT sets the working directory to the running script's folder, so the same
+ * folder is at a different relative path for the standalone server, the client
+ * hosting one, and a test.
+ */
+string server_private_root;
+
+string content_dir(const string&in leaf) {
+	if(!server_private_root.empty())return server_private_root+leaf+"/";
+	string[] candidates = {leaf + "/", "../server/" + leaf + "/", "server/" + leaf + "/"};
+	for (uint i = 0; i < candidates.length(); i++)
+		if (find_files(candidates[i] + "*.json").length() > 0) return candidates[i];
+	return "";
+}
+
+string read_whole(const string&in path) {
+	file f;
+	if (!f.open(path, "rb")) return "";
+	string body = f.read();
+	f.close();
+	return body;
+}
+
+/* What one item file said, beyond what item_kind already carries.
+ *
+ * Held separately rather than widening item_kind for every field a content
+ * file might grow, and because these are description rather than behaviour:
+ * nothing in the simulation branches on a weight yet.
+ */
+class item_detail {
+	string description;
+	string item_class;
+	double weight = 0.0;
+	string[] contains;
+
+	/* Opening. A sealed thing becomes an opened thing and hands you what was
+	 * inside -- a water bottle becomes an opened bottle, fifty mouthfuls of
+	 * water, and a cap. An empty `becomes` means it does not open.
+	 */
+	string becomes;
+	string[] gives_kinds;
+	int[] gives_counts;
+
+	/* What this thing lets you carry, and how much of each. An opened bottle
+	 * holds fifty water; two of them hold a hundred, which is the whole reason
+	 * capacity is a property of the thing rather than a number on the player.
+	 *
+	 * Several kinds because a pot holds water and, once it has been over the
+	 * heat, boiled water -- the same ten either way. One list rather than a
+	 * single kind, so a container that takes two things does not need a second
+	 * mechanism.
+	 */
+	string[] holds_kinds;
+	int[] holds_amounts;
+
+	int holds_of(const string&in resource) const {
+		int i = holds_kinds.find(resource.lower());
+		return i < 0 ? 0 : holds_amounts[i];
+	}
+	bool get_holds_anything() const property { return holds_kinds.length() > 0; }
+	/* What filling it from a water source puts in.
+	 *
+	 * What you drink from it, because a vessel gives back what it takes. Not
+	 * the first kind it holds: the order get_keys() returns is the JSON
+	 * library's business and not something to build on -- a pot that holds
+	 * water and boiled water filled with boiled water when it came back
+	 * alphabetically.
+	 */
+	string get_fills_with() const property {
+		if (!use_consumes.empty() and holds_of(use_consumes) > 0) return use_consumes;
+		return holds_kinds.length() > 0 ? holds_kinds[0] : "";
+	}
+
+	/* What pressing space with this in the selected hand does.
+	 *
+	 * The item says what using it means -- drink from a bottle, eat a tin,
+	 * ride a bike, swing a knife. That is the affordance model doing its job:
+	 * the key asks the thing what it is for, so adding a thing that does
+	 * something new is a file, not a branch in the game loop.
+	 */
+	string use_does;          // drink, eat, ride, swing, light
+	string use_consumes;      // for drink: the resource a mouthful comes from
+	int use_amount = 1;
+
+	/* Starting a fire, and feeding one.
+	 *
+	 * `lights` with nothing else set is a thing that lights a fire on its own,
+	 * like a firestarter. `light_needs` names what the other hand has to be
+	 * holding -- a match wants its box -- and `light_surfaces` is the ground
+	 * rough enough to strike it on instead, which is why a match works on a
+	 * plank and not on carpet. `light_consumed` is whether it is used up.
+	 *
+	 * `burns_for` is seconds of fuel, and is what makes something firewood.
+	 * Both are on the item because what will light a fire and what will feed
+	 * one are properties of the thing, not a list in the fire code.
+	 */
+	bool lights = false;
+	string light_needs;
+	string[] light_surfaces;
+	bool light_consumed = false;
+	double burns_for = 0.0;
+
+	// Survival. How much drinking or eating this restores.
+	double thirst_restore = 0.0;
+	double hunger_restore = 0.0;
+
+	bool get_burnable() const property { return burns_for > 0.0; }
+	bool strikes_on(const string&in surface) const {
+		return light_surfaces.find(surface.lower()) >= 0;
+	}
+
+	bool get_opens() const property { return !becomes.empty(); }
+	bool get_usable() const property { return !use_does.empty(); }
+}
+
+class item_details {
+	private dictionary by_name;
+
+	void set(const string&in name, item_detail@ d) { by_name.set(name.lower(), @d); }
+
+	item_detail@ get(const string&in name) {
+		item_detail@ d = null;
+		if (by_name.get(name.lower(), @d)) return d;
+		return null;
+	}
+
+	bool has(const string&in name) { return @get(name) != null; }
+	uint get_count() const property { return by_name.get_size(); }
+}
+
+/* Load every item file in a folder into the catalogue.
+ *
+ * An item already defined in data/items.txt keeps its flags and gains this
+ * file's display name and description; one that is new is defined here, with
+ * its class deciding what it affords.
+ */
+uint load_item_files(item_catalogue@ cat, item_details@ details, const string&in dir,
+                     string[]&out problems) {
+	if (dir.empty()) return 0;
+	string[]@ files = find_files(dir + "*.json");
+	uint loaded = 0;
+	for (uint i = 0; i < files.length(); i++) {
+		string body = read_whole(dir + files[i]);
+		if (body.empty()) { problems.insert_last(files[i] + ": could not be read"); continue; }
+		json_object@ j = parse_json(body);
+		if (@j == null) { problems.insert_last(files[i] + ": is not valid json"); continue; }
+		string name = field_string(j, "name").lower();
+		if (name.empty()) { problems.insert_last(files[i] + ": has no name"); continue; }
+
+		item_detail@ d = item_detail();
+		d.description = field_string(j, "description");
+		d.item_class = field_string(j, "class").lower();
+		d.weight = field_double(j, "weight");
+		if (j.exists("opens_into") and j.is_object("opens_into")) {
+			json_object@ o = j.get_object("opens_into");
+			d.becomes = field_string(o, "becomes").lower();
+			if (o.exists("gives") and o.is_object("gives")) {
+				json_object@ g = o.get_object("gives");
+				string[]@ gk = g.get_keys();
+				for (uint k = 0; k < gk.length(); k++) {
+					d.gives_kinds.insert_last(gk[k].lower());
+					d.gives_counts.insert_last(int(parse_double(string(g[gk[k]]))));
+				}
+			}
+		}
+		if (j.exists("holds") and j.is_object("holds")) {
+			json_object@ h = j.get_object("holds");
+			string[]@ hk = h.get_keys();
+			for (uint k = 0; k < hk.length(); k++) {
+				d.holds_kinds.insert_last(hk[k].lower());
+				d.holds_amounts.insert_last(int(parse_double(string(h[hk[k]]))));
+			}
+		}
+		if (j.exists("use") and j.is_object("use")) {
+			json_object@ u = j.get_object("use");
+			d.use_does = field_string(u, "does").lower();
+			d.use_consumes = field_string(u, "consumes").lower();
+			d.use_amount = field_int(u, "amount", 1);
+			if (d.use_amount < 1) d.use_amount = 1;
+			d.thirst_restore = field_double(u, "thirst_restore");
+			d.hunger_restore = field_double(u, "hunger_restore");
+		}
+		if (j.exists("lights") and j.is_object("lights")) {
+			json_object@ l = j.get_object("lights");
+			d.lights = true;
+			d.light_needs = field_string(l, "needs").lower();
+			d.light_consumed = field_bool(l, "consumed");
+			if (l.exists("strikes_on") and l.is_array("strikes_on")) {
+				json_array@ on = l.get_array("strikes_on");
+				for (uint k = 0; k < on.length(); k++) {
+					string surface = string(on[k]).lower();
+					if (!surface.empty()) d.light_surfaces.insert_last(surface);
+				}
+			}
+		}
+		if (j.exists("burns") and j.is_object("burns"))
+			d.burns_for = field_double(j.get_object("burns"), "for");
+		if (j.exists("cooks") and j.is_object("cooks")) {
+			// How a thing cooks is a property of the thing, so it lives on the
+			// raw item rather than in a recipe file of its own.
+			json_object@ c = j.get_object("cooks");
+			cat.define_recipe(name, field_string(c, "into"), field_string(c, "burns_into"),
+			                  uint64(field_int(c, "cook_ticks", 600)),
+			                  uint64(field_int(c, "burn_ticks", 600)));
+		}
+		if (j.exists("contains") and j.is_array("contains")) {
+			json_array@ holds = j.get_array("contains");
+			for (uint k = 0; k < holds.length(); k++) {
+				string held = string(holds[k]);
+				if (!held.empty()) d.contains.insert_last(held.lower());
+			}
+		}
+		details.set(name, @d);
+
+		// Flags are the affordances. A class of container implies one of them.
+		string flags;
+		if (j.exists("flags") and j.is_array("flags")) {
+			json_array@ fl = j.get_array("flags");
+			for (uint k = 0; k < fl.length(); k++) {
+				string one = string(fl[k]).lower();
+				if (one.empty()) continue;
+				if (!flags.empty()) flags += ",";
+				flags += one;
+			}
+		}
+		if (d.item_class == "container" and flags.find(ITEM_CONTAINING) < 0)
+			flags += (flags.empty() ? "" : ",") + ITEM_CONTAINING;
+		if (flags.empty()) flags = "-";
+
+		/* What is said aloud is the name itself, with its underscores as
+		 * spaces, so water_bottle is heard as "water bottle" rather than
+		 * spelled out. There is no separate display name: one name for a
+		 * thing is one fewer place for two names to disagree.
+		 */
+		string spoken;
+		for (uint k = 0; k < name.length(); k++) {
+			string c = name.substr(k, 1);
+			spoken += c == "_" ? " " : c;
+		}
+		cat.define(name, flags, field_string(j,"display",spoken));
+
+		/* How big it is, and what standing on it does.
+		 *
+		 *     "size":    { "across": 1.7, "height": 1.0, "material": "metal" }
+		 *     "crushes": { "into": "broken_match", "ticks": 45,
+		 *                  "sound": "walls/branch" }
+		 *
+		 * Both optional. A file that says nothing about its size gets
+		 * something small and flat, which is what most things are and what
+		 * every item file said implicitly before size existed.
+		 *
+		 * `across` and `height` are metres. Height is what decides whether a
+		 * thing is walked into or walked over -- there is no flag for that,
+		 * because "is it taller than a foot clears" is the actual question and
+		 * a flag would be somebody's answer to it written down separately.
+		 */
+		double across = 0.0, tall = 0.0;
+		string bump_material;
+		if (j.exists("size") and j.is_object("size")) {
+			json_object@ sz = j.get_object("size");
+			across = field_double(sz, "across");
+			tall = field_double(sz, "height");
+			bump_material = field_string(sz, "material");
+		}
+		string crushes_into, crush_sound;
+		uint64 crush_ticks = 0;
+		if (j.exists("crushes") and j.is_object("crushes")) {
+			json_object@ cr = j.get_object("crushes");
+			crushes_into = field_string(cr, "into").lower();
+			crush_ticks = uint64(field_int(cr, "ticks", 0));
+			crush_sound = field_string(cr, "sound");
+		}
+		cat.define_size(name, across, tall, bump_material, crushes_into,
+		                crush_ticks, crush_sound);
+		loaded++;
+	}
+	return loaded;
+}
+
+/* What two things make when you put them together.
+ *
+ * Requirements are counts of item kinds, and the check is against the two
+ * hands, so nothing can need more than two of anything. That is not a
+ * limitation to work around: hands are the constraint the whole object system
+ * is built on (aidocks/03 section 8), and a recipe needing three things is a
+ * recipe that wants a workbench, which is a system nobody has asked for.
+ */
+class crafting_recipe {
+	string result;
+	string category;
+	int makes = 1;
+	string[] needs;    // item kinds, one entry per unit required
+}
+
+class crafting_book {
+	private crafting_recipe@[] recipes;
+
+	uint get_count() const property { return recipes.length(); }
+
+	void add(crafting_recipe@ r) { recipes.insert_last(@r); }
+
+	crafting_recipe@ entry(uint i) { return i < recipes.length() ? recipes[i] : null; }
+	crafting_recipe@ result_named(const string&in id) {
+		for (uint i=0;i<recipes.length();i++) if (recipes[i].result==id) return recipes[i];
+		return null;
+	}
+
+	/* The recipe two held things satisfy, or null.
+	 *
+	 * Matched as a bag of names rather than in order, so mud in the left hand
+	 * and dirt in the right is the same recipe as the other way round -- which
+	 * is what anybody would expect, and the alternative is authoring every
+	 * recipe twice.
+	 */
+	crafting_recipe@ match(const string&in left, const string&in right) {
+		for (uint i = 0; i < recipes.length(); i++) {
+			crafting_recipe@ r = recipes[i];
+			if (r.needs.length() != 2) continue;
+			string a = r.needs[0], b = r.needs[1];
+			if ((left == a and right == b) or (left == b and right == a)) return r;
+		}
+		return null;
+	}
+}
+
+uint load_recipe_files(crafting_book@ book, const string&in dir, string[]&out problems) {
+	if (dir.empty()) return 0;
+	string[]@ files = find_files(dir + "*.json");
+	uint loaded = 0;
+	for (uint i = 0; i < files.length(); i++) {
+		string body = read_whole(dir + files[i]);
+		if (body.empty()) { problems.insert_last(files[i] + ": could not be read"); continue; }
+		json_object@ j = parse_json(body);
+		if (@j == null) { problems.insert_last(files[i] + ": is not valid json"); continue; }
+		crafting_recipe@ r = crafting_recipe();
+		r.result = field_string(j, "recipe").lower();
+		r.category = field_string(j, "category", "Other");
+		if (r.result.empty()) { problems.insert_last(files[i] + ": has no recipe name"); continue; }
+		r.makes = field_int(j, "makes", 1);
+		if (r.makes < 1) r.makes = 1;
+		if (!j.exists("requires") or !j.is_object("requires")) {
+			problems.insert_last(files[i] + ": has no requires");
+			continue;
+		}
+		json_object@ needs = j.get_object("requires");
+		string[]@ keys = needs.get_keys();
+		for (uint k = 0; k < keys.length(); k++) {
+			// One entry per unit, so two clay is clay twice. That makes the
+			// match against two hands a straight comparison rather than a
+			// counting exercise.
+			int how_many = int(parse_double(string(needs[keys[k]])));
+			for (int n = 0; n < how_many; n++) r.needs.insert_last(keys[k].lower());
+		}
+		if (r.needs.length() != 2) {
+			problems.insert_last(files[i] + ": needs exactly two things, one for each hand");
+			continue;
+		}
+		book.add(@r);
+		loaded++;
+	}
+	return loaded;
+}

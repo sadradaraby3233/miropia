@@ -1,0 +1,266 @@
+// Following one thing: M, K, and Y ask for a list to put in a menu, choosing one
+// starts following it, N asks where it has got to and shift with N stops. The
+// server holds the target, because a thing can be picked up or thrown while it
+// is being followed and a remembered position would quietly go stale.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37523;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+
+// The list offered for the menu, as "id,x,y,z,name;..." entries.
+string[]@ offered(session@ a, const string&in mode) {
+	a.trackables_fresh = false;
+	a.trackables = "";
+	a.track(mode);
+	pump(@a);
+	string[] none;
+	if (!a.trackables_fresh or a.trackables.empty()) return none;
+	return a.trackables.split(";");
+}
+
+// The entry in that list whose name matches, or "". Entries are
+// "id,kind,x,y,z,name" -- each carries its own kind, because the places list
+// holds people too and a person is followed differently from a wall.
+string entry_named(string[]@ entries, const string&in want) {
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 6) continue;
+		string name = f[5];
+		for (uint k = 6; k < f.length(); k++) name += "," + f[k];
+		if (name == want) return entries[i];
+	}
+	return "";
+}
+
+// Start following the thing an entry describes, the way the menu does: with
+// the kind the entry itself carries.
+void follow(session@ a, const string&in entry) {
+	string[]@ f = entry.split(",");
+	if (f.length() < 6) return;
+	string name = f[5];
+	for (uint k = 6; k < f.length(); k++) name += "," + f[k];
+	a.track_start(f[1], f[0], name, parse_double(f[2]), parse_double(f[3]),
+	              parse_double(f[4]));
+	pump(@a);
+}
+
+/* The last answer of a given mode, split.
+ *
+ * By mode rather than simply the last, because the server now pushes a `ping`
+ * every 700 ms while something is being followed, and one of those landing
+ * after the answer being asked about would make every check here a coin toss.
+ */
+string[]@ reply_of(session@ a, const string&in mode) {
+	for (int i = int(a.tracked.length()) - 1; i >= 0; i--) {
+		string[]@ f = a.tracked[uint(i)].split(",");
+		if (f.length() >= 7 and f[0] == mode) return f;
+	}
+	string[] none;
+	return none;
+}
+
+// The tracked answer as "mode|tracking|kind|name", with the numbers dropped.
+string track_reply(session@ a, const string&in mode) {
+	a.tracked.resize(0);
+	a.track(mode);
+	pump(@a);
+	if (a.tracked.length() == 0) return "(no answer)";
+	string[]@ f = reply_of(a, mode);
+	if (f.length() < 7) return "(short answer)";
+	string name = undash(f[6]);
+	for (uint k = 7; k < f.length(); k++) name += "," + f[k];
+	return f[0] + "|" + f[1] + "|" + undash(f[2]) + "|" + name;
+}
+
+// Where the last answer of that mode said the thing was.
+double tracked_x(session@ a, const string&in mode = "query") {
+	string[]@ f = reply_of(a, mode);
+	return f.length() < 7 ? -1.0 : parse_double(f[3]);
+}
+
+// Wait for the server to push one of these, or give up.
+bool waited_for(session@ a, const string&in mode, uint rounds = 30) {
+	for (uint i = 0; i < rounds; i++) {
+		pump(@a, 10);
+		if (reply_of(a, mode).length() >= 7) return true;
+	}
+	return false;
+}
+
+void main() {
+	string acct = "../server/players/finder.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "finder", "Hunter2!x", "f@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	tlog("");
+
+	tlog("== NOTHING FOLLOWED YET ==");
+	// The distance key before anything is chosen is the case the player hits
+	// first, and it has to say so rather than answering about nothing.
+	check("the distance key says so", track_reply(@a, "query") == "query|0||",
+		track_reply(@a, "query"));
+	tlog("");
+
+	tlog("== WHAT IS OFFERED ==");
+	/* Two things at known distances, of kinds the map does not lay out.
+	 *
+	 * That last part matters: the map puts a mug and a book on the ground, so
+	 * a test following "a mug" would sometimes be following the map's one.
+	 */
+	srv.teleport("finder", 25.0, 25.0);
+	pump(@a, 6);
+	uint64 near_id = srv.items.drop("sack", 28.0, 25.0, 0.0, 1);
+	srv.items.drop("stone", 33.0, 25.0, 0.0, 1);
+	pump(@a, 6);
+	string[]@ things = offered(@a, "items");
+	check("a list came back", things.length() > 0, "" + things.length());
+	// Nearest first, so the menu starts with what is under your nose.
+	string[]@ first = things[0].split(",");
+	check("nearest first", first.length() > 5 and first[5] == "sack",
+		things.length() == 0 ? "(none)" : things[0]);
+	check("the sack is offered", !entry_named(things, "sack").empty());
+	check("so is the stone", !entry_named(things, "stone").empty());
+	tlog("");
+
+	tlog("== CHOOSING ONE FOLLOWS IT ==");
+	follow(@a, entry_named(things, "sack"));
+	check("the sack is being followed", track_reply(@a, "query") == "query|1|item|sack",
+		track_reply(@a, "query"));
+	tlog("");
+
+	tlog("== THE ANSWER IS ITS POSITION NOW, NOT WHEN IT WAS CHOSEN ==");
+	// Move it. A client holding a remembered position would still say 26.
+	world_item@ moved = srv.items.by_id(near_id);
+	moved.x = 40.0;
+	pump(@a, 6);
+	track_reply(@a, "query");
+	check("it is answered where it is now", tracked_x(@a) == 40.0, "" + tracked_x(@a));
+	tlog("");
+
+	tlog("== THE SERVER PUSHES WHERE IT IS, UNASKED ==");
+	/* Taken from Vengeance of the Mocking Jay, whose server pings the tracked
+	 * position every 700 ms from its player loop. That is what keeps the
+	 * beacon pointed at the thing rather than at where it was when you last
+	 * pressed a key.
+	 */
+	a.tracked.resize(0);
+	check("a ping arrives without asking", waited_for(@a, "ping"));
+	check("and carries where it is now", tracked_x(@a, "ping") == 40.0,
+		"" + tracked_x(@a, "ping"));
+	tlog("");
+
+	tlog("== ARRIVING STOPS IT ==");
+	/* The sound is at the thing, so it has to stop when you are on it. A
+	 * beacon still going at something you are standing on is the game failing
+	 * to notice you got there.
+	 */
+	a.tracked.resize(0);
+	srv.teleport("finder", 40.0, 25.0);
+	check("arrival is announced", waited_for(@a, "arrived"));
+	string[]@ arrival = reply_of(@a, "arrived");
+	check("it names what you arrived at",
+		arrival.length() >= 7 and undash(arrival[6]) == "sack",
+		arrival.length() >= 7 ? undash(arrival[6]) : "(none)");
+	check("and following has stopped", arrival.length() >= 7 and arrival[1] == "0",
+		arrival.length() >= 7 ? arrival[1] : "(none)");
+	check("the distance key agrees", track_reply(@a, "query") == "query|0||",
+		track_reply(@a, "query"));
+	srv.teleport("finder", 25.0, 25.0);
+	pump(@a, 6);
+	tlog("");
+
+	tlog("== STOPPING ==");
+	follow(@a, entry_named(things, "sack"));
+	check("shift n stops following", track_reply(@a, "stop") == "stop|0||",
+		track_reply(@a, "stop"));
+	check("and the distance key says so afterwards",
+		track_reply(@a, "query") == "query|0||", track_reply(@a, "query"));
+	tlog("");
+
+	tlog("== A THING THAT STOPS EXISTING STOPS BEING FOLLOWED ==");
+	@things = offered(@a, "items");
+	follow(@a, entry_named(things, "sack"));
+	check("following it again", track_reply(@a, "query") == "query|1|item|sack",
+		track_reply(@a, "query"));
+	srv.items.remove(near_id);
+	pump(@a, 6);
+	check("following stops rather than pointing at nothing",
+		track_reply(@a, "query") == "query|0||", track_reply(@a, "query"));
+	tlog("");
+
+	tlog("== FOLLOWING A PLACE ==");
+	srv.teleport("finder", 2.0, 1.0);
+	pump(@a, 6);
+	string[]@ places = offered(@a, "places");
+	check("places are offered", places.length() > 0, "" + places.length());
+	string wall = entry_named(places, "the west wall");
+	check("a named place is among them", !wall.empty(), places.length() == 0 ? "(none)" : places[0]);
+	follow(@a, wall);
+	string again = track_reply(@a, "query");
+	check("a place is followed", again.find("query|1|place|") == 0, again);
+	// A place does not move, so it answers the same thing every time.
+	check("and answers the same twice", track_reply(@a, "query") == again, again);
+	tlog("");
+
+	tlog("== AND THE PEOPLE TRACKED BY THE Y KEY ==");
+	/* Y is the NPC list. They are followed like an item and not like a place,
+	 * though, which is why every entry carries its own kind: a wall stays where
+	 * the list said it was, and a person walks off.
+	 */
+	string[]@ npcs_list = offered(@a, "npcs");
+	string mara = entry_named(npcs_list, "Mara");
+	check("somebody is offered too", !mara.empty(), "(nobody in the list)");
+	check("marked as a person", mara.split(",").length() > 1 and mara.split(",")[1] == "person",
+		mara.empty() ? "(none)": mara);
+	follow(@a, mara);
+	check("and can be followed", track_reply(@a, "query").find("query|1|person|Mara") == 0,
+		track_reply(@a, "query"));
+	// Walking off does not lose them: a person is looked up again every time.
+	npc@ who = srv.npcs.by_id("mara");
+	who.x = 30.0; who.y = 30.0;
+	a.tracked.resize(0);
+	check("a ping follows them", waited_for(@a, "ping"));
+	/* Near where they went, not exactly: they have a route, and the moment
+	 * they are somewhere they should not be they start walking back. That is
+	 * the whole point of following a person rather than a place.
+	 */
+	check("to where they went", tracked_x(@a, "ping") > 25.0, "" + tracked_x(@a, "ping"));
+	track_reply(@a, "stop");
+	tlog("");
+
+	tlog("== NOTHING TO FOLLOW ==");
+	/* Emptied rather than walked away from: the tracking range covers this
+	 * whole map, so there is nowhere on it to stand where nothing is in range.
+	 */
+	world_item@[]@ everything = srv.items.within(0.0, 0.0, 0.0, 1000.0);
+	for (uint i = 0; i < everything.length(); i++) srv.items.remove(everything[i].id);
+	check("the world has no loose things left", srv.items.loose_count == 0,
+		"" + srv.items.loose_count);
+	pump(@a, 6);
+	srv.teleport("finder", 25.0, 25.0);
+	pump(@a, 6);
+	string[]@ nothing = offered(@a, "items");
+	check("the list comes back empty", nothing.length() == 0, "" + nothing.length());
+	tlog("");
+
+	a.leave();
+	srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : failures + " FAILURES");
+	tlog_close();
+}

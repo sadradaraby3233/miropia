@@ -1,0 +1,50 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+game_server srv;
+session a;
+const uint16 PORT = 37529;
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+    tlog((ok ? "  PASS  " : "  FAIL  ") + label + " " + detail);
+    if (!ok) failures++;
+}
+void pump() { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(4); }
+
+double trial(bool run, bool taps, int facing, double str) {
+    srv.teleport("pacetest", 62, 52, facing);
+    for (int i = 0; i < 40; i++) pump();
+    double x = a.x, y = a.y;
+    uint64 start = srv.tick, next = start;
+    while (srv.tick < start + 180) {
+        if (srv.tick >= next) { a.move(1, str, run, taps); next = srv.tick + 2; }
+        pump();
+    }
+    // The first step can be immediate and the last sent state may arrive a tick late.
+    double dx = (a.x - x) * UNIT_M, dy = (a.y - y) * UNIT_M;
+    return sqrt(dx*dx + dy*dy) / 3.0;
+}
+
+void main() {
+    const string acct = "../server/players/pacetest.plinfo";
+    if (file_exists(acct)) file_delete(acct);
+    check("server started", srv.start(PORT, "test-local-key-never-packaged", true));
+    srv.set_quiet();
+    a.create_account("127.0.0.1", PORT, "pacetest", "Fixture7!x", "pacer@example.com", 1995, 3, 3);
+    for (int i = 0; i < 260 and !a.in_world; i++) pump();
+    check("player joined", a.in_world);
+    double walk = trial(false, false, 0, 0);
+    double run = trial(true, false, 0, 0);
+    double taps = trial(false, true, 0, 0);
+    double diagonal_run = trial(true, false, 0, 1);
+    double rotated_walk = trial(false, false, 45, 0);
+    check("held walk stays around 2 metres per second", walk >= 1.75 and walk <= 2.2, "" + walk);
+    check("held run stays around 3 metres per second", run >= 2.75 and run <= 3.2, "" + run);
+    check("rapid discrete taps cannot exceed the run cap", taps >= 2.65 and taps <= 3.2, "" + taps);
+    check("diagonal run actually moves with the same speed cap", diagonal_run >= 2.65 and diagonal_run <= 3.2, "" + diagonal_run);
+    check("45-degree facing no longer truncates a forward stride to zero", rotated_walk >= 1.65 and rotated_walk <= 2.2, "" + rotated_walk);
+    srv.shutdown();
+    if (file_exists(acct)) file_delete(acct);
+    tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+    tlog_close();
+}

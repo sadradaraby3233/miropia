@@ -1,0 +1,53 @@
+/* The touch action menu goes through the same bindings and server permission
+ * checks as a keyboard. Selecting a menu item is the only thing that queues
+ * one of these chords. */
+class mobile_action_row {
+    string label;
+    int[] keys;
+    mobile_action_row(const string&in text,const int[]&in chord){label=text;keys=chord;}
+}
+
+mobile_action_row@[] mobile_actions_for(const string&in group){
+    if(group=="around")return {
+        mobile_action_row("Look",{KEY_L}),mobile_action_row("Nearby people",{KEY_P}),
+        mobile_action_row("Talk or use what is ahead",{KEY_RETURN}),mobile_action_row("Put hands together or open a held book",{KEY_T}),
+        mobile_action_row("Track people",{KEY_Y}),mobile_action_row("Track places",{KEY_K}),mobile_action_row("Track items",{KEY_M}),
+        mobile_action_row("Check tracking",{KEY_N}),mobile_action_row("Stop tracking",{KEY_LSHIFT,KEY_N}),
+        mobile_action_row("Landmarks",{KEY_F6}),mobile_action_row("Time",{KEY_C}),mobile_action_row("Weather",{KEY_F10})};
+    if(group=="movement")return {
+        mobile_action_row("Climb up",{KEY_PAGEUP}),mobile_action_row("Climb down",{KEY_PAGEDOWN}),
+        mobile_action_row("Sit or stand",{KEY_R}),mobile_action_row("Walk or run",{KEY_W}),mobile_action_row("Mount or dismount",{KEY_B}),
+        mobile_action_row("Drag or release",{KEY_LALT,KEY_LSHIFT,KEY_SPACE}),mobile_action_row("Spire",{KEY_LSHIFT,KEY_R})};
+    if(group=="items")return {
+        mobile_action_row("Inventory",{KEY_I}),mobile_action_row("Drop something from the bag",{}),mobile_action_row("Gather",{KEY_LSHIFT,KEY_G}),
+        mobile_action_row("Left hand actions",{KEY_Z}),mobile_action_row("Right hand actions",{KEY_LSHIFT,KEY_Z}),
+        mobile_action_row("Trade",{KEY_X}),mobile_action_row("Jobs",{KEY_J}),mobile_action_row("Activities",{KEY_F12})};
+    if(group=="health")return {
+        mobile_action_row("Health",{KEY_H}),mobile_action_row("Hunger",{KEY_U}),mobile_action_row("Thirst",{KEY_S}),
+        mobile_action_row("Check dirt",{KEY_LSHIFT,KEY_W}),mobile_action_row("Survey animals",{KEY_A}),
+        mobile_action_row("Track animals",{KEY_LSHIFT,KEY_A}),mobile_action_row("Animal list",{KEY_F7}),mobile_action_row("Pets",{KEY_LALT,KEY_P})};
+    if(group=="people")return {
+        mobile_action_row("Write a chat message",{KEY_SLASH}),mobile_action_row("Online players and private messages",{KEY_F1}),
+        mobile_action_row("Chat channel",{KEY_F5}),mobile_action_row("Player beacons",{KEY_F4}),mobile_action_row("Help desk",{KEY_F11})};
+    if(group=="game")return {
+        mobile_action_row("Game help and sound guide",{KEY_LSHIFT,KEY_SLASH}),mobile_action_row("Server information",{KEY_F2}),
+        mobile_action_row("Latency",{KEY_LSHIFT,KEY_F3}),mobile_action_row("Developer desk, staff only",{KEY_LALT,KEY_D}),
+        mobile_action_row("Leave world",{KEY_ESCAPE})};
+    return {};
+}
+
+void open_mobile_actions(){
+    if(!link.in_world)return;
+    ui.reset("Actions");
+    ui.add("Around me","around");ui.add("Move and ride","movement");ui.add("Items and work","items");
+    ui.add("Health and animals","health");ui.add("People and messages","people");ui.add("Game","game");
+    string group=ui.run(@clock,@still_in_world);if(group.empty() or !link.in_world)return;
+    mobile_action_row@[] rows=mobile_actions_for(group);if(rows.empty())return;
+    ui.reset("Choose an action");for(uint i=0;i<rows.length();i++)ui.add(rows[i].label,"action:"+i);
+    string chosen=ui.run(@clock,@still_in_world);
+    if(!chosen.starts_with("action:") or !link.in_world)return;
+    int idx=parse_int(chosen.substr(7));
+    if(idx<0 or idx>=int(rows.length()))return;
+    if(rows[idx].keys.empty()){link.carrying_fresh=false;link.ask_inventory();ask_for(WAITING_MOBILE_DROP);}
+    else mobile_keys.send(rows[idx].keys,link.riding?TOUCH_RIDE:TOUCH_WALK,input.epoch);
+}

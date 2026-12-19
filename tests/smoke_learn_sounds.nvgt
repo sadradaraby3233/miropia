@@ -1,0 +1,31 @@
+#include "harness.nvgt"
+#include "../client/includes/learn_sounds.nvgt"
+int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+sound_lesson@ find_lesson(sound_lesson@[]@ list,const string&in cue){for(uint i=0;i<list.length();i++)if(list[i].cue==cue)return list[i];return null;}
+void main(){
+    sound_library empty;check("an empty asset bank produces no fabricated lesson",sound_lessons(@empty).length()==0 and sound_lessons(null).length()==0);
+    sound_library bank;bank.scan("../client/sounds/");sound_lesson@[]@ list=sound_lessons(@bank);
+    check("one readable lesson per logical cue in the actual loaded library",list.length()==bank.size and list.length()>60);
+    bool playable=true,sorted=true;string prior;
+    for(uint i=0;i<list.length();i++){
+        sound_lesson@ one=list[i];string order=""+one.category+"/"+one.label.lower()+"/"+one.cue;
+        if(one.label.empty() or !bank.has(one.cue) or one.category<0 or one.category>=int(SOUND_LESSON_CATEGORIES.length()))playable=false;
+        if(i>0 and order<=prior)sorted=false;prior=order;
+    }
+    check("all catalogue rows are real and sorted by category, label and cue",playable and sorted);
+    sound_lesson@ footsteps=find_lesson(list,"tiles/concrete"),football=find_lesson(list,"items/drop/ball"),keys=find_lesson(list,"ui/keyboard/letter"),roof=find_lesson(list,"ambiences/rainroof_owlstorm"),person=find_lesson(list,"walls/person");
+    check("footsteps and alternate key strikes are grouped rather than duplicated",@footsteps!=null and footsteps.category==0 and @keys!=null and keys.category==5 and bank.variant_count("ui/keyboard/letter")==6);
+    check("the football and roof have descriptions of when they actually play",@football!=null and football.category==3 and football.label.find("bounce")>=0 and @roof!=null and roof.category==7 and roof.label.find("under cover")>=0);
+    check("a person bump is distinct from a dangerous rigid crash",@person!=null and person.category==2 and person.label.find("without injuring")>=0);
+    sound_lesson@ fallback=describe_lesson("unmapped/custom_tone");check("custom cues are readable without a legend",fallback.category==8 and fallback.label.find("custom tone")>=0);
+    mixers.init();world_audio audio;audio.init(@bank);lesson_preview preview;
+    string cue="music/menuloop";string path=bank.resolve(cue);
+    sound@ background=audio.play_plain_ui(path,cue,-12,0,100);
+    check("a real cue can play from the loaded library",@background!=null and background.active and preview.play(@audio,@bank,cue));
+    check("replaying switches only the preview, leaving other audio intact",preview.play(@audio,@bank,"items/drop/ball") and preview.active and @background!=null and background.active);
+    preview.stop();check("exiting stops only the owned preview source",!preview.active and @background!=null and background.active);
+    check("a missing cue fails without leaving a voice behind",!preview.play(@audio,@bank,"not/a/real/cue") and !preview.active);
+    if(@background!=null)background.close();
+    tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

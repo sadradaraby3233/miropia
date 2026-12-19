@@ -1,0 +1,43 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+#include "../client/includes/shower_audio.nvgt"
+const uint16 PORT=37619;
+const string A="survivalalpha", B="survivalbravo", PASS="Fixture7!x";
+game_server srv;session a,b,ar,ar2;
+int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();ar.poll();ar2.poll();wait(4);}
+void ticks(uint count){uint64 end=srv.tick+count;while(srv.tick<end)pump();}
+string path(const string&in player){return "../server/players/"+player+".plinfo";}
+void clean(){if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B));}
+bool said(session@ c,const string&in clue){for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(clue)>=0)return true;return false;}
+void main(){
+    clean();check("server starts",srv.start(PORT,"survival-parity-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two players enter",a.in_world and b.in_world);
+    a.leave();ticks(27);stored_account seed;
+    bool set=srv.accounts.load(A,seed);seed.thirst=400;seed.hunger=60;seed.dirtiness=72;seed.health=850;
+    check("fixture restores a dirty player with moderate thirst and damage",set and srv.accounts.save(seed));
+    ar.sign_in("127.0.0.1",PORT,A,PASS);for(uint i=0;i<400 and !ar.in_world;i++)pump();
+    ar.ask_dirty();ticks(14);check("status initially shows the persisted dirtiness and no shower",ar.in_world and !ar.showering and said(@ar,"Dirty 72 percent"));
+    srv.give(A,"stone");ar.use_hand(0,"stone");ticks(8);
+    srv.teleport(A,15,3,0,0);srv.teleport(B,10,4,0,0);ticks(13);stored_account clean_record;
+    check("the authored shower starts and cleans on entry without Enter or empty hands",ar.showering and ar.left_hand=="stone" and ar.wetness==100.0 and !b.showering and srv.accounts.load(A,clean_record) and clean_record.dirtiness==0 and clean_record.wetness==100);
+    ar.ask_dirty();ticks(8);check("status tells only the bather they are showering",said(@ar,"You are showering") and !said(@b,"You are showering"));
+    srv.teleport(A,13,3,0,0);ticks(16);ar.ask_dirty();ticks(8);
+    check("leaving the shower ends the loop and begins ordinary drying",!ar.showering and ar.wetness<100.0 and ar.wetness>98.0);
+    ar.use_hand(0);ticks(8);srv.teleport(A,52,44,0,0);ticks(9);ar.use_selected(0,true);ticks(9);
+    ar.leave();ticks(25);stored_account after_water;
+    check("natural water relieves 35 thirst without giving a bag resource",srv.accounts.load(A,after_water) and after_water.thirst>=365.0 and after_water.thirst<368.0 and after_water.inventory.find("water")==-1);
+    after_water.x=65;after_water.y=52;after_water.z=0;after_water.thirst=999.9999;after_water.hunger=830;after_water.health=720;after_water.bone_ticks=int(BONE_MEND_TICKS);
+    check("a separate blackout fixture with nonzero health and a fracture is saved",srv.accounts.save(after_water));
+    ar2.sign_in("127.0.0.1",PORT,A,PASS);for(uint i=0;i<400 and !ar2.in_world;i++)pump();ticks(22);stored_account recovered;
+    check("thirst blackout wakes the player at home without changing health or mending bones",ar2.x==srv.spawn_x and ar2.y==srv.spawn_y and ar2.health==720 and ar2.leg_broken and said(@ar2,"black out from thirst"));
+    check("both needs are capped at the midpoint and the witness is unaffected",srv.accounts.load(A,recovered) and recovered.thirst>=500.0 and recovered.thirst<501.0 and recovered.hunger>=500.0 and recovered.hunger<501.0 and b.health==HEALTH_MAX and !said(@b,"black out from thirst"));
+    ticks(200);ar2.ask_health();ticks(9);check("natural recovery adds one ten-point pulse after three seconds",ar2.health==730);
+    sound_library bank;bank.scan("../client/sounds/");mixers.init();world_audio audio;audio.init(@bank);
+    shower_audio_state sound_state; sound_state.update(@audio,true);int slot=sound_state.id;
+    sound_state.update(@audio,true);check("repeat shower state keeps the same live software audio source",slot>=0 and sound_state.id==slot and audio.playing(slot));
+    sound_state.update(@audio,false);check("leaving stops the owned shower source",!sound_state.active and !audio.playing(slot));
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

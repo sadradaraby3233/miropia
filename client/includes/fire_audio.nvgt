@@ -1,0 +1,59 @@
+/* The snapshot owns the fire loops, not ignition or extinction one-shots.
+ * Those are positioned events from the server, so entering or leaving range
+ * cannot sound like somebody lit or extinguished the fire again. */
+#include "world_audio.nvgt"
+
+const double FIRE_BURN_VOLUME=-3.0;
+const double FIRE_LOW_VOLUME=-8.0;
+
+class heard_fire {
+    uint64 id;
+    int x,y,z;
+    string stage;
+    int slot=-1;
+    double blockage;
+    audio_low_pass_filter@ filter;
+}
+
+class fire_audio {
+    private heard_fire@[] known;
+    uint get_count() const property {return known.length();}
+
+    void clear(){for(uint i=0;i<known.length();i++)audio.stop(known[i].slot);known.resize(0);}
+
+    private double volume_for(const string&in stage){return stage=="low"?FIRE_LOW_VOLUME:FIRE_BURN_VOLUME;}
+    private void start_loop(heard_fire@ f){
+        f.slot=audio.loop_at(f.stage=="low"?"fire/low":"fire/loop",f.x,f.y,f.z,volume_for(f.stage));
+        @f.filter=audio.set_loop_blockage(f.slot,volume_for(f.stage),f.blockage,null);
+    }
+    private heard_fire@ find(uint64 id){for(uint i=0;i<known.length();i++)if(known[i].id==id)return known[i];return null;}
+
+    void update(const string&in packed){
+        uint64[] remaining;
+        string[]@ entries=packed.split(";");
+        for(uint i=0;i<entries.length();i++){
+            string[]@ fields=entries[i].split(",");
+            if(fields.length()<5)continue;
+            uint64 id=uint64(parse_int(fields[0]));string stage=fields[4];
+            if(id==0 or (stage!="burn" and stage!="low") or remaining.find(id)>=0)continue;
+            int x=parse_int(fields[1]),y=parse_int(fields[2]),z=parse_int(fields[3]);
+            double blockage=fields.length()>5?parse_double(fields[5]):0.0;
+            remaining.insert_last(id);
+            heard_fire@ f=find(id);
+            if(@f==null){
+                @f=heard_fire();f.id=id;f.x=x;f.y=y;f.z=z;f.stage=stage;f.blockage=blockage;
+                start_loop(f);known.insert_last(f);continue;
+            }
+            if(f.stage!=stage){
+                if(stage=="low")audio.play_at("fire/settle",x,y,z,0,100,blockage);
+                audio.stop(f.slot);f.stage=stage;f.x=x;f.y=y;f.z=z;f.blockage=blockage;start_loop(f);continue;
+            }
+            if(x!=f.x or y!=f.y or z!=f.z){f.x=x;f.y=y;f.z=z;audio.move_loop(f.slot,x,y,z);}
+            if(abs(f.blockage-blockage)>0.001){f.blockage=blockage;@f.filter=audio.set_loop_blockage(f.slot,volume_for(stage),blockage,f.filter);}
+        }
+        for(int i=int(known.length())-1;i>=0;i--){
+            if(remaining.find(known[i].id)>=0)continue;
+            audio.stop(known[i].slot);known.remove_at(uint(i));
+        }
+    }
+}

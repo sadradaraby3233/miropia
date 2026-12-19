@@ -1,0 +1,122 @@
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+const uint16 PORT=37545;
+const string KEY="content-fixture-key",PASS="Fixture7!x", AUTHOR="contentmaker", USER="contentguest";
+const string ITEM="../server/items/bread.json", NPC="../server/npcs/baker_nilo.json", RECIPE="../server/recipes/clay.json", RULES="../server/data/rules.json";
+const string[] paths={ITEM,NPC,RECIPE,RULES};
+game_server srv;
+session editor,other;
+int failures=0;
+void check(const string&in label,bool ok) { tlog((ok?"  PASS  ":"  FAIL  ")+label); if (!ok) failures++; }
+void pump(uint n=24) { for (uint i=0;i<n;i++) { srv.poll(); srv.broadcast_snapshots(); editor.poll(); other.poll(); wait(4); } }
+void ticks(uint64 n) { uint64 end=srv.tick+n; while(srv.tick<end) pump(1); pump(5); }
+bool said(session@ s,const string&in text) {
+    for(uint i=0;i<s.notices.length();i++) if(s.notices[i].find(text)>=0) return true;
+    return false;
+}
+void clean() {
+    string[] names={AUTHOR,USER};
+    for (uint i=0;i<names.length();i++) {
+        string path="../server/players/"+names[i]+".plinfo";
+        if (file_exists(path)) file_delete(path);
+    }
+}
+bool open_edit(const string&in kind,const string&in id) {
+    editor.edit_content("open",kind,id); pump();
+    return editor.content_ready and editor.content_phase=="open";
+}
+string offer(const string&in first,const string&in second="",const string&in number="") {
+    editor.edit_content("preview","","",first,second,number); pump();
+    return editor.content_phase=="confirm"?editor.content_token:"";
+}
+bool commit(const string&in token) {
+    if (token.empty()) return false;
+    editor.edit_content("apply","","","","","",token); pump();
+    return editor.content_phase=="applied";
+}
+bool write_text(const string&in path,const string&in text) {
+    file f; if (!f.open(path,"wb")) return false;
+    uint n=f.write(text); f.close(); return n==text.length();
+}
+void main() {
+    string[] saved;
+    for(uint i=0;i<paths.length();i++) {
+        string bytes=read_whole(paths[i]);
+        if(bytes.empty() or file_exists(paths[i]+".editor-tmp") or file_exists(paths[i]+".editor-bak") or directory_exists(paths[i]+".editor-tmp")) {
+            check("use only a disposable pristine content fixture",false); tlog("1 FAILURES"); tlog_close(); return;
+        }
+        saved.insert_last(bytes);
+    }
+    clean();
+    check("server loaded editable Eastgate content",srv.start(PORT,KEY,true)); srv.set_quiet();
+    stored_account a; string salt=string_base64_encode(random_bytes(16));
+    validation v=srv.accounts.register(AUTHOR,"editor@example.com",salt,string_hash_sha256(salt+PASS),1994,4,4,a);
+    a.rank="worldwright"; check("Worldwright fixture saved",v.ok and srv.accounts.save(a));
+    editor.sign_in("127.0.0.1",PORT,AUTHOR,PASS);
+    other.create_account("127.0.0.1",PORT,USER,PASS,"player@example.com",1994,4,4);
+    for(uint i=0;i<450 and (!editor.in_world or !other.in_world);i++) pump(1);
+    check("editor and ordinary player joined",editor.in_world and other.in_world);
+    editor.ask_menu("developer"); pump();
+    check("Worldwright can start the live editor",editor.menu_items.find("Live editor|live_editor")>=0);
+    other.edit_content("open","item","bread"); pump();
+    check("ordinary player cannot open the editor",other.content_phase=="error" and other.content_title.find("Builder access")>=0);
+    check("paths and account names cannot select other files",!open_edit("item","../../players/contentmaker"));
+    check("opens existing bread with the current authored fields",open_edit("item","bread") and editor.content_first=="bread" and editor.content_number!="");
+    string token=offer("A test loaf","Fresh from the fixture oven.","0.6");
+    check("preview returns token and exact speech, with no world or disk change",!token.empty() and editor.content_title.find("Fresh from the fixture oven")>=0 and read_whole(ITEM)==saved[0] and srv.items.display_of("bread")=="bread");
+    other.edit_content("apply","","","","","",token); pump();
+    check("a different client cannot apply the editor's token",other.content_phase=="error" and read_whole(ITEM)==saved[0]);
+    bool blocked=directory_create(ITEM+".editor-tmp");
+    check("a real save block prevents both disk and live edit",blocked and !commit(token) and read_whole(ITEM)==saved[0] and srv.details.get("bread").weight<0.4);
+    if(blocked) directory_delete(ITEM+".editor-tmp");
+    open_edit("item","bread"); token=offer("A test loaf","Fresh from the fixture oven.","0.6");
+    check("item can be saved once its write path recovers",commit(token) and srv.items.display_of("bread")=="A test loaf" and srv.details.get("bread").weight>0.59);
+    json_object@ changed=parse_json(read_whole(ITEM));
+    check("the edit preserves item identity, size, use and class",field_string(changed,"name")=="bread" and field_string(changed,"class")=="food" and changed.is_object("size") and field_int(changed.get_object("use"),"hunger_restore")==40);
+    check("a token cannot be spent twice",!commit(token));
+    srv.give(USER,"bread"); other.ask_inventory(); pump();
+    check("a connected client hears the new name and weight in its bag",other.carrying.find("bread,1,0.6,A test loaf")>=0);
+    check("opens real person's dialogue, not animals",open_edit("npc","baker_nilo") and editor.content_first.find("walk")>=0);
+    npc@ nilo=srv.npcs.by_id("baker_nilo");
+    token=offer("The fixture baker is still here.","");
+    int x=nilo.x,y=nilo.y;uint64 before=srv.tick;
+    bool applied=commit(token);
+    // The baker keeps walking while the content server processes requests.
+    // Allow paced movement, but never a reload jump or change to his handle.
+    int paced=int((srv.tick-before)/WALK_STEP_TICKS)+1;
+    check("NPC update preserves the live walker and removes a blank greeting",applied and srv.npcs.by_id("baker_nilo") is nilo
+        and abs(nilo.x-x)<=paced and abs(nilo.y-y)<=paced and !nilo.lines.exists("greet"));
+    srv.teleport(USER,nilo.x,nilo.y,90,nilo.z); pump();other.pick_menu("person:baker_nilo","talk");pump();
+    check("normal player hears the edited dialogue live",said(@other,"The fixture baker is still here."));
+    check("opens the same authored clay recipe",open_edit("recipe","clay") and editor.content_first.find("dirt:1")>=0);
+    check("rejects a third unit in a two-hand recipe",offer("mud:2,dirt:1","","2").empty());
+    token=offer("mud:1,dirt:1","","2");
+    check("recipe update saves and changes the live craft",commit(token) and srv.recipes.result_named("clay").makes==2);
+    srv.give(USER,"mud"); srv.give(USER,"dirt"); other.use_hand(0,"mud"); other.use_hand(1,"dirt"); pump(); other.interact(); pump();
+    check("craft produces one clay in hand and one in the bag",other.left_hand=="clay" and other.carrying.find("clay,1,")>=0);
+    check("opens real survival rules",open_edit("rules","rules"));
+    check("rules reject nonnumeric input",offer("NaN","4").empty());
+    token=offer("120","0");
+    string manual=saved[3]+"\n";
+    bool changed_outside=write_text(RULES,manual);
+    check("an outside file change invalidates a confirmed preview without overwrite",changed_outside and !commit(token) and read_whole(RULES)==manual);
+    open_edit("rules","rules"); token=offer("120","0");
+    check("new survival rates save",commit(token) and field_int(parse_json(read_whole(RULES)),"thirst_per_minute")==120);
+    ticks(145); other.ask_thirst(); other.ask_hunger(); pump();
+    int thirsty=0;
+    for (uint i=0;i<other.notices.length();i++) if (other.notices[i].starts_with("Thirst ")) {
+        string[]@ answer=other.notices[i].split(" "); if (answer.length()>2) thirsty=parse_int(answer[1]);
+    }
+    check("the live simulation uses the edited rates",thirsty>=4 and said(@other,"Hunger 0 of 1000."));
+    srv.shutdown();
+    // Emulate an interrupted file replacement after the old file was moved.
+    bool interrupted=file_move(ITEM,ITEM+".editor-bak");
+    game_server cold;
+    check("cold server restarts and recovers authored backup",interrupted and cold.start(PORT+1,KEY,true) and file_exists(ITEM)); cold.set_quiet();
+    check("cold server restores the saved item, dialogue, and recipe",cold.items.display_of("bread")=="A test loaf" and cold.npcs.by_id("baker_nilo").line_for("default")=="The fixture baker is still here." and cold.recipes.result_named("clay").makes==2);
+    cold.shutdown(); clean();
+    bool repaired=true;
+    for(uint i=0;i<paths.length();i++) repaired=write_text(paths[i],saved[i]) and repaired;
+    check("all authored fixture bytes restored",repaired);
+    tlog(failures==0?"ALL PASS":failures+" FAILURES"); tlog_close();
+}

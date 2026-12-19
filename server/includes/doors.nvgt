@@ -1,0 +1,183 @@
+/* doors.nvgt - walls that can be opened, and the thresholds they make.
+ *
+ * aidocks/03 section 5: a door is a SOLID area that stops being solid when
+ * open. There is nothing to teleport through, because the world is one
+ * continuous coordinate space.
+ *
+ * The mechanism is the one Vengeance of the Mocking Jay uses and it is the
+ * right one: the door's area is added to the coordinate map like any wall,
+ * and opening it calls unframe() so the map stops reporting it; closing calls
+ * reframe(). Both are verified on coordinate_map_area in NVGT's map.cpp.
+ *
+ * ONE DEFINITION, THREE CONSEQUENCES
+ * ----------------------------------
+ * A door is written once, as two corners in whole units. From that one
+ * declaration come all three of the things a door is:
+ *
+ *   the solid    -- the tiles it blocks while shut
+ *   the opening  -- the tiles that become walkable when it opens
+ *   the doorway  -- the tiles that announce themselves as a threshold
+ *
+ * They are the same tiles. Not "kept in step with each other" -- the same
+ * ones, read off the same six numbers, so there is no arithmetic that could
+ * come out differently for one of them. A door three units wide is three
+ * units of solid, three units of opening and three units of doorway, and
+ * there is no way to write a map in which that is not true.
+ *
+ * That is the whole fix for the bug where a door announced a three-unit
+ * opening and only the middle unit could be walked through. The opening was
+ * the door's tiles minus a body's radius on each side; the announcement was
+ * the door's tiles. Two derivations, two answers. Now there is one.
+ *
+ * Server authority, as with everything: a client asks to toggle, the server
+ * checks the player is actually beside the door, applies it, and tells
+ * everyone. A door somebody opened is open for everybody.
+ */
+
+#include "world.nvgt"
+
+/* How far from the door you can still work it, in units.
+ *
+ * Two, so you can open a door from the tile in front of it or from one
+ * diagonally off the corner of a wide one. Measured to the nearest tile of the
+ * door rather than to its centre, so a wide door is reachable along its whole
+ * length instead of only in the middle.
+ */
+const int DOOR_REACH = 2;
+
+class door {
+	int index = 0;
+	string name;
+	string material;
+	int minx, maxx, miny, maxy, minz, maxz;
+	bool is_open = false;
+	coordinate_map_area@ area;
+	/* The threshold this door makes, generated from the bounds above.
+	 *
+	 * Held here rather than looked up, because the door is what keeps it
+	 * correct: move or resize the door and the doorway moves with it, in
+	 * set_bounds, in one place.
+	 */
+	coordinate_map_area@ doorway;
+
+	// The centre tile, for hearing the door from where it is.
+	int get_cx() const property { return (minx + maxx) / 2; }
+	int get_cy() const property { return (miny + maxy) / 2; }
+	int get_cz() const property { return (minz + maxz) / 2; }
+
+	// How many tiles wide the opening is, along whichever axis it runs.
+	int get_width() const property {
+		int wx = maxx - minx + 1, wy = maxy - miny + 1;
+		return wx > wy ? wx : wy;
+	}
+
+	/* Which way the door faces: true if you walk through it along y.
+	 *
+	 * The thin axis is the way through, because a door is a slab across an
+	 * opening. A square door is treated as running along x, which is
+	 * arbitrary and harmless -- nothing downstream distinguishes them.
+	 */
+	bool get_through_y() const property { return (maxy - miny) < (maxx - minx); }
+
+	bool within_reach(int x, int y, int z) const {
+		// Distance to the nearest tile of the door, not to its centre, so a
+		// long door is reachable along its whole length.
+		int dx = x < minx ? minx - x : (x > maxx ? x - maxx : 0);
+		int dy = y < miny ? miny - y : (y > maxy ? y - maxy : 0);
+		int dz = z < minz ? minz - z : (z > maxz ? z - maxz : 0);
+		return dx * dx + dy * dy + dz * dz <= DOOR_REACH * DOOR_REACH;
+	}
+
+	// Whether this tile is part of the opening this door controls.
+	bool covers(int x, int y, int z) const {
+		return x >= minx and x <= maxx and y >= miny and y <= maxy
+		   and z >= minz and z <= maxz;
+	}
+
+	void apply() {
+		if (@area == null) return;
+		if (is_open) area.unframe(); else area.reframe();
+	}
+
+	/* Move or resize the door, taking its threshold with it.
+	 *
+	 * The one place that changes a door's shape, so the doorway cannot be
+	 * left behind where the door used to be. A builder that edits a door
+	 * calls this and gets both.
+	 */
+	void set_bounds(int x1, int y1, int z1, int x2, int y2, int z2) {
+		minx = x1 < x2 ? x1 : x2;  maxx = x1 < x2 ? x2 : x1;
+		miny = y1 < y2 ? y1 : y2;  maxy = y1 < y2 ? y2 : y1;
+		minz = z1 < z2 ? z1 : z2;  maxz = z1 < z2 ? z2 : z1;
+		if (@area != null)
+			area.set_area(float(minx), float(maxx), float(miny), float(maxy),
+			              float(minz), float(maxz));
+		if (@doorway != null)
+			doorway.set_area(float(minx), float(maxx), float(miny), float(maxy),
+			                 float(minz), float(maxz));
+		apply();
+	}
+}
+
+class door_registry {
+	door@[] all;
+
+	door@ add(world@ w, const string&in name, const string&in material,
+	          int minx, int maxx, int miny, int maxy, int minz, int maxz) {
+		door@ d = door();
+		d.index = int(all.length());
+		d.name = name;
+		d.material = material;
+		d.minx = minx; d.maxx = maxx; d.miny = miny; d.maxy = maxy;
+		d.minz = minz; d.maxz = maxz;
+		@d.area = w.add_solid_ref(name, minx, maxx, miny, maxy, minz, maxz, material);
+		d.is_open = false;
+		d.apply();
+		all.insert_last(@d);
+		return d;
+	}
+
+	// The nearest door the player can reach, or null.
+	door@ reachable(int x, int y, int z) {
+		door@ best = null;
+		int best_d = 0x7fffffff;
+		for (uint i = 0; i < all.length(); i++) {
+			door@ d = all[i];
+			if (!d.within_reach(x, y, z)) continue;
+			int dx = d.cx - x, dy = d.cy - y;
+			int dist = dx * dx + dy * dy;
+			if (dist < best_d) { best_d = dist; @best = @d; }
+		}
+		return best;
+	}
+
+	// The door whose opening covers this tile, or null.
+	door@ covering(int x, int y, int z) {
+		for (uint i = 0; i < all.length(); i++)
+			if (all[i].covers(x, y, z)) return all[i];
+		return null;
+	}
+
+	// "index,open;index,open" -- what a joining client needs to know.
+	string serialise_states() const {
+		string s;
+		for (uint i = 0; i < all.length(); i++) {
+			if (!s.empty()) s += ";";
+			s += all[i].index + "," + (all[i].is_open ? "1" : "0");
+		}
+		return s;
+	}
+
+	// "index,name,material,cx,cy,cz;..." -- positions, so the client can
+	// hear a door where it is.
+	string serialise_positions() const {
+		string s;
+		for (uint i = 0; i < all.length(); i++) {
+			door@ d = all[i];
+			if (!s.empty()) s += ";";
+			s += d.index + "," + d.name + "," + d.material + ","
+				+ d.cx + "," + d.cy + "," + d.cz;
+		}
+		return s;
+	}
+}

@@ -1,0 +1,37 @@
+#include "harness.nvgt"
+#include "../client/includes/bag_ui.nvgt"
+const uint16 PORT=37618;
+const string A="inventoryalpha",B="inventorybravo",PASS="Fixture7!x";
+game_server srv;session a,b,ar;
+int failures=0;
+void check(const string&in label,bool pass){tlog((pass?"  PASS  ":"  FAIL  ")+label);if(!pass)failures++;}
+void pump(){srv.poll();srv.broadcast_snapshots();a.poll();b.poll();ar.poll();wait(4);}
+void ticks(uint count){uint64 end=srv.tick+count;while(srv.tick<end)pump();}
+string path(const string&in who){return "../server/players/"+who+".plinfo";}
+void clean(){if(file_exists(path(A)))file_delete(path(A));if(file_exists(path(B)))file_delete(path(B));}
+bool said(session@ c,const string&in clue){for(uint i=0;i<c.notices.length();i++)if(c.notices[i].find(clue)>=0)return true;return false;}
+int how_many(session@ c,const string&in kind){bag_entry@[]@ bag=parse_bag(c.carrying);for(uint i=0;i<bag.length();i++)if(bag[i].item==kind)return bag[i].count;return 0;}
+void main(){
+    check("plain Enter drops, Shift+Enter fills only a mug, and other modifiers do not drop",bag_enter_action("book",false,false,false)=="drop" and bag_enter_action("mug",true,false,false)=="filled_mug" and bag_enter_action("book",true,false,false).empty() and bag_enter_action("mug",true,true,false).empty());
+    string label="Mug, names; فنجان";bag_entry@[]@ decoded=parse_bag("mug,2,0.3,"+track_pack_label(label));
+    check("inventory preserves a punctuation-rich display label and a stable kind",decoded.length()==1 and decoded[0].display==label and decoded[0].item=="mug");
+    clean();check("server starts",srv.start(PORT,"inventory-actions-fixture-key",true));srv.set_quiet();
+    a.create_account("127.0.0.1",PORT,A,PASS,A+"@example.com",1994,4,4);b.create_account("127.0.0.1",PORT,B,PASS,B+"@example.com",1994,4,4);
+    for(uint i=0;i<400 and (!a.in_world or !b.in_world);i++)pump();check("two players enter",a.in_world and b.in_world);
+    a.leave();ticks(28);stored_account seed;bool saved=srv.accounts.load(A,seed);seed.thirst=400;seed.health=850;saved=saved and srv.accounts.save(seed);
+    ar.sign_in("127.0.0.1",PORT,A,PASS);for(uint i=0;i<400 and !ar.in_world;i++)pump();check("saved fixture loads depleted health and thirst",saved and ar.in_world and ar.health<900);
+    srv.teleport(A,62,52,90,0);srv.teleport(B,62,54,90,0);ticks(11);
+    srv.give(A,"juice_box",2);srv.give(A,"health_pill");ar.use_hand(0,"juice_box");ar.use_hand(1,"health_pill");ticks(11);
+    ar.use_selected(0,true);ticks(15);
+    check("contextual Space uses medicine from the other hand before the selected drink",ar.left_hand=="juice_box" and ar.right_hand.empty() and ar.health>=950 and said(@ar,"You take the health pill"));
+    ar.use_selected(0,false,true);ticks(15);ar.ask_inventory();ticks(8);stored_account drank;
+    check("explicit left-hand use drinks just that carton, never the unopened bag copy",ar.left_hand.empty() and how_many(@ar,"juice_box")==1 and srv.accounts.load(A,drank) and drank.thirst<360 and said(@ar,"You drink the juice box") and !said(@b,"You drink the juice box"));
+    srv.give(A,"mug");srv.give(A,"water",2);srv.give(A,"bread");ar.use_hand(0,"bread");ticks(8);ar.use_selected(1,false,true);ticks(12);
+    check("using an explicitly empty hand never consumes the other hand's item",ar.left_hand=="bread" and said(@ar,"That hand is empty"));
+    ar.use_selected(1,true);ticks(13);check("ordinary Space can eat what the other hand is holding",ar.left_hand.empty() and said(@ar,"You eat bread"));
+    ar.drop("mug",true);ticks(14);world_item@ mug=srv.items.nearest_within(63,52,0,1);
+    check("a filled mug costs one bag mug and exactly one serving of water",@mug!=null and mug.kind=="mug" and mug.offered_by==A and mug.water_servings==1 and how_many(@ar,"mug")==0 and how_many(@ar,"water")==1);
+    srv.teleport(A,22,16,90,0);ticks(10);ar.use_selected(0,true);ticks(14);
+    check("Space reads a reachable sign when the hands have no higher-priority use",said(@ar,"Eastgate is east along this road"));
+    srv.shutdown();clean();tlog(failures==0?"ALL PASS":failures+" FAILURES");tlog_close();
+}

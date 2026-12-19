@@ -1,0 +1,27 @@
+/* harness.nvgt - test output that survives a console-less interpreter.
+ *
+ * Windows Defender quarantined nvgt.exe as a false positive (it bundles a stub
+ * and packs scripts into binaries, which trips packer heuristics). nvgtw.exe
+ * still runs scripts but is the windowed build, so it has no stdout and
+ * println() goes nowhere.
+ *
+ * tlog() writes to a file as well as the console, so the suite works under
+ * either interpreter. tools/run_tests.py reads the file when stdout is empty.
+ */
+
+const string TEST_LOG = "_testout.txt";
+file _log_handle;
+bool _log_ready = false;
+
+void tlog(const string&in line) {
+	if (!_log_ready) {
+		_log_handle.open(TEST_LOG, "wb");
+		_log_ready = true;
+	}
+	_log_handle.write(line + "\n");
+	println(line);
+}
+
+void tlog_close() {
+	if (_log_ready) { _log_handle.close(); _log_ready = false; }
+}

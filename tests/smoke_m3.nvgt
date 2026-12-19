@@ -1,0 +1,125 @@
+// Containers, what the world says is around you, and the day cycle.
+#include "harness.nvgt"
+#include "../client/includes/session.nvgt"
+
+int failures = 0;
+void check(const string&in label, bool ok, const string&in detail = "") {
+	tlog((ok ? "  PASS  " : "  FAIL  ") + label + (detail.empty() ? "" : "  -> " + detail));
+	if (!ok) failures++;
+}
+game_server srv;
+const uint16 PORT = 37455;
+void pump(session@ a, uint n = 40) {
+	for (uint i = 0; i < n; i++) { srv.poll(); srv.broadcast_snapshots(); a.poll(); wait(5); }
+}
+string last_notice(session@ s) {
+	return s.notices.length() > 0 ? s.notices[s.notices.length() - 1] : "(nothing)";
+}
+
+void main() {
+	tlog("== THE DAY ==");
+	check("a game day lasts 24 real minutes", TICKS_PER_GAME_DAY==86400);
+	check("Eastgate starts at 8 in the morning",game_hour(0)==8 and time_of_day_name(0)=="morning");
+	check("one real minute advances one game hour",game_hour(TICKS_PER_GAME_HOUR)==9);
+	check("midday arrives four minutes after startup",time_of_day_name(4*TICKS_PER_GAME_HOUR)=="midday");
+	check("eight in the evening comes at twelve minutes",game_hour(TICKS_PER_GAME_DAY/2)==20 and time_of_day_name(TICKS_PER_GAME_DAY/2)=="evening");
+	check("midnight is night",game_hour(16*TICKS_PER_GAME_HOUR)==0 and time_of_day_name(16*TICKS_PER_GAME_HOUR)=="night");
+	check("the full cycle returns to opening",game_hour(TICKS_PER_GAME_DAY)==8);
+	tlog("");
+
+	tlog("== CONTAINERS ==");
+	string acct = "../server/players/packer.plinfo";
+	if (file_exists(acct)) file_delete(acct);
+	srv.start(PORT, "testkey0123456789testkey0123456789", true);
+	srv.set_quiet();
+	session a;
+	a.create_account("127.0.0.1", PORT, "packer", "Hunter2!x", "p@e.com", 1990, 1, 1);
+	for (uint i = 0; i < 300 and !a.in_world; i++) { srv.poll(); a.poll(); wait(5); }
+	check("signed in", a.in_world, a.failure);
+	a.notices.resize(0);
+	a.ask_time();
+	for (uint i = 0; i < 40; i++) { srv.poll(); a.poll(); wait(5); }
+	bool told = false;
+	for (uint i = 0; i < a.notices.length(); i++) if (a.notices[i].lower().find("it is") >= 0) told = true;
+	check("C asks the server what time it is", told, a.notices.length() > 0 ? a.notices[a.notices.length() - 1] : "(nothing)");
+	tlog("");
+
+	srv.teleport("packer", 42, 16, 0.0); pump(@a, 12);
+	/* A box in one hand, a mug in the other.
+	 *
+	 * Both go to the bag when picked up -- everything does -- and both come
+	 * out of it into a hand, which is the one route there is.
+	 */
+	srv.drop_in_front("packer", "box");
+	a.pick_up(0); pump(@a, 20);
+	srv.drop_in_front("packer", "mug");
+	a.pick_up(1); pump(@a, 20);
+	a.use_hand(0, "box"); pump(@a, 20);
+	a.use_hand(1, "mug"); pump(@a, 20);
+	check("holding a box and a mug", a.left_hand == "box" and a.right_hand == "mug",
+		"[" + a.left_hand + "] [" + a.right_hand + "]");
+
+	tlog("-- filling it needs both hands --");
+	// T is the interaction key: a container in one hand and something in the
+	// other puts it in. The server reads its own hands, so nothing is sent.
+	a.notices.resize(0);
+	a.interact();
+	pump(@a);
+	check("the mug went in", last_notice(@a).find("into box") >= 0, last_notice(@a));
+	check("the hand is empty again", a.right_hand.empty(), "[" + a.right_hand + "]");
+	tlog("");
+
+	tlog("-- and it remembers what is inside --");
+	a.notices.resize(0);
+	a.take_out(1, "");
+	pump(@a);
+	check("lists the contents", last_notice(@a).find("mug") >= 0, last_notice(@a));
+	a.notices.resize(0);
+	a.take_out(1, "mug");
+	pump(@a);
+	check("takes it back out", a.right_hand == "mug", "[" + a.right_hand + "]");
+	a.notices.resize(0);
+	a.take_out(1, "mug");
+	pump(@a);
+	check("but only once", last_notice(@a).find("none of that") >= 0
+		or last_notice(@a).find("full") >= 0, last_notice(@a));
+	tlog("");
+
+	tlog("-- a mug is not a container --");
+	/* Box in the left hand, mug in the right. The box is the container, so
+	 * interacting puts the mug in it rather than the other way round -- there
+	 * is no way to ask for the impossible direction, which is the point of one
+	 * key deciding from what is held.
+	 */
+	a.notices.resize(0);
+	a.interact();
+	pump(@a);
+	check("the container takes the mug, not the reverse",
+		last_notice(@a).find("into box") >= 0, last_notice(@a));
+	tlog("");
+
+	srv.teleport("packer", srv.spawn_x, srv.spawn_y, srv.spawn_facing); pump(@a, 12);
+	tlog("== WHAT IS AROUND YOU, WITHOUT WALKING INTO IT ==");
+	/* The R scan is gone -- R sits down now, and the radar sound it used went
+	 * to the bike, where it warns a rider of a wall ahead. What is left of
+	 * "what is around me" is the world query itself, which the trackables
+	 * menus are built on, so it is checked here rather than through a packet.
+	 */
+	srv.items.drop("book", a.x + 2.0, a.y, a.z, 1);
+	srv.items.drop("stone", a.x, a.y + 3.0, a.z, 1);
+	world_item@[]@ near = srv.items.within(a.x, a.y, a.z, 10.0);
+	check("loose things nearby are findable", near.length() >= 2, "" + near.length());
+	// The bedroom has a bed and a wardrobe in it. Standing inside, both are
+	// found by asking the world rather than by bumping into them.
+	coordinate_map_area@[]@ solid = srv.w.scan(2.0, 1.0, 0.0, 10.0);
+	string names;
+	for (uint i = 0; i < solid.length(); i++) names += solid[i].data1 + " ";
+	check("and so is something solid",
+		names.find("bed") >= 0 or names.find("wall") >= 0 or names.find("wardrobe") >= 0,
+		"[" + names + "]");
+	tlog("");
+
+	a.leave(); srv.shutdown();
+	tlog(failures == 0 ? "ALL PASS" : (failures + " FAILURES"));
+	tlog_close();
+}

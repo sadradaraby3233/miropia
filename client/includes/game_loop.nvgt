@@ -1,0 +1,1533 @@
+/* game_loop.nvgt - in the world: keys in, sound out.
+ *
+ * run_game() is the loop; drain_session() turns what the server said this
+ * iteration into audio; the rest are the things a key does. No game state
+ * lives here -- the server is master -- only what the player is hearing and
+ * what they last pressed.
+ *
+ * Uses the globals in main.nvgt: link, me, audio, ui, config, clock, wheels,
+ * ambience, bag.
+ */
+
+const double TURN_STEP_DEFAULT = 45.0;
+// The wall being walked into, so it is heard once rather than once a step.
+string bumping = "";
+/* The camera: a point moved around from where you stand, hearing what is
+ * there. Held G plus the arrows; page up and down for height. Absolute
+ * compass directions, like the map itself, so "up" is always north.
+ */
+// The camera point, in whole units like everything else in the world.
+int cam_x = 0, cam_y = 0, cam_z = 0;
+// When the world filter was last advanced, so it moves at the tick rate
+// however many iterations went by without one.
+uint64 last_filter_tick = 0;
+bool cam_open = false;
+// A held arrow keeps the camera moving, this often.
+const uint64 CAMERA_REPEAT_TICKS = 6;
+uint64 last_cam_move = 0;
+
+/* Running is a toggle, not a held shift.
+ *
+ * Shift belongs to the spire now (aidocks/02). That is a real trade: holding
+ * shift to run is what most games do. But a modifier cannot be in two places,
+ * and of the two, running is the one that works as a state -- you decide to
+ * run and then walk about, rather than deciding it afresh every step.
+ */
+bool running_toggle = false;
+// Between pressing jump and landing. Local, so the jump sound cannot be
+// spammed by a key the server is refusing; a refused jump clears it.
+bool in_air = false;
+uint64 jump_pressed_tick = 0;
+// How many ticks before the cadence a held key asks for the next step.
+const uint64 STEP_ASK_EARLY_TICKS = 3;
+// When the client last asked for a step. Starts at zero, which reads as
+// "never", so the very first press steps immediately -- the same trick as the
+// reference's move_timer starting elapsed.
+uint64 last_step_request = 0;
+// Double-tap detection on the hand keys, as in the reference.
+uint64 last_hand_tap_tick = 0;
+int last_hand_tapped = -1;
+const uint64 HAND_DOUBLE_TAP_TICKS = 12;
+// The last statement the server accepted, so it can be copied out.
+string last_built = "";
+
+/* Which way a tracked thing lies, in words.
+ *
+ * rotation.nvgt's calculate_x_y_angle gives the bearing relative to the way we
+ * face, and calculate_x_y_string3d turns that into "in front and slightly off
+ * to the right" -- and prefixes above or below when it is not on our level.
+ * Relative to facing rather than to the compass on purpose: "to your right" is
+ * something you can act on without first working out which way north is.
+ */
+string tracked_bearing(int tx, int ty, int tz) {
+	double angle = calculate_x_y_angle(me.x, me.y, tx, ty, me.facing);
+	string where = calculate_x_y_string3d(angle, me.z, tz);
+	// Within a metre the angle is meaningless and the helper returns nothing,
+	// which would leave a gap in the sentence.
+	return where.empty() ? "right here" : where;
+}
+
+/* Is a screen already holding the keyboard?
+ *
+ * Every screen in the client now pumps the world while it waits, which is what
+ * keeps the connection alive -- and it also means anything the pump does can
+ * reach back into the code that opened the screen. This is the one question
+ * that stops a second screen being opened on top of the first.
+ */
+#include "../../shared/landmark_cue.nvgt"
+#include "social_ui.nvgt"
+#include "server_info.nvgt"
+#include "desktop_controls.nvgt"
+#include "shower_audio.nvgt"
+shower_audio_state shower_loop;
+desktop_duck_state desktop_duck;
+bool world_press(int key,const string&in name,bool modifiers=false){return link.control_on(name) and input.pressed(MODE_GAMEPLAY,key,modifiers);}
+bool world_hold(int key,const string&in name){return link.control_on(name) and input.held(MODE_GAMEPLAY,key);}
+void update_desktop_duck() {
+    bool keyboard=input.owns(MODE_GAMEPLAY) and is_window_active();
+    bool chord=input.ctrl_down() and !input.shift_down() and !input.alt_down() and world_hold(KEY_DOWN,"Down");
+    int change=desktop_duck.update(chord,keyboard and link.in_world and !link.riding);
+    if(change!=0 and link.in_world)say(change>0?"Ducking.":"Unducked.",SPEECH_RESPONSE);
+}
+bool landmark_screen_busy=false;
+bool screen_is_open() { return ui.running or bag.busy or live_content_busy or help_desk_busy or workshop_busy or landmark_screen_busy or social_screen_busy or world_help_busy; }
+
+/* A menu the server built, shown, and the choice sent back.
+ *
+ * Generic on purpose: the server names the menu, fills the items and decides
+ * what a choice means. Two of them need an item chosen out of the bag
+ * afterwards, and the bag is a screen this side already has.
+ */
+void show_server_menu() {
+	string which = link.menu_name;
+	if (which == "give" or which == "barter" or which.starts_with("give:") or which.starts_with("barter:")) {
+		int colon=which.find(":");string npc=colon<0?"":which.substr(colon+1);
+		string item=bag.choose_one(link.menu_intro);
+		if(item.empty())return;
+		if(which=="give" or which.starts_with("give:"))link.give_item(item,npc);
+		else link.barter_item(item,npc);
+		return;
+	}
+	if (link.menu_items.empty()) return;
+	ui.reset(link.menu_intro.empty() ? "Choose" : link.menu_intro);
+	string[]@ lines = link.menu_items.split(ascii_to_character(10));
+	for (uint i = 0; i < lines.length(); i++) {
+		int bar = lines[i].find("|");
+		if (bar <= 0) continue;
+		ui.add(lines[i].substr(0, bar), lines[i].substr(bar + 1));
+	}
+	string chosen = ui.run(@clock);
+	if (chosen.empty() or which == CRAFTING_BOOK_KIND) return;
+	if (which.starts_with("ticket:") and handle_help_desk_choice(chosen)) return;
+	if (which.starts_with("workshop:") and chosen=="discard") {
+		ui.reset("Discard your activity draft?");ui.add("Keep drafting","no");ui.add("Discard","yes");
+		if (ui.run(@clock)!="yes") return;
+	}
+	if (which.starts_with("work:") and chosen.starts_with("cancel:")) {
+		ui.reset("Abandon this assignment without pay?");ui.add("Keep working","no");ui.add("Abandon","yes");
+		if (ui.run(@clock)!="yes") return;
+	}
+	if (which.starts_with("activity:") and chosen.starts_with("leave:")) {
+		ui.reset("Leave this activity without pay?"); ui.add("Keep going","no"); ui.add("Leave activity","yes");
+		if (ui.run(@clock)!="yes") return;
+	}
+	if (which=="developer" and chosen=="live_editor") { open_live_content_editor(); return; }
+	if (which=="developer" and chosen=="authored_files") { open_authored_content_editor(); return; }
+	if (which=="developer" and chosen=="builder") {
+		link.menu_fresh=false;
+		link.ask_menu("builder");
+		ask_for(WAITING_BUILDER);
+		return;
+	}
+	if(which.starts_with("person:") and chosen=="trade") { link.trader_fresh=false;ask_for(WAITING_TRADE); }
+	link.pick_menu(which, chosen);
+}
+
+/* The beacon at whatever is being followed.
+ *
+ * One looping sound, at the thing, for as long as it is being followed. Quiet,
+ * because it is under everything else for minutes at a time and is meant to be
+ * walked towards rather than listened to.
+ */
+const double TRACK_BEACON_VOLUME = -16.0;
+int track_beacon = -1;
+
+void place_tracking_beacon(int x, int y, int z) {
+	if (track_beacon >= 0 and audio.playing(track_beacon)) {
+		audio.move_loop(track_beacon, x, y, z);
+		return;
+	}
+	track_beacon = audio.loop_at("ui/tracking", x, y, z, TRACK_BEACON_VOLUME);
+}
+
+void stop_tracking_beacon() {
+	if (track_beacon < 0) return;
+	audio.stop(track_beacon);
+	track_beacon = -1;
+}
+
+/* A distance, said the way this player asked for it.
+ *
+ * Takes whole units, because that is what the world holds and what crosses the
+ * wire. Which words come out is the Values setting's business, and the
+ * conversion happens here at the moment of speaking -- see shared/measure.nvgt
+ * for why it happens nowhere earlier.
+ *
+ * A unit is also one press of an arrow key, so in coordinate units the number
+ * is exactly how many steps away the thing is.
+ */
+string distance_in_words(int units) {
+	if (units <= 0) return "right here";
+	return say_distance(units, config.sizing_metric);
+}
+
+/* Take whatever the connection reported this iteration and turn it into sound.
+ *
+ * The client owns none of this. It is told where it is, what it hit and who
+ * said what, and its whole job is deciding what that should sound like.
+ */
+void drain_session() {
+	for(uint i=0;i<link.npc_speech_events.length();i++) {
+		json_object@ event=link.npc_speech_events[i];uint64 voice=uint64(field_double(event,"voice"));string mode=field_string(event,"mode");
+		if(mode=="stop") { output.stop_npc_ambient(voice);continue; }
+		string words=field_string(event,"who")+", "+field_string(event,"distance")+", says: "+field_string(event,"text");
+		if(mode=="warning")say(words,SPEECH_CRITICAL);
+		else if(!screen_is_open())output.say_npc_ambient(voice,words);
+	}
+	link.npc_speech_events.resize(0);
+	if(@link.landmark_direction!=null and !screen_is_open()) {
+		json_object@ guide=link.landmark_direction;@link.landmark_direction=null;
+		say(landmark_cue(field_string(guide,"name"),field_int(guide,"dx"),field_int(guide,"dy"),field_int(guide,"dz"),field_double(guide,"facing"),config.sizing_metric),SPEECH_RESPONSE);
+	}
+	weather_audio.set(link.weather_kind,link.weather_roof);weather_audio.step(clock.tick_count);
+    shower_loop.update(@audio,link.showering);
+	if(!link.weather_announce.empty()) {
+		if(!screen_is_open())say(link.weather_announce,SPEECH_AMBIENT);
+		link.weather_announce="";
+	}
+	me.x = link.x; me.y = link.y; me.z = link.z; me.facing = link.facing;
+	if (!link.surface.empty()) me.current_surface = link.surface;
+	audio.listener(me.x, me.y, me.z, me.facing);
+
+	if (link.blocked_this_tick) {
+		/* Heard, never spoken -- and heard once. A held key keeps asking at
+		 * walking cadence and the server keeps saying "blocked", but you hit
+		 * the wall one time. Stepping, turning or letting go of the key
+		 * clears it, so walking into the same wall again bumps again.
+		 */
+		string wall = link.blocker_material + "@" + link.blocker_x + "," + link.blocker_y;
+		if (wall != bumping) {
+			audio.play_at("walls/" + link.blocker_material, link.blocker_x, link.blocker_y, me.z);
+			bumping = wall;
+		}
+		me.reset_steps();
+	} else if (me.advance_step(link.travelled, STEP_LENGTH)) {
+		bumping = "";
+		// Your own steps are you, not a point in the room: stationary, as the
+		// reference plays them. Everyone else's are 3D, at them, below.
+		audio.play_own("tiles/" + me.current_surface);
+		// Something dragged scrapes along behind every step.
+		if (!link.dragging.empty()) audio.play_own("player/drag", -4.0);
+	}
+	// Trying to walk while seated: the body shifts, at step cadence.
+	if (link.seated_this_tick) audio.play_own("player/bodymove", -6.0);
+	// The start of a fall from anywhere but a jump. The landing is the surface's.
+	/* Falling: the world goes dull for as long as you are in the air.
+	 *
+	 * The sound of falling is only half of it. The other half is that the
+	 * world stops being a place you are standing in -- which is the thing a
+	 * filter can say and a sound effect cannot. See world_filter.nvgt.
+	 */
+	if (link.falling_this_tick) {
+		audio.play_own("player/fall");
+		body_audio.close_to(FILTER_FALLING, FILTER_FALL_TICKS);
+	}
+
+	/* Hitting the ground clears the muffling at once.
+	 *
+	 * A landing is an ending, and a world that faded back in over half a
+	 * second would sound like a swoon rather than like arriving.
+	 */
+	if (link.landed_this_tick) {
+		body_audio.snap_to(0.0);
+		in_air = false;
+		audio.play_own("tiles/" + me.current_surface + "/land");
+	}
+
+	// The bike: loops that follow speed, one-shots for what it just did.
+	wheels.update(link.riding, link.bike_speed, link.bike_pedalling, link.bike_events,
+	              me.current_surface,link.vehicle_kind,link.bike_top_speed,link.bike_airborne);
+	/* And the radar, which quickens as a wall comes up. After update(), which
+	 * is what tells it how fast we are going -- a radar pinging at a wall you
+	 * are stopped beside is telling you nothing.
+	 */
+	wheels.radar(link.riding, link.bike_clear, clock.tick_count);
+	link.bike_events = 0;
+
+	/* Other people are heard walking, from where they actually are.
+	 *
+	 * Rendered a tenth of a second behind the newest snapshot and interpolated
+	 * between samples, because a position that jumps every snapshot wobbles
+	 * audibly through HRTF. Their footsteps use their surface, not ours, so
+	 * someone crossing gravel sounds like gravel even if you are on carpet.
+	 */
+	link.set_tick(clock.tick_count);
+	for (uint i = 0; i < link.others.length(); i++) {
+		remote_player@ o = link.others[i];
+		double moved = o.advance_render(clock.tick_count, REMOTE_INTERP_DELAY_TICKS);
+		if (o.riding) {
+			// A rider is heard as tires, not footsteps, and less often.
+			if (o.step_due(moved, to_metres(STEP_LENGTH) * 3.0))
+				audio.play_at_rendered("vehicles/bike/bikemove", o.render_x, o.render_y, o.render_z,
+					-6.0, 100.0, o.blocked);
+		} else if (o.step_due(moved, to_metres(STEP_LENGTH)))
+			audio.play_at_rendered("tiles/" + o.surface, o.render_x, o.render_y, o.render_z,
+				-3.0, 100.0, o.blocked);
+	}
+
+	/* Doors are heard where they are, by everybody in range, whoever opened
+	 * them. The sound is the door's material, from the doors/ set.
+	 */
+	for (uint i = 0; i < link.door_events.length(); i++) {
+		string[]@ f = link.door_events[i].split(",");
+		if (f.length() < 6) continue;
+		// Heard, never said: the sound is the door, from where it is.
+		bool opened = f[1] == "open";
+		audio.play_at(audio.door_sound(f.length() > 5 ? f[5] : "door", opened),
+		        parse_int(f[2]), parse_int(f[3]), parse_int(f[4]), 0.0, 100.0,
+		        f.length() > 6 ? parse_double(f[6]) : 0.0);
+	}
+	link.door_events.resize(0);
+
+	// Other people's bodies: their jumps and landings, from where they are.
+	for (uint i = 0; i < link.heard.length(); i++) {
+		string[]@ f = link.heard[i].split(",");
+		if (f.length() < 4) continue;
+		// Muffled by whatever is between us: the same crash is clear to the
+		// person in the room and dull to the one behind the wall.
+		double blocked = f.length() > 4 ? parse_double(f[4]) : 0.0;
+		audio.play_at(f[0], parse_int(f[1]), parse_int(f[2]), parse_int(f[3]),
+			-3.0, 100.0, blocked);
+	}
+	link.heard.resize(0);
+
+	/* The camera's answers: a sound where the point is, and no words. The
+	 * spire is a different question now -- one sweep rather than one point --
+	 * and it comes back through ACT_LOOKED below.
+	 */
+	for (uint i = 0; i < link.peeks.length(); i++) {
+		string[]@ f = link.peeks[i].split(",");
+		if (f.length() < 6) continue;
+		int px = parse_int(f[0]), py = parse_int(f[1]), pz = parse_int(f[2]);
+		// Pitched up so a probe is never mistaken for your own footsteps:
+		// ground higher, walls higher still, everything else as it is.
+		double pitch = f[3] == "surface" ? 160.0 : (f[3] == "wall" ? 200.0 : 100.0);
+		audio.play_at(f[5], px, py, pz, -4.0, pitch);
+	}
+	link.peeks.resize(0);
+
+    if(@link.forward_spire!=null) {
+        string obstacle=field_string(link.forward_spire,"name");int distance=field_int(link.forward_spire,"distance");
+        @link.forward_spire=null;
+        say(obstacle.empty()?"Nothing ahead within "+say_size(distance,config.sizing_metric)+".":obstacle+", "+say_size(distance,config.sizing_metric)+" ahead.",SPEECH_RESPONSE);
+    }
+	// A look, swept and returned whole. See spire_controls.
+	if (link.looked_fresh) {
+		link.looked_fresh = false;
+		report_look();
+	}
+
+	/* A menu the world sent without being asked.
+	 *
+	 * Pressing enter on somebody opens what you can do with them, and the
+	 * server builds that from their own file -- so it arrives here rather than
+	 * being waited for by a key. The builder's menu is asked for and is
+	 * handled by the pending-answer dispatcher instead.
+	 */
+	/* Not while a screen is already open.
+	 *
+	 * drain_session runs from the pump, and the pump runs from inside every
+	 * menu and every form -- so a menu packet arriving while one is open would
+	 * reset the items out from under the screen the player is reading. The
+	 * flag is left set rather than swallowed, so the menu opens on a later
+	 * pass once the current one has closed; a menu that is thrown away is a
+	 * key press that did nothing and never said why.
+	 */
+	if (@link.workshop_form_data!=null and !screen_is_open()) open_workshop_form();
+	if (link.ticket_text_ready and !screen_is_open()) show_private_ticket_message();
+	if (link.menu_fresh and link.menu_name != "builder"
+		and waiting_for != WAITING_BUILDER and !screen_is_open()) {
+		link.menu_fresh = false;
+		show_server_menu();
+	}
+
+	/* What we are following, and where it has got to.
+	 *
+	 * The bearing and the distance are worked out here rather than sent,
+	 * because they are relative to which way this player happens to be facing
+	 * -- presentation, and so the client's business. rotation.nvgt already
+	 * turns an angle into words a person can act on, so nothing is invented.
+	 *
+	 * THE BEACON IS A LOOP THE SERVER KEEPS POINTED
+	 * ---------------------------------------------
+	 * Each answer used to come with a one-shot at the thing, and only when
+	 * asked. That put the whole burden of navigating on pressing N over and
+	 * over: between presses there was nothing to walk towards, and the one
+	 * thing a sound field is good at -- being walked into -- was thrown away.
+	 *
+	 * Vengeance of the Mocking Jay's server pings the tracked position every
+	 * 700 ms from its player loop rather than waiting to be asked, and that is
+	 * the part that makes following work. Ours does the same: a loop sits
+	 * where the thing is, the server keeps it pointed, and it stops the moment
+	 * you get there. N is only words -- the name, the way, and how far.
+	 */
+	for (uint i = 0; i < link.tracked.length(); i++) {
+		string[]@ f = link.tracked[i].split(",");
+		if (f.length() < 7) continue;
+		string mode = f[0];
+		// The name is everything after the sixth comma, rejoined, so a name
+		// with a comma in it is not cut in half.
+		string name = undash(f[6]);
+		for (uint k = 7; k < f.length(); k++) name += "," + f[k];
+		int tx = parse_int(f[3]), ty = parse_int(f[4]), tz = parse_int(f[5]);
+
+		if (mode == "arrived") {
+			// Here. The beacon has done its job and saying so is the end of
+			// it -- a sound still going at a thing you are standing on is the
+			// game failing to notice you got there.
+			stop_tracking_beacon();
+			audio.play_own("ui/onposition");
+			say("You have arrived at " + name + ".", SPEECH_RESPONSE);
+			continue;
+		}
+		if (mode == "lost") {
+			stop_tracking_beacon();
+			say("You have lost it.", SPEECH_RESPONSE);
+			continue;
+		}
+		if (f[1] != "1") {
+			stop_tracking_beacon();
+			// Only the distance key is worth answering when nothing is
+			// followed; a cycle that found nothing has already said so.
+			if(mode=="stop")say("You stop following.",SPEECH_RESPONSE);
+			else if(mode=="query" or mode=="start")say("You aren't tracking anything.",SPEECH_RESPONSE);
+			continue;
+		}
+		place_tracking_beacon(tx, ty, tz);
+		// A ping is the server keeping the beacon pointed. It says nothing:
+		// something that spoke every 700 ms would be unusable.
+		if (mode == "ping") continue;
+		say(landmark_cue(name,tx-me.x,ty-me.y,tz-me.z,me.facing,config.sizing_metric),SPEECH_RESPONSE);
+	}
+	link.tracked.resize(0);
+
+	// What the builder made of the last statement sent.
+	for (uint i = 0; i < link.builds.length(); i++) {
+		string[]@ f = link.builds[i].split(",");
+		if (f.length() < 3) continue;
+		bool ok = f[0] == "1";
+		string problem = undash(f[1]);
+		string statement = undash(f[2]);
+		for (uint k = 3; k < f.length(); k++) statement += "," + f[k];
+		last_built = ok ? statement : "";
+		audio.play_own(ok ? "ui/notify" : "ui/menuedge");
+		say(ok ? (problem.empty() ? "Built. " + statement
+		                          : "Built, but " + problem + ".")
+		       : "Not built. " + problem, SPEECH_RESPONSE);
+	}
+	link.builds.resize(0);
+
+	// The ambience boxes and the music came with the world on join; the pool
+	// positions the boxes, and where the player is decides the track.
+	if (link.world_fresh) {
+		ambience.load(link.ambiences);
+		tunes.load(link.music_zones, link.music);
+		link.world_fresh = false;
+	}
+	tunes.update(me.x, me.y, me.z);
+
+	/* Fires, from the list rather than from events, so one lit before we
+	 * arrived sounds exactly as it did to whoever lit it. See fire_audio.
+	 */
+	if (link.fires_fresh) {
+		fires.update(link.fires);
+		link.fires_fresh = false;
+	}
+
+	// Everything anyone said, filed by kind so it can be found again. The
+	// buffer speaks it unless the player has muted that buffer.
+	for (uint i = 0; i < link.chat_lines.length(); i++) {
+		// Heard as well as spoken, so a line arriving while you are busy is
+		// something you notice rather than something read over what you were
+		// listening to. Private messages already had this; ordinary chat did
+		// not, which made the two indistinguishable until the words got going.
+		audio.play_ui("ui/chat");
+		buffers.add(BUFFER_CHAT, link.chat_lines[i], SPEECH_AMBIENT);
+	}
+	link.chat_lines.resize(0);
+
+	/* Private messages, in their own buffer and with their own sound.
+	 *
+	 * "who,outgoing,text", and the text is rejoined rather than taken as one
+	 * field: a message with a comma in it would otherwise arrive truncated.
+	 */
+	for (uint i = 0; i < link.private_lines.length(); i++) {
+		string line = link.private_lines[i];
+		int a = line.find(",");
+		if (a < 0) continue;
+		int b = line.find(",", a + 1);
+		if (b < 0) continue;
+		string who = line.substr(0, a);
+		bool outgoing = line.substr(a + 1, b - a - 1) == "1";
+		string text = line.substr(b + 1);
+		audio.play_own("ui/pm");
+		buffers.add(BUFFER_PM, outgoing ? "To " + who + ", " + text
+		                                : who + " tells you, " + text, SPEECH_AMBIENT);
+	}
+	link.private_lines.resize(0);
+
+	for (uint i = 0; i < link.notices.length(); i++) {
+		// A rank change carries a sound with it, so being promoted is heard as
+		// well as spoken -- the sounds have been in the repo since the start.
+		// A notice's sound is something you did or something told to you:
+		// yours, so not positioned.
+		string sound_played = i < link.notice_sounds.length() ? link.notice_sounds[i] : "";
+		if (!sound_played.empty()) audio.play_own(sound_played);
+		if (link.notices[i].empty()) continue;
+		trace.note("notice " + link.notices[i]);
+		/* Which buffer a notice belongs in is decided by the sound the server
+		 * chose for it, not by reading the words. The server already picked
+		 * that sound because it knew what had happened, so trusting it here
+		 * means the two cannot disagree -- and matching on English text would
+		 * put every line in the wrong buffer the day anything is translated.
+		 */
+		/* Blacking out closes the world almost entirely, over five seconds.
+		 *
+		 * Driven by the sound the server chose rather than by the words, for
+		 * the same reason the buffer below is: the server picked that sound
+		 * because it knew what had happened, and matching on English text
+		 * would stop working the day anything is translated.
+		 *
+		 * Cleared when the state that follows says you are somewhere else --
+		 * you wake at home, and home is not muffled.
+		 */
+		if (sound_played == "player/blackout")
+			body_audio.close_to(FILTER_BLACKOUT, FILTER_BLACKOUT_TICKS);
+		bool hurt = sound_played == "player/hurt" or sound_played == "player/bonebreak"
+			or sound_played == "player/blackout";
+		buffers.add(hurt ? BUFFER_DEATHS : BUFFER_SERVER, link.notices[i], SPEECH_AMBIENT);
+	}
+	link.notices.resize(0);
+	link.notice_sounds.resize(0);
+
+	if (!link.place.empty() and link.place != me.last_announced) {
+		say(link.place, SPEECH_AMBIENT);
+		me.last_announced = link.place;
+	}
+}
+
+/* THE ANSWER OPENS THE SCREEN. THE SCREEN NEVER WAITS FOR THE ANSWER.
+ *
+ * Vengeance of the Mocking Jay does this and it is right: its client sends
+ * `{"action":"inventory"}` and does nothing else, and the *packet handler* for
+ * the reply syncs the list and opens the screen. Nothing anywhere guesses how
+ * long the server will take.
+ *
+ * Ours used to ask and then spin for a fixed number of iterations before
+ * opening with whatever had arrived. On a local server that is invisible; on
+ * anyone else's it opens a bag that is empty or one edit out of date, and it
+ * freezes the whole client -- footsteps, other people, everything -- for as
+ * long as it waits. Both are the same mistake: treating a round trip as
+ * something with a knowable duration.
+ *
+ * So a key press only *asks*, and records what it asked for. The loop checks
+ * once an iteration whether the answer has landed and opens the screen then.
+ * The patience below is not a wait; it is how long before we admit the answer
+ * is not coming and say so.
+ */
+enum pending_answer {
+	WAITING_NOTHING = 0,
+	WAITING_BAG,
+	WAITING_THINGS,
+	WAITING_PLACES,
+	WAITING_NPC,
+	WAITING_NEARBY,
+	WAITING_TRADE,
+	WAITING_BUILDER,
+	WAITING_LANDMARK_GUIDE,
+	WAITING_LANDMARK_REMOVE,
+	WAITING_SOCIAL,
+	WAITING_STATS,
+	WAITING_PING,
+	WAITING_HAND_BAG,
+	WAITING_MOBILE_DROP
+}
+
+const uint64 ANSWER_PATIENCE_TICKS = 180;   // three seconds
+
+pending_answer waiting_for = WAITING_NOTHING;
+uint64 waiting_since = 0;
+int pending_hand=0;
+
+void ask_for(pending_answer what) {
+	waiting_for = what;
+	waiting_since = clock.tick_count;
+}
+
+// Whether what we asked for has come back.
+bool answer_landed() {
+	if (waiting_for==WAITING_BAG or waiting_for==WAITING_HAND_BAG or waiting_for==WAITING_MOBILE_DROP)return link.carrying_fresh;
+	if (waiting_for == WAITING_NEARBY) return link.nearby_fresh;
+	if (waiting_for == WAITING_TRADE) return link.trader_fresh;
+	if (waiting_for == WAITING_BUILDER) return link.menu_fresh;
+	if (waiting_for==WAITING_LANDMARK_GUIDE or waiting_for==WAITING_LANDMARK_REMOVE)return link.landmarks_fresh;
+	if(waiting_for==WAITING_SOCIAL)return link.social_fresh;
+	if(waiting_for==WAITING_STATS)return @link.server_stats!=null;
+	if(waiting_for==WAITING_PING)return link.ping_fresh;
+	if(!link.trackables_fresh)return false;
+	return (waiting_for==WAITING_THINGS and link.trackables_kind=="item")
+	    or (waiting_for==WAITING_NPC and link.trackables_kind=="npc")
+	    or (waiting_for==WAITING_PLACES and link.trackables_kind=="place");
+}
+
+void service_pending_answer() {
+	if (waiting_for == WAITING_NOTHING) return;
+	if (!answer_landed()) {
+		if (clock.tick_count - waiting_since < ANSWER_PATIENCE_TICKS) return;
+		waiting_for = WAITING_NOTHING;
+		say("No answer from the world.", SPEECH_RESPONSE);
+		return;
+	}
+	// Cleared before the screen opens: these screens run their own loop, and
+	// one that asked again from inside itself would find the flag still set.
+	pending_answer what = waiting_for;
+	waiting_for = WAITING_NOTHING;
+	if (what == WAITING_BAG) bag.open();
+	else if(what==WAITING_MOBILE_DROP){string item=bag.choose_one("Drop what from your bag?");if(link.in_world and !item.empty())link.drop(item);}
+    else if(what==WAITING_HAND_BAG) {
+        int hand=pending_hand;
+        string item=bag.choose_one(hand==0?"Choose an item for your left hand":"Choose an item for your right hand");
+        if(link.in_world and !item.empty())link.use_hand(hand,item);
+    }
+	else if (what == WAITING_NEARBY) report_nearby();
+	else if (what == WAITING_TRADE) show_trade();
+	else if (what == WAITING_BUILDER) builder.run();
+	else if(what==WAITING_LANDMARK_GUIDE or what==WAITING_LANDMARK_REMOVE)show_landmark_list(what==WAITING_LANDMARK_REMOVE);
+	else if(what==WAITING_SOCIAL)show_social_list();
+	else if(what==WAITING_STATS)say(describe_server_info(link.server_stats),SPEECH_RESPONSE);
+	else if(what==WAITING_PING)say("Ping: "+link.ping_measured_ms+" milliseconds.",SPEECH_RESPONSE);
+	else show_trackables();
+}
+
+/* Choose something to follow, from a menu.
+ *
+ * A menu rather than a key that steps through them, as the reference does it:
+ * stepping means hearing every name between you and the one you want, with no
+ * way back if you go past it.
+ */
+void open_landmarks() {
+	landmark_screen_busy=true;
+	ui.reset("Landmarks. Directions are straight-line guidance, not a route.");
+	ui.add("Save this spot","save");ui.add("Get direction and distance","guide");ui.add("Remove a saved spot","remove");
+	string choice=ui.run(@clock);
+	if(choice=="save") {
+		string name=ask_text("Save your current position","Landmark name, up to 40 characters.","",160);
+		if(link.in_world and !name.empty())link.landmark("save",name);
+	} else if((choice=="guide" or choice=="remove") and link.in_world) {
+		link.landmarks_fresh=false;link.landmark("list");ask_for(choice=="guide"?WAITING_LANDMARK_GUIDE:WAITING_LANDMARK_REMOVE);
+	}
+	landmark_screen_busy=false;
+}
+void show_landmark_list(bool remove) {
+	if(link.landmark_names.length()==0){say("You have no saved landmarks yet.",SPEECH_RESPONSE);return;}
+	landmark_screen_busy=true;
+	string[] names=link.landmark_names;
+	ui.reset(remove?"Remove which landmark?":"Get directions to which landmark?");
+	for(uint i=0;i<names.length();i++)ui.add(names[i],""+i);
+	string choice=ui.run(@clock);
+	if(!choice.empty()) {
+		uint i=uint(parse_int(choice));
+		if(i<names.length()) {
+			if(remove) {
+				ui.reset("Remove "+names[i]+"?");ui.add("Keep it","keep");ui.add("Remove it","remove");
+				if(ui.run(@clock)=="remove" and link.in_world)link.landmark("remove",names[i]);
+			} else if(link.in_world)link.landmark("guide",names[i]);
+		}
+	}
+	landmark_screen_busy=false;
+}
+
+void ask_to_track(const string&in mode) {
+	link.trackables_fresh = false;
+	link.track(mode);
+	if (mode == "items") ask_for(WAITING_THINGS);
+	else if (mode == "npcs") ask_for(WAITING_NPC);
+	else ask_for(WAITING_PLACES);
+}
+
+void show_trackables() {
+	string kind = link.trackables_kind;
+	if (link.trackables.empty()) {
+		string empty_msg;
+		if (kind == "item") empty_msg = "There is nothing near you to follow.";
+		else if (kind == "npc") empty_msg = "There is nobody near you to follow.";
+		else empty_msg = "There is nowhere near you to follow.";
+		say(empty_msg, SPEECH_RESPONSE);
+		return;
+	}
+	string[]@ entries = link.trackables.split(";");
+	/* Kept alongside the menu ids, because a menu item id is a string and the
+	 * rest is needed to start following.
+	 *
+	 * Each entry carries its own kind. The places list holds places,
+	 * and the npc list holds people. A person walks off; a wall stays put.
+	 */
+	string[] ids, kinds, names;
+	double[] xs, ys, zs;
+	if (kind == "npc") ui.reset("People");
+	else if (kind == "item") ui.reset("Things");
+	else ui.reset("Places");
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 6) continue;
+		// The name is everything after the fifth comma, rejoined: a name with
+		// a comma in it would otherwise be cut in half.
+		string name = f[5];
+		for (uint k = 6; k < f.length(); k++) name += "," + f[k];
+		name=track_unpack_label(name);if(name.empty())continue;
+		int ex = parse_int(f[2]), ey = parse_int(f[3]), ez = parse_int(f[4]);
+		// How far, in the label, so the list can be skimmed without stopping
+		// on each one to ask.
+		ui.add(name + ", " + distance_in_words(distance_between(me.x, me.y, ex, ey)),
+		       "" + ids.length());
+		ids.insert_last(f[0]);
+		kinds.insert_last(f[1]);
+		names.insert_last(name);
+		xs.insert_last(ex); ys.insert_last(ey); zs.insert_last(ez);
+	}
+	if (ids.length() == 0) { say("Nothing to follow.", SPEECH_RESPONSE); return; }
+	ui.add("Stop following", "stop");
+	string chosen = ui.run(@clock);
+	if (chosen.empty()) return;
+	if (chosen == "stop") { link.track("stop"); return; }
+	int at = parse_int(chosen);
+	if (at < 0 or at >= int(ids.length())) return;
+	link.track_start(kinds[at], ids[at], names[at], xs[at], ys[at], zs[at]);
+}
+
+/* Who is close by, each with which way and how far.
+ *
+ * Spoken as one line rather than a menu: this is a question with an answer,
+ * not a list to choose from, and the answer is short.
+ */
+void ask_who_is_nearby() {
+	link.nearby_fresh = false;
+	link.ask_nearby();
+	ask_for(WAITING_NEARBY);
+}
+
+void report_nearby() {
+	if (link.nearby.empty()) { say("Nobody is nearby.", SPEECH_RESPONSE); return; }
+	string[]@ entries = link.nearby.split(";");
+	string spoken;
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 4) continue;
+		if (f.length() < 5) continue;
+		int ex = parse_int(f[0]), ey = parse_int(f[1]), ez = parse_int(f[2]);
+		double pitch = parse_double(f[3]);
+		string name = f[4];
+		for (uint k = 5; k < f.length(); k++) name += "," + f[k];
+		name=track_unpack_label(name);if(name.empty())continue;
+		if (!spoken.empty()) spoken += ", ";
+		spoken += name + ", " + tracked_bearing(ex, ey, ez) + ", "
+			+ distance_in_words(distance_between(me.x, me.y, ex, ey));
+		/* A tick where each of them is, so the list is heard as a shape and
+		 * not only as words, and at their own beacon pitch so the tick and the
+		 * beacon are recognisably one person.
+		 */
+		audio.play_at("ui/playerbeacon", ex, ey, ez, -8.0, pitch);
+	}
+	say(spoken.empty() ? "Nobody is nearby." : spoken + ".", SPEECH_RESPONSE);
+}
+
+/* Open the chat line.
+ *
+ * Pushes text entry so no gameplay key fires while typing -- without the mode
+ * stack, typing "hi" would open the inventory and check health.
+ */
+/* Player beacons.
+ *
+ * A repeating tone at each nearby player's position, so you can hear where
+ * people are without them making a sound of their own. Off by default and
+ * toggled with F4: it is genuinely useful for finding someone and genuinely
+ * tiring when a dozen people are around, which is exactly the kind of thing
+ * aidocks/06 says to make a setting rather than a decision.
+ */
+const uint64 BEACON_EVERY_TICKS = 90;   // 1.5 seconds
+void play_beacons() {
+	if (!me.beacon_due(clock.tick_count, BEACON_EVERY_TICKS, config.player_beacons)) return;
+	for (uint i = 0; i < link.others.length(); i++) {
+		remote_player@ o = link.others[i];
+		/* Positioned at them, not at us: the whole point is hearing where they
+		 * are. Quiet, because this repeats and is meant to sit under
+		 * everything. Pitched to whoever it is, so a room with four people in
+		 * it is four people rather than four bodies.
+		 */
+		audio.play_at_rendered("ui/playerbeacon", o.render_x, o.render_y, o.render_z, -8.0,
+		              double(o.beacon_pitch), o.blocked);
+	}
+}
+
+/* Pick a language channel. A flat menu, per aidocks/02 -- one choice from a
+ * list is exactly what a menu is for.
+ */
+void choose_channel() {
+	ui.reset("Chat channel");
+	for (uint i = 0; i < CHAT_CHANNELS.length(); i++) {
+		string label = CHANNEL_NAMES[i];
+		if (CHAT_CHANNELS[i] == link.effective_channel) label += ", current";
+		ui.add(label, CHAT_CHANNELS[i]);
+	}
+	string chosen = ui.run(@clock);
+    if (chosen.empty()) return;
+	link.set_channel(chosen);
+	config.chat_channel = chosen;
+	config.save();
+}
+
+/* A hand key, the reference's way.
+ *
+ * One tap says what that hand holds -- the item's name, or just "left hand"
+ * when empty. Two taps within a fifth of a second put it away: into the bag,
+ * or onto the ground if it is too big for one. Items get into a hand from the
+ * bag screen, with left and right arrow, which is where the reference puts it
+ * and where it belongs -- you choose what to hold while looking at what you
+ * have.
+ */
+void hand_tap(int hand) {
+	string holding = hand == 0 ? link.left_hand : link.right_hand;
+	bool is_double = last_hand_tapped == hand
+		and clock.tick_count - last_hand_tap_tick <= HAND_DOUBLE_TAP_TICKS
+		and !holding.empty();
+	last_hand_tapped = hand;
+	last_hand_tap_tick = clock.tick_count;
+	link.active_hand = hand;   // comparable uses give this hand preference
+	if (is_double) {
+		last_hand_tapped = -1;
+		link.use_hand(hand, "");       // server puts it away or sets it down
+		return;
+	}
+	string name = hand == 0 ? link.left_hand_name : link.right_hand_name;
+	if (holding.empty()) say(hand == 0 ? "Left hand." : "Right hand.", SPEECH_RESPONSE);
+	else say(name.empty() ? holding : name, SPEECH_RESPONSE);
+}
+
+bool still_in_world(){return link.in_world;}
+void show_hand_actions(int hand) {
+    link.active_hand=hand;last_hand_tapped=-1;
+    string side=hand==0?"Left":"Right";
+    ui.reset(side+" hand");
+    ui.add("Hold something from the bag","hold");
+    ui.add("Put away the item","store");
+    ui.add("Say what I am holding","say");
+    ui.add("Use the item in this hand","use");
+    ui.add("Throw the item","throw");
+    string choice=ui.run(@clock,@still_in_world);
+    if(!link.in_world)return;
+    if(choice=="hold"){pending_hand=hand;link.carrying_fresh=false;link.ask_inventory();ask_for(WAITING_HAND_BAG);}
+    else if(choice=="store")link.use_hand(hand);
+    else if(choice=="say"){hand_tap(hand);last_hand_tapped=-1;}
+    else if(choice=="use")link.use_selected(hand,false,true);
+    else if(choice=="throw")link.throw_it(hand);
+}
+
+/* The 3 key, as the reference says it: both hands and what is drawn -- for
+ * us, what is in the active hand, the one space acts on.
+ */
+void say_hands() {
+	string l = link.left_hand_name.empty() ? "nothing" : link.left_hand_name;
+	string r = link.right_hand_name.empty() ? "nothing" : link.right_hand_name;
+	string drawn = link.active_hand == 0 ? link.left_hand_name : link.right_hand_name;
+	if (drawn.empty()) drawn = "nothing";
+	// Whether it is weighing you down belongs in the answer to "what am I
+	// holding", because that is the question it is an answer to.
+	string load = carrying_heavy(link.hands_kg) ? " That is slowing you down." : "";
+	say("You have " + l + " in your left hand and " + r + " in your right hand. Selected: "
+		+ drawn + "." + load, SPEECH_RESPONSE);
+}
+
+/* Trading, as two flat menus: buy from, or sell to.
+ *
+ * Flat menus rather than a form, per aidocks/02 -- this is a list of choices,
+ * which is exactly what a menu is for, and nothing here needs several fields
+ * filled in together.
+ */
+void ask_to_trade() {
+	link.trader_fresh = false;
+	link.trader_name = "";
+	link.ask_trade();
+	ask_for(WAITING_TRADE);
+}
+
+void show_trade() {
+	/* Nothing to show. The text is empty when a notice has already said why --
+	 * there being nobody here is said by the world as it looks -- so this
+	 * stays quiet rather than saying it a second time.
+	 */
+	if (link.trader_name.empty()) {
+		if (!link.trader_text.empty()) say(link.trader_text, SPEECH_RESPONSE);
+		return;
+	}
+
+	string npc=link.trader_npc;
+	ui.reset("Trading with " + link.trader_name);
+	string[]@ sells = link.trader_sells.split(";");
+	for (uint i = 0; i < sells.length(); i++) {
+		string[]@ f = sells[i].split(",");
+		if (f.length() < 2) continue;
+		ui.add("Buy " + f[0] + " for " + f[1], "b:" + f[0]);
+	}
+	string[]@ buys = link.trader_buys.split(";");
+	for (uint i = 0; i < buys.length(); i++) {
+		string[]@ f = buys[i].split(",");
+		if (f.length() < 2) continue;
+		ui.add("Sell " + f[0] + " for " + f[1], "s:" + f[0]);
+	}
+	if (ui.m.item_count == 0) { say("They have nothing to trade.", SPEECH_RESPONSE); return; }
+	string chosen = ui.run(@clock);
+	if (chosen.empty()) return;
+	string what = chosen.substr(2);
+	if (chosen.substr(0, 2) == "b:") link.buy(what,npc);
+	else link.sell(what,npc);
+}
+
+void turn_and_say(double degrees) {
+	bumping = "";
+	link.turn(degrees);
+	audio.play_here("ui/menuclick", -12.0);
+	double predicted = normalise_angle(me.facing + degrees);
+	say(dir_to_string(int(predicted), false), SPEECH_RESPONSE);
+}
+
+/* Riding: up pedals (a tap), down brakes (held), left and right steer (held).
+ *
+ * Not a separate input mode: one would also swallow F1, B, the chat key and
+ * everything else that should keep working from the saddle. The arrows are the
+ * only keys that change meaning, so they branch on link.riding instead.
+ *
+ * Held controls are sent when they change and re-sent every few ticks while
+ * anything is held, because the intent channel is unreliable and a lost
+ * "released" packet would otherwise leave the brake on for ever.
+ */
+bool ride_brake = false, ride_left = false, ride_right = false;
+uint64 last_ride_sent = 0;
+const uint64 RIDE_RESEND_TICKS = 6;
+void ride_controls() {
+	/* Shift is the spire's, in the saddle as on foot.
+	 *
+	 * Without this, stepping the cursor backwards with shift and down would
+	 * also put the brakes on, because a held control does not care what else
+	 * is being pressed.
+	 */
+	bool spiring = input.any_modifier() or !is_window_active();
+	bool pedal = !spiring and world_press(KEY_UP,"Up");
+	bool brake = !spiring and world_hold(KEY_DOWN,"Down");
+	bool left = !spiring and (world_hold(KEY_LEFT,"Left") or world_hold(KEY_Q,"Q"));
+	bool right = !spiring and (world_hold(KEY_RIGHT,"Right") or world_hold(KEY_E,"E"));
+	bool changed = brake != ride_brake or left != ride_left or right != ride_right;
+	bool holding = brake or left or right;
+	bool refresh = holding and clock.tick_count - last_ride_sent >= RIDE_RESEND_TICKS;
+	if (pedal or changed or refresh) {
+		link.ride(pedal, brake, left, right);
+		last_ride_sent = clock.tick_count;
+	}
+	ride_brake = brake; ride_left = left; ride_right = right;
+}
+
+/* The camera, while Alt+G is held.
+ *
+ * Opening it puts the point where you stand. Arrows move it one unit in
+ * compass directions and ask the server what is there; page up and down move
+ * it in height. With shift, an arrow is the spire instead: what lies that
+ * way, in words, out to twenty metres.
+ */
+void camera_controls() {
+	if (!cam_open) {
+		cam_open = true;
+		cam_x = me.x; cam_y = me.y; cam_z = me.z;
+		// Nothing is said. The camera announces itself by the sound it plays
+		// at the first point you move it to, and a word spoken over that is
+		// one more thing to listen past every time G is touched.
+	}
+	// Shift plus an arrow is the spire, which has already handled this press.
+	// Without standing aside, holding G and shift would move both at once.
+	if (input.shift_down()) return;
+	// A press moves at once; a held arrow keeps moving at a steady pace.
+	bool repeat = clock.tick_count - last_cam_move >= CAMERA_REPEAT_TICKS;
+	int dx = 0, dy = 0;
+	if (world_press(KEY_UP,"Up",true) or (repeat and world_hold(KEY_UP,"Up"))) dy = 1;
+	else if (world_press(KEY_DOWN,"Down",true) or (repeat and world_hold(KEY_DOWN,"Down"))) dy = -1;
+	else if (world_press(KEY_LEFT,"Left",true) or (repeat and world_hold(KEY_LEFT,"Left"))) dx = -1;
+	else if (world_press(KEY_RIGHT,"Right",true) or (repeat and world_hold(KEY_RIGHT,"Right"))) dx = 1;
+	if (dx != 0 or dy != 0) {
+		last_cam_move = clock.tick_count;
+		cam_x += dx; cam_y += dy;
+		link.peek(cam_x, cam_y, cam_z);
+		return;
+	}
+	if (input.pressed(MODE_GAMEPLAY, KEY_PAGEUP, true)) { cam_z += 1; link.peek(cam_x, cam_y, cam_z); }
+	if (input.pressed(MODE_GAMEPLAY, KEY_PAGEDOWN, true)) {
+		if (cam_z >= 1) cam_z -= 1;
+		link.peek(cam_x, cam_y, cam_z);
+	}
+}
+
+/* The spire, on shift plus an arrow: one press, one look.
+ *
+ * It is not a cursor you walk. Shift and an arrow sweeps that way from where
+ * you stand, out to the see range, and comes straight back with everything it
+ * passed -- nearest first, each with how far it was -- stopping at the first
+ * thing you could not see through.
+ *
+ * That is what SimpleFighter's spier does (`spy()` in its `spier.nvgt`), and
+ * it is right because it is what looking *is*. You do not move your eyes a
+ * metre at a time asking what is at each point; you look one way and take in
+ * the whole line. The cursor this replaces made the player do the sweeping by
+ * hand, a keypress per metre, and assemble the answer from memory.
+ *
+ * The sweep itself is the server's -- the client has no map -- so this only
+ * asks and says what comes back.
+ *
+ * Discrete presses only, never the held branch the camera uses: holding an
+ * arrow here would ask several times a second and talk over its own answers.
+ */
+void look_along(double dx, double dy, double dz) {
+	link.looked_fresh = false;
+	link.look_along(dx, dy, dz);
+}
+
+// True if this press was the spire's, so the caller knows not to also walk.
+bool spire_controls() {
+	if (!input.shift_down()) return false;
+	if (world_press(KEY_UP,"Up",true)) { look_along(0.0, 1.0, 0.0); return true; }
+	if (world_press(KEY_DOWN,"Down",true)) { look_along(0.0, -1.0, 0.0); return true; }
+	if (world_press(KEY_LEFT,"Left",true)) { look_along(-1.0, 0.0, 0.0); return true; }
+	if (world_press(KEY_RIGHT,"Right",true)) { look_along(1.0, 0.0, 0.0); return true; }
+	if (input.pressed(MODE_GAMEPLAY, KEY_PAGEUP, true)) { look_along(0.0, 0.0, 1.0); return true; }
+	if (input.pressed(MODE_GAMEPLAY, KEY_PAGEDOWN, true)) { look_along(0.0, 0.0, -1.0); return true; }
+	return false;
+}
+
+/* What the sweep found, as one sentence.
+ *
+ * "a wardrobe, 2 metres. the north wall, 4 metres." Nearest first, because
+ * that is the order you would meet them, and the sentence ends where the view
+ * did. Nothing along the line is a real answer and says so, rather than
+ * leaving the key silent.
+ */
+void report_look() {
+	if (link.looked.empty()) { say("Nothing that way.", SPEECH_RESPONSE); return; }
+	string[]@ entries = link.looked.split(";");
+	string spoken;
+	for (uint i = 0; i < entries.length(); i++) {
+		string[]@ f = entries[i].split(",");
+		if (f.length() < 3) continue;
+		int away = parse_int(f[2]);
+		if (!spoken.empty()) spoken += " ";
+		// Something in the tile you are standing on is not a distance, and
+		// "zero metres" is not how anyone says that.
+		spoken += f[0] + ", " + (away <= 0 ? "right here."
+			: say_size(away, config.sizing_metric) + ".");
+	}
+	say(spoken.empty() ? "Nothing that way." : spoken, SPEECH_RESPONSE);
+}
+
+void open_chat() {
+	audio_form f;
+	/* Opening, sending and closing are each heard.
+	 *
+	 * A text box is the one place in this game where the keyboard stops
+	 * meaning what it usually means, so the boundaries of it are worth
+	 * marking: you can tell you are typing rather than walking without having
+	 * to try a key and find out.
+	 */
+	audio.play_ui("ui/chat_open");
+	f.create_window("Say", false, true);
+	int c_text = f.create_input_box("&Say to everyone nearby, up to 200 characters", "", "", CHAT_MAX_LENGTH*4);
+	int c_send = f.create_button("&Send", true);
+	int c_cancel = f.create_button("Cancel", false, true);
+	f.focus(0);
+	input.push(MODE_TEXT_ENTRY);
+	string prior;
+	while (link.in_world) {
+		// One helper for every form in the client: it monitors and keeps the
+		// world ticking, so an open form never drops the peer.
+		monitor_form(@f);
+		string current=f.get_text(c_text);hear_typing_edit(prior,current);prior=current;
+		if (f.is_pressed(c_cancel) or key_pressed(KEY_ESCAPE)) break;
+		if (!f.is_pressed(c_send)) continue;
+		hear_typing_enter();string text = clamp_chat(current);
+		if (!text.empty()) {
+			link.say_to_world(text);
+			// Sent, not merely typed. What comes back is everyone's copy of
+			// the line, which arrives with the ordinary chat sound.
+			audio.play_ui("ui/pm_sent");
+		}
+		break;
+	}
+	input.pop();
+	f.reset();
+	audio.play_ui("ui/chat_close");
+}
+
+void run_game() {
+	me.name = link.display_name;
+	me.last_announced = link.place;
+	// Restore the channel the player last chose, so it survives a restart.
+	if (link.effective_channel != config.chat_channel) link.set_channel(config.chat_channel);
+	me.reset_steps();
+	audio.listener(me.x, me.y, me.z, me.facing);
+	last_step_request = 0;
+	ride_brake = false; ride_left = false; ride_right = false;
+	last_ride_sent = 0;
+	running_toggle = false;
+	// A beacon left over from a previous session would point at a thing in a
+	// world we are no longer in, and its timer would carry a stale tick that
+	// held off the first sweep of this one.
+	stop_tracking_beacon();
+	me.reset_beacon();
+	body_audio.detach();
+	last_filter_tick = clock.tick_count;
+	/* You are in. Heard once, at the moment the world takes over from the
+	 * menu, so there is no doubt about which of the two has the keyboard.
+	 */
+	audio.play_ui("ui/welcome");
+
+	while (true) {
+		wait(5);
+		pump_world();   // the local server only advances while we drive it
+		/* The world's own filter, advanced on ticks.
+		 *
+		 * Here rather than in drain_session, because it has to keep animating
+		 * on the iterations where no packet arrived -- a sweep that only moved
+		 * when the server spoke would stutter at exactly the moment it is
+		 * doing its job.
+		 */
+		body_audio.step(clock.tick_count > last_filter_tick
+			? clock.tick_count - last_filter_tick : 0);
+		last_filter_tick = clock.tick_count;
+		if (!link.in_world) {
+			/* Losing the line has a sound of its own, and it is not the one
+			 * that means somebody else left. They are different events and
+			 * being able to tell them apart without listening to the words is
+			 * most of what a cue is for.
+			 */
+			dlg("You are no longer connected.", "ui/lost_connection");
+			return;
+		}
+		for(uint i=0;i<link.balance_events.length();i++) {
+			string event=link.balance_events[i];
+			if(event=="start")say("Ball underfoot! Tap three different arrows, fast.",SPEECH_CRITICAL);
+			else if(event=="recovered")say("You regain your balance.",SPEECH_RESPONSE);
+			else if(event=="fell")say("The ball rolls under you. You fall.",SPEECH_RESPONSE);
+		}
+		link.balance_events.resize(0);
+		// A screen whose answer has landed opens here, never on a timer.
+		service_pending_answer();
+		play_beacons();
+		string mobile_command=mobile_keys.take_command();
+		if(mobile_command=="actions"){open_mobile_actions();continue;}
+		if(mobile_command=="left_hand" or mobile_command=="right_hand") {
+			last_hand_tapped=-1;hand_tap(mobile_command=="left_hand"?0:1);last_hand_tapped=-1;
+		}else if(mobile_command=="hands")say_hands();
+
+		/* Input is polled every iteration, never gated on a tick.
+		 * key_pressed() is edge-triggered against the last refresh_window(),
+		 * so gating it on a tick drops about two presses in three.
+		 */
+		/* Escape signs you out.
+		 *
+		 * The reference's model: confirm unless shift is held, tell the
+		 * server, drop the connection, back to the menu. Not a pause -- there
+		 * is no pausing a shared world -- and not a detour that leaves the
+		 * session quietly alive behind the menu.
+		 */
+		// On the bike, escape gets off it; signing out is the next escape.
+		if (link.riding and input.pressed(MODE_GAMEPLAY, KEY_ESCAPE, true)) {
+			link.dismount();
+			continue;
+		}
+		if (input.pressed(MODE_GAMEPLAY, KEY_ESCAPE, true)) {
+			bool go = !config.confirm_on_exit or input.shift_down();
+			if (!go) {
+				ui.reset("Sign out?");
+				ui.add("No, keep playing", "no");
+				ui.add("Yes, sign out", "yes");
+				go = ui.run(@clock) == "yes";
+				if (!go) { say("Staying.", SPEECH_RESPONSE); continue; }
+			}
+			ambience.clear();
+			body_audio.detach();
+			link.leave();
+			signed_in = false;
+			say("Signed out.", SPEECH_RESPONSE);
+			return;
+		}
+		// Enter uses what is here: the thing on the ground, a sign, or the door.
+		if (world_press(KEY_RETURN,"Enter") or world_press(KEY_NUMPAD_ENTER,"Enter"))
+			link.use_here();
+
+		if(link.active_balance!=0 and !input.any_modifier()) {
+			if(world_press(KEY_UP,"Up"))link.balance_tap(link.active_balance,"up");
+			if(world_press(KEY_DOWN,"Down"))link.balance_tap(link.active_balance,"down");
+			if(world_press(KEY_LEFT,"Left"))link.balance_tap(link.active_balance,"left");
+			if(world_press(KEY_RIGHT,"Right"))link.balance_tap(link.active_balance,"right");
+		}
+		/* The spire, before anything else looks at an arrow.
+		 *
+		 * It owns shift plus the arrows outright, so it is asked first and the
+		 * movement code below is told to stay out of the way while shift is
+		 * down.
+		 */
+		spire_controls();
+
+		double turn_step = double(config.turn_degrees);
+		if (turn_step <= 0.0) turn_step = TURN_STEP_DEFAULT;
+		/* Turning says where you now face.
+		 *
+		 * The reference does this and it is right: a click alone tells you
+		 * that you turned, not which way, and with eight headings that is the
+		 * whole point. Spoken from the locally predicted heading so it is
+		 * immediate rather than a round trip later.
+		 */
+		if (!link.riding) {
+			if (world_press(KEY_Q,"Q")) turn_and_say(-turn_step);
+			if (world_press(KEY_E,"E")) turn_and_say(turn_step);
+		}
+		if (input.pressed(MODE_GAMEPLAY, KEY_F))
+			say(dir_to_string(int(me.facing), false), SPEECH_RESPONSE);
+
+		/* Space, read once, then sorted by modifier.
+		 *
+		 * Alt+Shift+Space drags what you are standing on. Ctrl+Space jumps.
+		 * Alt+Space throws.
+		 *
+		 * Plain space uses the selected hand, and **the item decides what that
+		 * means** -- a bottle is drunk from, a tin eaten, a bike got on, a
+		 * knife swung. With the hand empty it is about where you stand: water
+		 * underfoot is drunk from, ground that yields something is dug.
+		 *
+		 * All of which is the server's to decide. The client sends the press
+		 * and which hand is selected, and nothing else: it used to branch on
+		 * its own copy of what was held, which is a copy it should never have
+		 * been consulting.
+		 */
+		if (input.pressed(MODE_GAMEPLAY, KEY_SPACE, true)) {
+			bool ctrl = input.ctrl_down(), shift = input.shift_down(), alt = input.alt_down();
+			if (alt and shift and !ctrl and link.control_on("Space")) link.drag();
+			/* Alt and space throws what the active hand holds.
+			 *
+			 * T used to throw and is the interaction key now. Alt with space
+			 * was free -- space alone gathers or mounts, ctrl and space jumps,
+			 * alt and shift and space drags -- so throwing needed no third
+			 * modifier.
+			 */
+			else if (alt and !ctrl and !shift and link.control_on("Space")) link.throw_it(link.active_hand);
+			else if (ctrl and !alt) {
+				if (!link.riding and link.control_on("Ctrl+Space","jump")) {
+					double fwd = world_hold(KEY_UP,"Up") ? 1.0
+						: (world_hold(KEY_DOWN,"Down") ? -1.0 : 0.0);
+					double str = world_hold(KEY_LEFT,"Left") ? -1.0
+						: (world_hold(KEY_RIGHT,"Right") ? 1.0 : 0.0);
+					// Once per jump: until the landing is heard. A refused jump never
+					// lands, so the flag also lets go after longer than any jump
+					// takes. (A first version looked at link.z, which the server does
+					// not report mid-air, so it let go after twelve ticks every time.)
+					if (in_air and clock.tick_count - jump_pressed_tick > 90) in_air = false;
+					if (!in_air) {
+						/* PREDICT ONLY WHAT THERE IS REASON TO THINK WILL HAPPEN
+						 *
+						 * Your own audio is never gated on the network
+						 * (non-negotiable 3), which is why the jump is heard
+						 * the instant you press it rather than a round trip
+						 * later. But predicting is not the same as guessing:
+						 * this half already knows the two things that make the
+						 * server refuse a jump, so playing the sound of one
+						 * and then being told "not on that leg" was the client
+						 * asserting something it had every reason to know was
+						 * false.
+						 *
+						 * The intent still goes. The server stays the one that
+						 * decides and the one that explains, and it answers
+						 * with its own sound -- so a refusal is still heard,
+						 * just not as a jump.
+						 */
+						link.jump(fwd, str, running_toggle);
+						if (!link.leg_broken and !link.sitting) {
+							in_air = true;
+							jump_pressed_tick = clock.tick_count;
+							audio.play_own("player/jump");
+						}
+					}
+				}
+			} else if (!alt and !shift and link.control_on("Space")) link.use_selected(link.active_hand,true);
+		}
+		if (world_press(KEY_I,"I")) {
+			if (link.z > 0.0 or in_air) say("Not in mid-air.", SPEECH_RESPONSE);
+			else {
+				// Asks, and nothing more. The bag opens when the world answers.
+				link.carrying_fresh = false;
+				link.ask_inventory();
+				ask_for(WAITING_BAG);
+			}
+		}
+		if(input.pressed(MODE_GAMEPLAY,KEY_SLASH,true) and !input.alt_down() and !input.ctrl_down()) {
+            if(input.shift_down())open_world_help(true);
+            else if(link.control_on("Slash","chat"))open_chat();
+        }
+
+		/* Function keys: things you ask about rather than do.
+		 * All answers, so all SPEECH_RESPONSE, and all interrupt.
+		 */
+		if (input.pressed(MODE_GAMEPLAY, KEY_F1) and link.control_on("F1")) {
+			link.social_list();ask_for(WAITING_SOCIAL);
+		}
+		if (input.pressed(MODE_GAMEPLAY, KEY_F2) and link.control_on("F2")) { link.ask_server_stats();ask_for(WAITING_STATS); }
+		if (!input.alt_down() and !input.ctrl_down() and input.pressed(MODE_GAMEPLAY, KEY_F3,true)) {
+			if(input.shift_down()) {
+				if(link.control_on("F3")) { link.ask_round_trip();ask_for(WAITING_PING); }
+			} else toggle_typing_sounds();
+		}
+		if (world_press(KEY_F4,"F4")) {
+			config.player_beacons = !config.player_beacons;
+			config.save();
+			say(config.player_beacons ? "Player beacons on." : "Player beacons off.",
+			    SPEECH_RESPONSE);
+		}
+		if (input.pressed(MODE_GAMEPLAY, KEY_F5) and link.control_on("F5","chat")) choose_channel();
+		if (input.pressed(MODE_GAMEPLAY, KEY_A, true) and !input.ctrl_down() and !input.alt_down())
+			if (link.control_on(input.shift_down()?"Shift+A":"A","animals") and link.control_on("","tracking")) link.animals(input.shift_down()?"track_list":"survey");
+		if (input.pressed(MODE_GAMEPLAY, KEY_F6) and link.control_on("F6"))open_landmarks();
+		if (input.pressed(MODE_GAMEPLAY, KEY_F7) and link.control_on("F7","animals")) link.animals("list");
+		if (input.pressed(MODE_GAMEPLAY, KEY_F9)) say("The pet menu moved to Alt plus P.",SPEECH_RESPONSE);
+		if (input.pressed(MODE_GAMEPLAY, KEY_F10) and link.control_on("F10","weather")) link.ask_weather();
+		if (input.pressed(MODE_GAMEPLAY, KEY_F11) and link.control_on("F11","tickets")) link.help_desk();
+		if (input.pressed(MODE_GAMEPLAY, KEY_F12) and link.control_on("F12","activities")) link.activities();
+		if (input.alt_down() and !input.ctrl_down() and !input.shift_down()
+			and input.pressed(MODE_GAMEPLAY,KEY_D,true)) link.ask_menu("developer");
+		/* B, asked about exactly once.
+		 *
+		 * `key_pressed()` is CONSUMING: NVGT clears the flag inside the call
+		 * (`src/input.cpp:179`), so the second question about one key in one
+		 * iteration always answers no. B had two handlers -- ctrl+B for the
+		 * builder, B alone for the place you are standing in -- and the
+		 * builder's check ran first, ate the press, and left B permanently
+		 * silent. Nothing about that is visible in the code: both lines look
+		 * like ordinary independent tests.
+		 *
+		 * So the press is read once into a local and the modifiers decide
+		 * which of the two it was.
+		 */
+		bool b_press = input.pressed(MODE_GAMEPLAY, KEY_B, true);
+		if (b_press and input.ctrl_down() and !input.shift_down() and !input.alt_down()) {
+			/* The builder. Asks the server what this map can contain and opens
+			 * on the answer; the server decides who is staff and answers
+			 * anyone else with silence rather than a message that would
+			 * confirm the builder exists.
+			 */
+			link.menu_fresh = false;
+			link.ask_menu("builder");
+			ask_for(WAITING_BUILDER);
+		} else if(b_press and !input.any_modifier()) {
+			if(link.riding)link.dismount();
+			else if(link.control_on("B"))link.mount();
+		}
+		// H asks the server: health heals quietly, so a local copy would lie.
+		if (input.pressed(MODE_GAMEPLAY, KEY_H) and link.control_on("H")) link.ask_health();
+		// W runs; its Shift variant asks status. Don't let one eat the other's press.
+		if (world_press(KEY_S,"S")) link.ask_thirst();
+		if (world_press(KEY_U,"U")) link.ask_hunger();
+		if(world_press(KEY_W,"W",true)) {
+			string action=desktop_w_action(input.ctrl_down(),input.shift_down(),input.alt_down());
+			if(action=="dirty")link.ask_dirty();
+			else if(action=="run"){running_toggle=!running_toggle;say(running_toggle?"Running.":"Walking.",SPEECH_RESPONSE);}
+		}
+		if(world_press(KEY_G,"G",true)) {
+			string action=desktop_g_action(input.ctrl_down(),input.shift_down(),input.alt_down());
+			if(action=="pickup")link.pick_up(link.active_hand);
+			else if(action=="gather")link.gather();
+		}
+		/* Hands. One tap puts away what is held, or describes an empty hand;
+		 * G picks up from the ground; T throws. The server owns what is
+		 * actually in each hand, so none of this guesses.
+		 */
+		if (input.pressed(MODE_GAMEPLAY, KEY_1)) hand_tap(0);
+		if (input.pressed(MODE_GAMEPLAY, KEY_2)) hand_tap(1);
+		if (input.pressed(MODE_GAMEPLAY, KEY_3)) say_hands();
+		if(!input.alt_down() and !input.ctrl_down() and world_press(KEY_Z,"Z",true))show_hand_actions(input.shift_down()?1:0);
+		/* T is the interaction key: it puts your two hands together.
+		 *
+		 * What that means follows from what you are holding, and the server
+		 * decides -- two things a recipe knows become the thing it makes, a
+		 * container and something else takes it in, a container and a free
+		 * hand says what is inside. Nothing is sent but the press.
+		 */
+		if (world_press(KEY_T,"T")) link.interact();
+		// P says who is close by, with which way and how far, as the reference
+		// does it. F1 answers a different question: how many are on the server.
+		if (input.pressed(MODE_GAMEPLAY, KEY_P, true)) {
+			if (input.alt_down() and !input.ctrl_down() and !input.shift_down() and link.control_on("Alt+P","pets") and link.control_on("","animals")) link.pets();
+			else if (!input.any_modifier() and link.control_on("P")) ask_who_is_nearby();
+		}
+		// R sits down, or stands up. Sitting is also how you get on a bike.
+		if (input.pressed(MODE_GAMEPLAY, KEY_R) and (link.sitting or link.control_on("R"))) link.sit();
+		if(input.shift_down() and !input.alt_down() and !input.ctrl_down() and world_press(KEY_R,"Shift+R",true))link.sweep_ahead();
+		if(world_press(KEY_L,"L"))link.where_am_i();
+		// Trading with whoever is beside you. Talking has no key of its own:
+		// enter means "the thing in front of me", and a person is one.
+		if (input.pressed(MODE_GAMEPLAY, KEY_X) and link.control_on("X","npcs")) ask_to_trade();
+		// J: open the work journal, including the nearby gathering option.
+		if (input.pressed(MODE_GAMEPLAY, KEY_J) and link.control_on("J","work")) link.work_journal();
+		// The time is asked for, not read from a copy: the copy was only ever
+		// set on joining, so C was wrong within the hour.
+		if (world_press(KEY_C,"C")) link.ask_time();
+
+		/* Following one thing. M offers the loose things around you, K the
+		 * places, and Y the people; N says where whatever you chose has got to,
+		 * and shift with N stops following. Three lists because "where did I
+		 * put the mug", "which way is the bedroom" and "where is Mara" are
+		 * different questions.
+		 */
+		if (input.pressed(MODE_GAMEPLAY, KEY_M) and link.control_on("M","tracking")) ask_to_track("items");
+		if (input.pressed(MODE_GAMEPLAY, KEY_K) and link.control_on("K","tracking")) ask_to_track("places");
+		if (input.pressed(MODE_GAMEPLAY, KEY_Y) and link.control_on("Y","tracking")) ask_to_track("npcs");
+		if (input.pressed(MODE_GAMEPLAY, KEY_N, true)) {
+			// Shift and N stops following, as the reference binds it.
+			if (input.shift_down() and !input.alt_down() and !input.ctrl_down()) link.track("stop");
+			else if (!input.ctrl_down() and !input.alt_down() and link.control_on("N","tracking")) link.track("query");
+		}
+
+		/* A press is a step; holding repeats it at walking cadence.
+		 *
+		 * The first press is immediate because last_step_request starts at
+		 * zero, which reads as "never" -- the same trick as the reference's
+		 * move_timer starting elapsed. After that a held key asks again a
+		 * couple of ticks *before* the cadence: the server keeps an early
+		 * intent and takes it on the tick it is due, so asking early means
+		 * there is always a step waiting and the walk is steady. Asking on
+		 * the exact cadence let clock jitter land one a tick late, which was
+		 * heard as steps, a pause, steps. The server's gate is what sets the
+		 * pace; a modified client gains nothing by asking faster.
+		 */
+		if (link.riding) { ride_controls(); }
+		else if(input.alt_down() and !input.ctrl_down() and input.held(MODE_GAMEPLAY,KEY_G))camera_controls();
+		else {
+		cam_open = false;
+		// A broken leg walks at half pace and cannot run; the server enforces
+		// the same, this just stops asking for steps it will refuse.
+		bool running = running_toggle and !link.leg_broken and !link.ribs_fractured and !link.carrying_patient;
+		/* The same sum the server does, from the same shared rule.
+		 *
+		 * Asking faster than the server will grant gains nothing -- it gates
+		 * the cadence itself -- but it does mean a held key spends most of its
+		 * intents being refused, and the two halves disagreeing about the pace
+		 * is exactly what shared/movement.nvgt exists to prevent.
+		 */
+		uint64 cadence = link.leg_broken ? WALK_STEP_TICKS * 2 : step_cadence_ticks(running);
+		if(link.carrying_patient)cadence=patient_carry_cadence(cadence);
+		cadence += carry_extra_ticks(link.hands_kg);
+		cadence=weather_step_cadence(cadence,link.weather_walk);
+		bool step_due = last_step_request == 0
+			or clock.tick_count - last_step_request + STEP_ASK_EARLY_TICKS >= cadence;
+
+		/* Page up and page down: the way from one floor to another.
+		 *
+		 * A staircase is a platform that is not flat, and this is how you walk
+		 * one. Plain keys only: the camera has these two while G is held and
+		 * the spire has them with shift, and both of those branches have
+		 * already been taken by the time this line runs.
+		 *
+		 * A press goes at once and a held key repeats on the walking cadence,
+		 * for the same reason an arrow does -- a climb is a step, and the
+		 * server paces it against the same clock.
+		 */
+		if (!input.shift_down()) {
+			bool climb_up = input.pressed(MODE_GAMEPLAY, KEY_PAGEUP) and link.control_on("PageUp","jump");
+			bool climb_down = !climb_up and input.pressed(MODE_GAMEPLAY, KEY_PAGEDOWN) and link.control_on("PageDown","jump");
+			bool climb_tapped = climb_up or climb_down;
+			if (!climb_tapped and step_due) {
+				climb_up = input.held(MODE_GAMEPLAY, KEY_PAGEUP) and link.control_on("PageUp","jump");
+				climb_down = !climb_up and input.held(MODE_GAMEPLAY, KEY_PAGEDOWN) and link.control_on("PageDown","jump");
+			}
+			if (climb_up or climb_down) {
+				link.climb(climb_up, climb_tapped);
+				last_step_request = clock.tick_count == 0 ? 1 : clock.tick_count;
+			}
+		}
+
+		/* A PRESS AND A HOLD ARE DIFFERENT INTENTS.
+		 *
+		 * key_pressed() is edge triggered and fires once per fresh keydown --
+		 * the OS repeat that a held key produces sets a separate flag NVGT does
+		 * not report here, so this really is "the player pressed it again".
+		 * Only this half can tell them apart, so this is where they are told
+		 * apart, and the answer travels with the intent.
+		 *
+		 * A press sends at once, but the server still caps repeated ground
+		 * movement. A held key follows the chosen gait.
+		 * The press is read first and, when there is one, the held branch is
+		 * skipped for that iteration -- a fresh keydown also reads as held, and
+		 * sending both would spend the tap on a hold.
+		 */
+		double fwd = 0.0, str = 0.0;
+		double tap_fwd = 0.0, tap_str = 0.0;
+		bool tapped = false;
+		if (!input.any_modifier() and !desktop_duck.ducking and is_window_active()) {
+			if (world_press(KEY_UP,"Up",true)) { tap_fwd = 1.0; tapped = true; }
+			else if (world_press(KEY_DOWN,"Down",true)) { tap_fwd = -1.0; tapped = true; }
+			if (world_press(KEY_LEFT,"Left",true)) { tap_str = -1.0; tapped = true; }
+			else if (world_press(KEY_RIGHT,"Right",true)) { tap_str = 1.0; tapped = true; }
+		}
+		if (world_hold(KEY_UP,"Up")) fwd = 1.0;
+		else if (world_hold(KEY_DOWN,"Down")) fwd = -1.0;
+		if (world_hold(KEY_LEFT,"Left")) str = -1.0;
+		else if (world_hold(KEY_RIGHT,"Right")) str = 1.0;
+		// Shift belongs to the spire: an arrow held with it is a look and must
+		// not also walk the body.
+		if(input.any_modifier() or desktop_duck.ducking or !is_window_active()){fwd=0.0;str=0.0;}
+
+		/* A TAP JOINS THE DIRECTION YOU ARE ALREADY GOING, IT DOES NOT REPLACE IT
+		 *
+		 * Holding up and then pressing right used to send a step of pure
+		 * right, because only the axis that was freshly pressed went into the
+		 * intent. What that felt like was a sideways lurch out of your line,
+		 * followed by carrying on the way you were already walking -- the
+		 * press appeared to do nothing except knock you off course once.
+		 *
+		 * The two arrows are different axes, not competing directions: up and
+		 * down are forward and back, left and right are strafe. Pressing one
+		 * while holding the other means both, so the tap carries both and it
+		 * goes exactly where the hold is about to take you. Adding a key now
+		 * changes your heading immediately and keeps it.
+		 */
+		if(link.active_balance!=0) { fwd=0.0;str=0.0;tapped=false; }
+		if (tapped) {
+			if (tap_fwd == 0.0) tap_fwd = fwd;
+			if (tap_str == 0.0) tap_str = str;
+			link.move(tap_fwd, tap_str, running, true);
+			last_step_request = clock.tick_count == 0 ? 1 : clock.tick_count;
+		} else if (fwd != 0.0 or str != 0.0) {
+			uint64 stride = stride_ticks(cadence, stride_heading(me.facing, fwd, str));
+			if (last_step_request == 0 or clock.tick_count - last_step_request + STEP_ASK_EARLY_TICKS >= stride) {
+				link.move(fwd, str, running, false);
+				last_step_request = clock.tick_count == 0 ? 1 : clock.tick_count;
+			}
+		}
+		if (fwd == 0.0 and str == 0.0) bumping = "";   // let go: the next bump is new
+		}
+
+		// Reviewing what has been said: the buffers own comma and period now.
+		buffer_keys();
+	}
+}

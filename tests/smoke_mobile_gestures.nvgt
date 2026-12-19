@@ -1,0 +1,52 @@
+#include "harness.nvgt"
+#include "../client/includes/mobile_gestures.nvgt"
+int failures=0;
+void check(const string&in name,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+name);if(!ok)failures++;}
+void tap(mobile_gesture_model@ m,uint64 at,double x=0.50,double y=0.55){m.down(1,x,y,at);m.up(1,x,y,at+40);}
+void main(){
+    mobile_gesture_model m;
+    m.context(TOUCH_MENU);tap(@m,100);check("single tap waits before repeating the focused item",m.take().empty());m.advance(500);check("single menu tap repeats",m.take()=="repeat");
+    tap(@m,600);tap(@m,780);m.advance(1250);check("double menu tap selects once without first repeating",m.take()=="select" and m.take().empty());
+    m.down(1,0.5,0.6,1300);m.down(2,0.6,0.6,1305);m.move(1,0.5,0.4);m.up(1,0.5,0.4,1400);m.up(2,0.6,0.4,1405);
+    check("two-finger menu swipe changes music rather than navigating",m.take()=="volume_up");
+    m.context(TOUCH_BAG);tap(@m,1500);tap(@m,1630);check("double tap closes inventory rather than choosing an item",m.take()=="back");
+    m.down(1,0.5,0.5,1800);m.up(1,0.28,0.5,1900);check("inventory swipe left uses the corresponding hand",m.take()=="left");
+    m.context(TOUCH_PICK);tap(@m,2000);tap(@m,2140);check("bag chooser double tap selects instead of going back",m.take()=="select");
+    m.context(TOUCH_WALK);tap(@m,2250,0.2,0.1);m.advance(2700);check("top-left announces the left hand",m.take()=="left_hand");
+    tap(@m,2700);tap(@m,2850);check("double center tap picks up without using twice",m.take()=="pickup" and m.take().empty());
+    m.down(1,0.6,0.6,3100);m.up(1,0.60,0.59,3800);check("holding and releasing opens actions exactly once",m.take()=="actions" and m.take().empty());
+    m.down(1,0.4,0.4,4000);m.down(2,0.6,0.4,4010);m.move(1,0.4,0.64);
+    check("two fingers moving down hold duck before the fingers lift",m.held=="duck" and m.take().empty());
+    m.up(2,0.6,0.65,4050);check("lifting either finger releases duck immediately",m.held.empty());
+    m.up(1,0.4,0.65,4100);check("remaining finger cannot trigger another duck or tap",m.held.empty() and m.take().empty());
+    m.down(3,0.4,0.5,4200);m.down(4,0.6,0.5,4210);m.move(3,0.4,0.31);m.up(3,0.4,0.3,4280);m.up(4,0.6,0.3,4320);
+    check("two-finger upward swipe uses the jump chord once",m.take()=="jump" and m.take().empty() and mobile_chord("jump")[0]==KEY_LCTRL);
+    m.down(5,0.3,0.4,4450);m.move(5,0.31,0.47);m.up(5,0.31,0.47,4510);m.advance(5000);
+    check("moving too far for a tap but not enough for a swipe does nothing",m.take().empty());
+    tap(@m,5200);m.context(TOUCH_FORM);m.advance(5600);check("a pending world tap never reaches the form that replaces it",m.take().empty());
+    m.context(TOUCH_RIDE);m.down(1,0.4,0.4,6000);m.move(1,0.4,0.69);
+    check("one-finger down holds the brake rather than walking",m.held=="brake");
+    m.clear();m.up(1,0.4,0.69,6150);check("cancel releases the brake and does not produce a tap",m.held.empty() and m.take().empty());
+    m.down(1,0.5,0.66,6400);m.up(1,0.5,0.38,6500);check("one upward swipe on a bike pedals",m.take()=="up");
+    m.down(1,0.6,0.5,6650);m.down(2,0.72,0.52,6660);m.move(1,0.38,0.5);check("two-finger side swipe steers while held",m.held=="steer_left");
+    m.up(1,0.38,0.5,6710);m.up(2,0.52,0.5,6750);check("steering ends as soon as either finger lifts",m.held.empty());
+    m.context(TOUCH_FORM);m.down(2,0.5,0.5,7000);m.up(2,0.5,0.3,7100);check("form swipe follows the actual prior-field binding",m.take()=="previous_field");
+    check("special chords retain their modifiers",mobile_chord("duck")[0]==KEY_LCTRL and mobile_chord("previous_field")[0]==KEY_LSHIFT);
+    show_window("Private touch input fixture");wait(30);
+    mobile_key_output bridge;
+    bridge.step(TOUCH_WALK,true,8000,1);
+    mobile_gesture.down(15,0.30,0.44,8010);mobile_gesture.down(16,0.68,0.44,8011);
+    mobile_gesture.move(15,0.3,0.67);bridge.step(TOUCH_WALK,true,8020,1);wait(10);
+    check("raw bridge presses real NVGT keys for the full duck chord",key_down(KEY_LCTRL) and key_down(KEY_DOWN));
+    mobile_gesture.up(16,0.68,0.67,8040);bridge.step(TOUCH_WALK,true,8040,1);wait(10);
+    check("raw bridge releases both synthetic keys after the first finger lifts",!key_down(KEY_LCTRL) and !key_down(KEY_DOWN));
+    bridge.step(TOUCH_MENU,true,8100,5);tap(@mobile_gesture,8110);
+    bridge.step(TOUCH_MENU,true,8600,6);wait(10);
+    check("a new menu scope with the same mode cannot consume a queued old tap",!key_down(KEY_SPACE));
+    bridge.send({KEY_LALT,KEY_P},TOUCH_WALK,7);bridge.step(TOUCH_WALK,true,8700,7);wait(10);
+    check("action menu chord reaches the next world scope",key_down(KEY_LALT) and key_down(KEY_P));
+    bridge.step(TOUCH_WALK,false,8720,7);wait(10);
+    check("losing focus clears held synthetic modifiers and keys",!key_down(KEY_LALT) and !key_down(KEY_P));
+    destroy_window();
+    tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
+}
