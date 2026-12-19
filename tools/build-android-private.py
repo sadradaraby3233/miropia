@@ -12,8 +12,8 @@ import subprocess
 import tempfile
 import zipfile
 
-APP_ID = "qa.miropia.nvgt.preview2"
-APP_NAME = "Miropia NVGT QA"
+APP_ID = "qa.miropia.nvgt.preview3"
+APP_NAME = "Miropia NVGT QA 3"
 RETENTION_ID = "qa.miropia.nvgt.retention"
 RETENTION_NAME = "Miropia NVGT Retention QA"
 RETENTION_MOTD = b"\nPrivate retention fixture: upgraded stock message.\n"
@@ -120,7 +120,7 @@ import os, sys, xml.etree.ElementTree as ET
 args=sys.argv[1:]
 if args and args[0]=='link':
     package=args.index('--rename-manifest-package')+1
-    if args[package] not in ('qa.miropia.nvgt.preview2','qa.miropia.nvgt.retention'):
+    if args[package] not in ('qa.miropia.nvgt.preview3','qa.miropia.nvgt.retention'):
         raise SystemExit('Refusing to patch a non-preview Android manifest')
     if len(args)>package+1 and args[package+1]=='': del args[package+1]
     manifest=args[args.index('--manifest')+1]

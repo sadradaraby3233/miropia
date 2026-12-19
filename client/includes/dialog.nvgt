@@ -87,10 +87,10 @@ string ask_text_checked(const string&in title,const string&in prompt,const strin
 	string prior=preset;
 	while (true) {
 		monitor_form(@f);
-		string current=f.get_text(box);hear_typing_edit(prior,current);prior=current;
+		string current=f.get_text(box);if(@form_touch==null)hear_typing_edit(prior,current);prior=current;
 		if (f.is_pressed(cancel) or key_pressed(KEY_ESCAPE)) break;
 		if (!f.is_pressed(ok)) continue;
-		hear_typing_enter();typed=current;
+		if(@form_touch==null)hear_typing_enter();typed=current;
 		accepted=true;
 		break;
 	}

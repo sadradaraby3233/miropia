@@ -83,6 +83,8 @@ class music_player {
 		string ignore;
 		if (missing.get(logical, ignore)) return false;
 		string path = @library == null ? "" : library.resolve(logical);
+		// The existing stock pack names its main-menu loop menuloop.ogg.
+		if (path.empty() and logical == "music/menu" and @library != null) path = library.resolve("music/menuloop");
 		if (path.empty() or !track.load(path)) {
 			missing.set(logical, "1");
 			return false;

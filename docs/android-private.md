@@ -4,7 +4,7 @@ This is a debug test build, not an update to the C# Android app. A successful
 Android QA workflow on public main keeps a downloadable Actions artifact.
 That is not a stable release. Do not
 install it over another app or use a real Miropia account. It uses application ID
-`qa.miropia.nvgt.preview2`, keeps a separate local world and does not import
+`qa.miropia.nvgt.preview3`, keeps a separate local world and does not import
 existing accounts, worlds, settings or signing keys. This repaired test app can
 be installed alongside the earlier QA app; uninstalling is not required. On
 a fresh installation it creates its local data key automatically and uses
@@ -74,12 +74,16 @@ key. Rebuilding a pair yields a new signer, not an update for an earlier pair.
 - Tap the middle to use, double-tap to pick up, two-finger tap for the bag, or
   hold and lift for Actions. Top left/right/center announces hands. Three
   fingers tap to go back. Inventory has its own navigation and hand gestures.
-- When an editable field has focus, the lower keyboard speaks keys as a
-  finger slides and only types on release over a key. Lift outside to cancel.
-  The bottom row has Symbols, Shift, Space, Backspace and Enter. Upper-form
-  swipes move between fields. Password fields do not read back the entered
-  text. The private touch keyboard covers English letters, digits and common
-  punctuation; native keyboard/language entry remains a separate device check.
+- The edit keyboard occupies the bottom half. Slide over a key to explore
+  and lift over a key to type it. Lift outside to cancel. Ordinary fields
+  speak accepted characters, and password fields say Star for each accepted
+  character without speaking its key preview. The bottom row has Symbols,
+  Shift, Space, At, Minus, Dot and Enter. Backspace is directly above Enter.
+- With an edit box focused, one-finger left/right in the upper half goes to
+  Home/End. Two fingers move by character and three by word. Move the fingers
+  together, then lift. One finger up/down in the upper half changes fields.
+  These are app gestures; if Android routes a gesture to TalkBack instead,
+  the app does not receive it. Verify gesture delivery on a TalkBack device.
 
 Before any distribution, verify real sound and speech, touch gestures and
 focus loss, offline create/sign in, saved world reopen, retention across an

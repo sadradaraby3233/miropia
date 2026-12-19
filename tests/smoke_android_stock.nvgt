@@ -1,6 +1,6 @@
 #include "harness.nvgt"
 #include "../client/includes/android_preview.nvgt"
-#include "../client/includes/sounds.nvgt"
+#include "../client/includes/music.nvgt"
 int failures=0;
 void check(const string&in name,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+name);if(!ok)failures++;}
 string row(const string&in name,const string&in text){return name+"|"+string_hash_sha256(text)+"|"+text.length()+"\n";}
@@ -27,6 +27,17 @@ void main(){
     check("the manifest sound resolves and opens for playback without enumerating the filesystem",
         files.resolve("ui/menuclick")==dst+"sounds/ui/menuclick.ogg" and click.load(files.resolve("ui/menuclick")));
     click.close();
+    sound_library package_audio;
+    string[] name_index={"music/menuloop.ogg","ui/keyboard/letter1.wav","ui/keyboard/letter2.wav","ui/keyboard/space.wav","ui/keyboard/enter.wav","ui/keyboard/backspace.wav"};
+    package_audio.scan_manifest("../client/sounds/",name_index);
+    mixers.init();music_player menu;menu.init(@package_audio);
+    check("the shipped menu loop loads through its logical name on the Android manifest audio path",
+        menu.play("music/menu",-12) and menu.current=="music/menu" and menu.track.active);
+    menu.stop();
+    check("the Cherry Red typing assets are decoded from indexed package paths",
+        package_audio.variant_count("ui/keyboard/letter")==2 and click.load(package_audio.resolve("ui/keyboard/letter")));
+    click.close();
+    check("the other typing cues are present in the package audio index",package_audio.has("ui/keyboard/backspace") and package_audio.has("ui/keyboard/space") and package_audio.has("ui/keyboard/enter"));
     file_put_contents(dst+"server/map/starting.map","custom player map");
     check("retry never overwrites a player's edited map",android_extract_stock(src,dst) and file_get_contents(dst+"server/map/starting.map")=="custom player map");
     string world_map=dst+"server/map/starting.map",backup=world_map+".builder-bak";

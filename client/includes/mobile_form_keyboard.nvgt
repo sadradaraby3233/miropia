@@ -3,9 +3,69 @@
 #include "form.nvgt"
 #include "mobile_gestures.nvgt"
 #include "input_modes.nvgt"
+#include "typing_sound.nvgt"
 audio_form@ mobile_form_previous;
 int mobile_focus_previous=-1;
 uint64 mobile_form_epoch;
+
+string mobile_edit_echo(const string&in text,bool masked){
+    if(text.empty())return "";
+    if(masked)return "Star";
+    if(text==" ")return "Space";
+    if(text==".")return "Dot";
+    if(text=="@")return "At";
+    if(text=="-")return "Minus";
+    if(text=="_")return "Underscore";
+    if(text=="\n")return "New line";
+    if(text.length()==1 and text.is_alphabetic() and text.is_upper())return "Capital "+text;
+    return text;
+}
+
+bool set_mobile_caret(audio_form@ screen,int focus,const string&in text,int at){
+    if(at<0 or at>int(text.length()))return false;
+    int line=1,column=1;
+    for(int i=0;i<at;i++){if(text[i]=="\n"){line++;column=1;}else column++;}
+    return screen.set_line(focus,line,column,false);
+}
+
+bool mobile_word_separator(const string&in text,int i){
+    return (audioform_word_separators+"@-\t\r").find(text.substr(i,1))>=0;
+}
+
+int mobile_caret_target(const string&in text,int at,const string&in action){
+    int end=int(text.length());
+    if(at<0 or at>end)return -1;
+    if(action=="edit_home")return 0;
+    if(action=="edit_end")return end;
+    if(action=="edit_left")return at==0?0:utf8prev(text,at);
+    if(action=="edit_right")return at==end?end:utf8next(text,at);
+    if(action=="edit_word_left"){
+        while(at>0 and mobile_word_separator(text,at-1))at--;
+        while(at>0 and !mobile_word_separator(text,at-1))at--;
+        return at;
+    }
+    if(action=="edit_word_right"){
+        while(at<end and !mobile_word_separator(text,at))at++;
+        while(at<end and mobile_word_separator(text,at))at++;
+        return at;
+    }
+    return -1;
+}
+
+string apply_mobile_caret(audio_form@ screen,int focus,const string&in action){
+    if(@screen==null or screen.get_control_type(focus)!=ct_input or !screen.is_enabled(focus) or screen.is_read_only(focus))return "";
+    const string text=screen.get_text_reference(focus);
+    int at=mobile_caret_target(text,screen.get_text_cursor(focus),action);
+    if(!set_mobile_caret(screen,focus,text,at))return "";
+    if(action=="edit_home")return "Home";
+    if(action=="edit_end")return "End";
+    if(at>=int(text.length()))return "End";
+    bool masked=!screen.get_password_mask(focus).empty();
+    if(masked)return "Star";
+    int end=utf8next(text,at);
+    if(action.starts_with("edit_word"))while(end<int(text.length()) and !mobile_word_separator(text,end))end=utf8next(text,end);
+    return mobile_edit_echo(text.substr(at,end-at),false);
+}
 
 bool apply_mobile_character(audio_form@ screen,int focus,const string&in typed) {
     if(@screen==null or typed.empty() or screen.get_control_type(focus)!=ct_input or screen.is_read_only(focus) or !screen.is_enabled(focus))return false;
@@ -16,17 +76,14 @@ bool apply_mobile_character(audio_form@ screen,int focus,const string&in typed) 
     screen.add_text(focus,typed,at);
     string after=screen.get_text_reference(focus);
     if(after.length()!=before.length()+typed.length())return false;
-    int line=1,column=1;
-    for(uint i=0;i<uint(at)+typed.length();i++){if(after[i]=="\n"){line++;column=1;}else column++;}
-    screen.select_text(focus);screen.set_line(focus,line,column,false);
-    return true;
+    return set_mobile_caret(screen,focus,after,at+int(typed.length()));
 }
 
 void mobile_form_prepare(audio_form@ screen) {
     int focus=@screen==null?-1:screen.get_current_focus();
     bool editable=focus>=0 and screen.get_control_type(focus)==ct_input and screen.is_enabled(focus) and !screen.is_read_only(focus);
     if(screen !is mobile_form_previous or focus!=mobile_focus_previous or mobile_form_epoch!=input.epoch){
-        mobile_keyboard.reset();@mobile_form_previous=screen;mobile_focus_previous=focus;mobile_form_epoch=input.epoch;
+        mobile_gesture.clear();mobile_keyboard.reset();@mobile_form_previous=screen;mobile_focus_previous=focus;mobile_form_epoch=input.epoch;
     }
     mobile_keyboard.enable(editable);
 }
@@ -35,15 +92,31 @@ void mobile_form_apply(audio_form@ screen) {
     if(screen !is mobile_form_previous or mobile_form_epoch!=input.epoch or !mobile_keyboard.enabled)return;
     int focus=screen.get_current_focus();
     if(focus!=mobile_focus_previous)return;
+    string action=mobile_keys.take_command();
+    if(action.starts_with("edit_")){
+        string caret=apply_mobile_caret(screen,focus,action);
+        if(!caret.empty())speak(caret,true);
+    }
     string preview=mobile_keyboard.take_announcement();
-    if(!preview.empty())say(preview,SPEECH_RESPONSE);
-    string key=mobile_keyboard.take_commit();if(key.empty())return;
+    string key=mobile_keyboard.take_commit();
+    bool masked=!screen.get_password_mask(focus).empty();
+    if(key.empty()){
+        // Exploration speaks only controls in a password field. Never send
+        // its literal characters to speech or to the review/history buffer.
+        if(preview.length()==1){if(!masked)speak(mobile_edit_echo(preview,false),true);}
+        else if(!preview.empty())speak(preview,true);
+        return;
+    }
     if(key=="enter" or key=="backspace") {
-        mobile_keys.send(mobile_chord(key=="enter"?"select":"backspace"),input.current==MODE_TEXT_ENTRY?TOUCH_TEXT:TOUCH_FORM,input.epoch);return;
+        if(key=="enter")hear_typing_enter();
+        else if(screen.get_text_cursor(focus)>0 and config.keyboard_sounds)audio.play_ui("ui/keyboard/backspace",-9);
+        mobile_keys.send(mobile_chord(key=="enter"?"select":"backspace"),TOUCH_EDIT,input.epoch);return;
     }
     if(key=="space")key=" ";
     if(!apply_mobile_character(screen,focus,key))return;
-    if(!screen.get_password_mask(focus).empty())say("Character entered.",SPEECH_RESPONSE);
+    hear_typing_edit("",key);
+    // Queue accepted characters instead of interrupting the previous echo.
+    speak(mobile_edit_echo(key,masked),false);
 }
 
 void mobile_form_release(){

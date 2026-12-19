@@ -121,6 +121,7 @@ bool await_session(const string&in what) {
  * stops polling drops the ENet peer. This is the one function both call.
  */
 touch_mode live_touch_mode(){
+	if(form_pumping and mobile_keyboard.enabled)return TOUCH_EDIT;
 	if(input.current==MODE_TEXT_ENTRY)return TOUCH_TEXT;
 	if(form_pumping or input.current==MODE_DIALOGUE)return TOUCH_FORM;
 	if(bag.busy)return bag.choosing?TOUCH_PICK:TOUCH_BAG;

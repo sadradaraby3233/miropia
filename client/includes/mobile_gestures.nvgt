@@ -2,11 +2,18 @@
  * apart from the raw callbacks so finger cancellation and mode changes can
  * be tested without a touchscreen. No gesture sends a server command itself. */
 #include "mobile_keyboard.nvgt"
-enum touch_mode { TOUCH_OFF, TOUCH_MENU, TOUCH_BAG, TOUCH_PICK, TOUCH_FORM, TOUCH_TEXT, TOUCH_WALK, TOUCH_RIDE }
+enum touch_mode { TOUCH_OFF, TOUCH_MENU, TOUCH_BAG, TOUCH_PICK, TOUCH_FORM, TOUCH_TEXT, TOUCH_EDIT, TOUCH_WALK, TOUCH_RIDE }
 const uint64 TOUCH_DOUBLE_MS=340, TOUCH_HOLD_MS=540;
 const double TOUCH_SWEEP=0.105, TOUCH_TAP_RADIUS=0.048;
 
 string mobile_swipe(touch_mode where,uint count,const string&in dir) {
+    if(where==TOUCH_EDIT) {
+        if(count<1 or count>3)return "";
+        if(dir=="left")return count==1?"edit_home":(count==2?"edit_left":"edit_word_left");
+        if(dir=="right")return count==1?"edit_end":(count==2?"edit_right":"edit_word_right");
+        if(count==1)return dir=="up"?"previous_field":"next_field";
+        return "";
+    }
     if(count==0 or count>2)return "";
     if(where==TOUCH_MENU) {
         if(count==2)return dir=="up"?"volume_up":(dir=="down"?"volume_down":"");
@@ -39,7 +46,7 @@ string mobile_tap(touch_mode where,uint count,uint taps,double x,double y) {
     if(count>=3)return "back";
     if(where==TOUCH_MENU or where==TOUCH_PICK)return count==1?(taps==2?"select":"repeat"):"";
     if(where==TOUCH_BAG)return count==1?(taps==2?"back":"repeat"):"";
-    if(where==TOUCH_FORM or where==TOUCH_TEXT)return count==1 and taps==2?"select":"";
+    if(where==TOUCH_FORM or where==TOUCH_TEXT or where==TOUCH_EDIT)return count==1 and taps==2?"select":"";
     if(where!=TOUCH_WALK and where!=TOUCH_RIDE)return "";
     if(count==2)return "inventory";
     if(count!=1)return "";
@@ -70,7 +77,7 @@ int[] mobile_chord(const string&in action){
 
 class mobile_finger {
     uint64 id;
-    double x,y;
+    double x,y,dx,dy;
     bool active;
 }
 
@@ -86,6 +93,7 @@ class mobile_gesture_model {
     private string[] actions;
     string held;
 
+    uint get_contact_count() const property {return remaining;}
     void clear(){fingers.resize(0);actions.resize(0);held="";remaining=0;pending_until=0;}
     void context(touch_mode next){if(mode!=next){clear();mode=next;}}
     private void queue(const string&in how){if(!how.empty() and actions.length()<8)actions.insert_last(how);}
@@ -108,7 +116,7 @@ class mobile_gesture_model {
         if(remaining==0)return;
         for(uint i=0;i<fingers.length();i++){
             mobile_finger@ f=fingers[i];if(!f.active or f.id!=id)continue;
-            double dx=x-f.x,dy=y-f.y;
+            double dx=x-f.x,dy=y-f.y;f.dx=dx;f.dy=dy;
             if(abs(dx)>TOUCH_TAP_RADIUS or abs(dy)>TOUCH_TAP_RADIUS)tap_blocked=true;
             double d=abs(dx)>abs(dy)?abs(dx):abs(dy);
             if(d>distance){distance=d;direction=abs(dx)>abs(dy)?(dx<0?"left":"right"):(dy<0?"up":"down");}
@@ -119,6 +127,24 @@ class mobile_gesture_model {
             return;
         }
     }
+    private string edit_swipe(){
+        // Classify only once all contacts have lifted. Require one coherent
+        // movement from every contact; a late/stray finger cannot change the
+        // swipe count into a different caret command.
+        if(max_fingers>3 or fingers.length()!=max_fingers)return "";
+        double x=0,y=0;
+        for(uint i=0;i<fingers.length();i++){x+=fingers[i].dx;y+=fingers[i].dy;}
+        x/=double(max_fingers);y/=double(max_fingers);
+        if(abs(x)>=TOUCH_SWEEP and abs(x)>1.35*abs(y)){
+            for(uint i=0;i<fingers.length();i++){
+                mobile_finger@ f=fingers[i];
+                if((x<0?-f.dx:f.dx)<TOUCH_SWEEP*0.55 or abs(f.dx)<1.15*abs(f.dy))return "";
+            }
+            return mobile_swipe(mode,max_fingers,x<0?"left":"right");
+        }
+        if(max_fingers==1 and abs(y)>=TOUCH_SWEEP and abs(y)>1.35*abs(x))return mobile_swipe(mode,1,y<0?"up":"down");
+        return "";
+    }
     void up(uint64 id,double x,double y,uint64 now){
         if(remaining==0)return;
         move(id,x,y);
@@ -127,6 +153,11 @@ class mobile_gesture_model {
             f.active=false;remaining--;held="";
             if(remaining>0)return;
             if(held_once){pending_until=0;return;}
+            if(mode==TOUCH_EDIT){
+                if(max_fingers==1 and start_y>=MOBILE_KEYBOARD_TOP){pending_until=0;return;}
+                if(distance>=TOUCH_SWEEP){pending_until=0;queue(edit_swipe());return;}
+                if(max_fingers>=2 and start_y>=MOBILE_KEYBOARD_TOP){pending_until=0;return;}
+            }
             if(distance>=TOUCH_SWEEP){pending_until=0;queue(mobile_swipe(mode,max_fingers,direction));return;}
             if(tap_blocked){pending_until=0;return;}
             if(now-started>=TOUCH_HOLD_MS and max_fingers==1 and (mode==TOUCH_WALK or mode==TOUCH_RIDE)){
@@ -176,7 +207,7 @@ class mobile_key_output {
         }
         if(!waiting.empty()){press(waiting);waiting.resize(0);release_at=now+35;return;}
         string action=mobile_gesture.take();if(action.empty())return;
-        if(action=="actions" or action=="left_hand" or action=="right_hand" or action=="hands") {command=action;return;}
+        if(action.starts_with("edit_") or action=="actions" or action=="left_hand" or action=="right_hand" or action=="hands") {command=action;return;}
         int[] chord=mobile_chord(action);
         if(!chord.empty()){press(chord);release_at=now+35;}
     }
@@ -184,17 +215,24 @@ class mobile_key_output {
 
 mobile_key_output mobile_keys;
 
-bool mobile_down_event(uint64 device,const touch_finger&inout finger){
-    if(mobile_keyboard.down(finger.id,finger.x,finger.y))mobile_gesture.clear();
-    else mobile_gesture.down(finger.id,finger.x,finger.y,ticks());
-    return true;
+void mobile_touch_down(uint64 id,double x,double y,uint64 now){
+    mobile_gesture.down(id,x,y,now);
+    if(mobile_keyboard.enabled){
+        mobile_keyboard.down(id,x,y);
+        if(mobile_gesture.contact_count>1)mobile_keyboard.cancel_touch();
+    }
 }
-bool mobile_up_event(uint64 device,const touch_finger&inout finger){
-    if(!mobile_keyboard.up(finger.id,finger.x,finger.y))mobile_gesture.up(finger.id,finger.x,finger.y,ticks());return true;
+void mobile_touch_up(uint64 id,double x,double y,uint64 now){
+    mobile_keyboard.up(id,x,y);
+    mobile_gesture.up(id,x,y,now);
 }
-bool mobile_move_event(uint64 device,const touch_finger&inout finger,float dx,float dy){
-    if(!mobile_keyboard.move(finger.id,finger.x,finger.y))mobile_gesture.move(finger.id,finger.x,finger.y);return true;
+void mobile_touch_move(uint64 id,double x,double y){
+    mobile_keyboard.move(id,x,y);
+    mobile_gesture.move(id,x,y);
 }
+bool mobile_down_event(uint64 device,const touch_finger&inout finger){mobile_touch_down(finger.id,finger.x,finger.y,ticks());return true;}
+bool mobile_up_event(uint64 device,const touch_finger&inout finger){mobile_touch_up(finger.id,finger.x,finger.y,ticks());return true;}
+bool mobile_move_event(uint64 device,const touch_finger&inout finger,float dx,float dy){mobile_touch_move(finger.id,finger.x,finger.y);return true;}
 bool mobile_cancel_event(uint64 device,const touch_finger&inout finger){mobile_gesture.clear();mobile_keyboard.reset();return true;}
 
 void install_mobile_gestures(){

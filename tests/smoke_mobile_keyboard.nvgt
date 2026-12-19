@@ -4,19 +4,21 @@ int failures=0;
 void check(const string&in name,bool ok){tlog((ok?"  PASS  ":"  FAIL  ")+name);if(!ok)failures++;}
 void main(){
     mobile_keyboard_model keys;keys.enable(true);
-    check("the lower keyboard has digits and a stable alphabet layout",mobile_key_at(0.02,0.40)=="1" and mobile_key_at(0.02,0.51)=="q" and mobile_key_at(0.02,0.65)=="a");
-    check("there is no key above the form keyboard or outside the screen",mobile_key_at(0.5,0.30).empty() and mobile_key_at(-0.1,0.6).empty());
-    keys.down(1,0.02,0.51);check("touch-down speaks a key but does not type",keys.take_announcement()=="q" and keys.take_commit().empty());
-    keys.move(1,0.12,0.51);check("sliding previews the new key without pressing the old one",keys.take_announcement()=="w" and keys.take_commit().empty());
-    keys.up(1,0.12,0.51);check("lifting over a key types only the release key",keys.take_commit()=="w" and keys.take_commit().empty());
-    keys.down(1,0.04,0.51);keys.up(1,0.4,0.28);check("lifting above the keyboard cancels rather than typing",keys.take_commit().empty());
-    keys.down(1,0.14,0.97);keys.up(1,0.14,0.97);keys.down(2,0.02,0.51);keys.up(2,0.02,0.51);
+    check("the lower keyboard has digits and a stable alphabet layout",mobile_key_at(0.02,0.55)=="1" and mobile_key_at(0.02,0.65)=="q" and mobile_key_at(0.02,0.75)=="a");
+    check("there is no key above the form keyboard or outside the screen",mobile_key_at(0.5,0.499).empty() and mobile_key_at(-0.1,0.6).empty());
+    check("the dot is immediately left of Enter in both layouts",mobile_key_at(0.85,0.95)=="." and mobile_key_at(0.85,0.95,true)=="." and mobile_key_at(0.95,0.95)=="enter");
+    check("Backspace is directly above Enter and At and Minus stay on the bottom row",mobile_key_at(0.95,0.85)=="backspace" and mobile_key_at(0.95,0.85,true)=="backspace" and mobile_key_at(0.65,0.95)=="@" and mobile_key_at(0.75,0.95)=="-");
+    keys.down(1,0.02,0.65);check("touch-down speaks a key but does not type",keys.take_announcement()=="q" and keys.take_commit().empty());
+    keys.move(1,0.12,0.65);check("sliding previews the new key without pressing the old one",keys.take_announcement()=="w" and keys.take_commit().empty());
+    keys.up(1,0.12,0.65);check("lifting over a key types only the release key",keys.take_commit()=="w" and keys.take_commit().empty());
+    keys.down(1,0.04,0.65);keys.up(1,0.4,0.28);check("lifting above the keyboard cancels rather than typing",keys.take_commit().empty());
+    keys.down(1,0.14,0.97);keys.up(1,0.14,0.97);keys.down(2,0.02,0.65);keys.up(2,0.02,0.65);
     check("Shift applies to one typed letter",keys.take_commit()=="Q" and !keys.upper);
-    keys.down(1,0.02,0.98);keys.up(1,0.02,0.98);keys.down(2,0.02,0.51);keys.up(2,0.02,0.51);
+    keys.down(1,0.02,0.98);keys.up(1,0.02,0.98);keys.down(2,0.02,0.65);keys.up(2,0.02,0.65);
     check("symbol page makes password punctuation available",keys.take_commit()=="!" and keys.symbols);
-    keys.down(1,0.02,0.51);keys.down(2,0.52,0.51);keys.up(2,0.52,0.51);keys.up(1,0.02,0.51);
+    keys.down(1,0.02,0.65);keys.down(2,0.52,0.65);keys.up(2,0.52,0.65);keys.up(1,0.02,0.65);
     check("overlapping touches do not type from either finger",keys.take_commit().empty());
-    keys.down(1,0.02,0.51);keys.reset();keys.up(1,0.02,0.51);
+    keys.down(1,0.02,0.65);keys.reset();keys.up(1,0.02,0.65);
     check("mode change or focus loss cancels a pending key",keys.take_commit().empty());
 
     audio_form f;f.create_window("Private keyboard fixture",false,true);
@@ -26,6 +28,13 @@ void main(){
     check("the caret advances to insert the next character",apply_mobile_character(f,field,"c") and f.get_text(field)=="abcd");
     check("the underlying form's max length still wins",!apply_mobile_character(f,field,"e") and f.get_text(field)=="abcd");
     f.focus(masked);check("a masked form stays masked and accepts one fixture character",apply_mobile_character(f,masked,"7") and f.get_password_mask(masked)=="*" and f.get_text(masked)=="7");
+    check("typing echo names email punctuation and never exposes a password character",mobile_edit_echo(".",false)=="Dot" and mobile_edit_echo("@",false)=="At" and mobile_edit_echo("7",true)=="Star" and mobile_edit_echo("x",true)=="Star");
+    int sentence=f.create_input_box("Sentence","one two three","",30);f.focus(sentence);
+    check("edit gestures move to field ends without reading the field",apply_mobile_caret(f,sentence,"edit_home")=="Home" and f.get_text_cursor(sentence)==0 and apply_mobile_caret(f,sentence,"edit_end")=="End" and f.get_text_cursor(sentence)==13);
+    check("character motion speaks the next character",apply_mobile_caret(f,sentence,"edit_left")=="e" and f.get_text_cursor(sentence)==12);
+    check("word motion visits the prior and next words",apply_mobile_caret(f,sentence,"edit_word_left")=="three" and f.get_text_cursor(sentence)==8 and apply_mobile_caret(f,sentence,"edit_word_left")=="two" and f.get_text_cursor(sentence)==4 and apply_mobile_caret(f,sentence,"edit_word_right")=="three");
+    f.focus(masked);check("caret in a password field speaks only Star",apply_mobile_caret(f,masked,"edit_left")=="Star" and f.get_text_cursor(masked)==0);
+    check("character movement respects UTF-8 boundaries",mobile_caret_target("aéz",1,"edit_right")==3 and mobile_caret_target("aéz",3,"edit_left")==1);
     f.reset();
     tlog(failures==0?"ALL PASS":"FAILURES "+failures);tlog_close();
 }
