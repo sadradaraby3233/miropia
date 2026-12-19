@@ -198,8 +198,9 @@ bool mobile_move_event(uint64 device,const touch_finger&inout finger,float dx,fl
 bool mobile_cancel_event(uint64 device,const touch_finger&inout finger){mobile_gesture.clear();mobile_keyboard.reset();return true;}
 
 void install_mobile_gestures(){
-    if(PLATFORM.lower().find("android")<0)return;
+#if android
     sdl_set_hint("SDL_TOUCH_MOUSE_EVENTS","0");sdl_set_hint("SDL_MOUSE_TOUCH_EVENTS","0");
     on_touch_finger_down+=mobile_down_event;on_touch_finger_up+=mobile_up_event;
     on_touch_finger_move+=mobile_move_event;on_touch_finger_cancel+=mobile_cancel_event;
+#endif
 }

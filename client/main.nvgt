@@ -17,7 +17,7 @@ void boot() {
 	show_window("openworld");
 	install_mobile_gestures();
 	if(!prepare_android_preview(SETTINGS_COMPANY,SETTINGS_PRODUCT)) {
-		alert("Openworld NVGT Private QA","Could not open the private Android world. Existing data was not replaced.");
+		alert("Miropia NVGT QA","Could not prepare this Android test world. Existing saves have been kept.");
 		exit(1);return;
 	}
 	if(!android_path_root.empty()){
@@ -33,7 +33,8 @@ void boot() {
 	mixers.init();
 	config.apply();
 	mixers.apply(@config);
-	sfx.scan(android_path_root+SOUNDS_ROOT);
+	if(android_path_root.empty())sfx.scan(SOUNDS_ROOT);
+	else sfx.scan_manifest(android_path_root+SOUNDS_ROOT,android_sound_paths);
 	if (sfx.size == 0) {
 		// A silent game is unplayable and the cause is not obvious from
 		// inside it, so say so rather than starting.

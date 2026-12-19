@@ -4,8 +4,11 @@ This is a debug test build, not an update to the C# Android app. A successful
 Android QA workflow on public main keeps a downloadable Actions artifact.
 That is not a stable release. Do not
 install it over another app or use a real Miropia account. It uses application ID
-`qa.miropia.nvgt.preview`, keeps a separate local world and does not import
-existing accounts, worlds, settings or signing keys. The preview asks Android
+`qa.miropia.nvgt.preview2`, keeps a separate local world and does not import
+existing accounts, worlds, settings or signing keys. This repaired test app can
+be installed alongside the earlier QA app; uninstalling is not required. On
+a fresh installation it creates its local data key automatically and uses
+default settings until you change them. The preview asks Android
 not to back up its app data. Do not use it to store real accounts; that setting
 is not Keystore and does not prove retention or transfer behavior on a device. Creating a new debug APK
 with the local builder gives it a new temporary signing key. Do not use it as an

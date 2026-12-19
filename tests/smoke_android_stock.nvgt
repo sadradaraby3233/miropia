@@ -19,6 +19,14 @@ void main(){
     file_put_contents(src+"server/map/starting.map",map);
     check("first launch extracts stock world and the original audio",android_extract_stock(src,dst) and file_get_contents(dst+"server/map/starting.map")==map and file_get_contents(dst+"sounds/ui/menuclick.ogg")==cue_bytes);
     sound_library files;files.scan(dst+"sounds/");check("normal audio library can enumerate extracted assets",files.has("ui/menuclick"));
+    string[] packaged;
+    check("fresh Android bootstrap creates its local key and indexes packaged sounds",prepare_android_files(src,dst,dst+"settings.ini",packaged)
+        and file_get_contents(dst+"datakey.txt").length()==64 and packaged.find("ui/menuclick.ogg")>=0);
+    files.scan_manifest(dst+"sounds/",packaged);
+    sound click;
+    check("the manifest sound resolves and opens for playback without enumerating the filesystem",
+        files.resolve("ui/menuclick")==dst+"sounds/ui/menuclick.ogg" and click.load(files.resolve("ui/menuclick")));
+    click.close();
     file_put_contents(dst+"server/map/starting.map","custom player map");
     check("retry never overwrites a player's edited map",android_extract_stock(src,dst) and file_get_contents(dst+"server/map/starting.map")=="custom player map");
     string world_map=dst+"server/map/starting.map",backup=world_map+".builder-bak";

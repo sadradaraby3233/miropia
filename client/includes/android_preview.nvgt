@@ -9,11 +9,11 @@ class android_stock_file {
 }
 
 string android_path_root;
+string[] android_sound_paths;
 
-string stock_read(const string&in path){
-    file f;if(!f.open(path,"rb"))return "";
-    string body=f.read();f.close();return body;
-}
+// NVGT's documented Android asset reader uses SDL's APK-backed I/O. The
+// ordinary file object is for filesystem files, not packaged assets.
+string stock_read(const string&in path){return file_get_contents(path);}
 
 bool android_stock_name(const string&in name) {
     if(name.empty() or name.length()>256 or name.find("\\")>=0 or name.find(":")>=0)return false;
@@ -166,25 +166,39 @@ bool android_preview_key(const string&in root,const string&in settings_path=""){
         return true;
     }
     if(android_existing_records(root,settings_path))return false;
-    file entropy;if(!entropy.open("/dev/urandom","rb"))return false;
-    string raw=entropy.read(32);entropy.close();if(raw.length()!=32)return false;
-    string candidate=string_hash_sha256(raw);
-    string stage=target+".qa-stage";
-    file f;if(!f.open(stage,"wb"))return false;
-    uint size=f.write(candidate);f.close();
-    if(size!=64 or stock_read(stage)!=candidate or !file_move(stage,target)){file_delete(stage);return false;}
-    return true;
+    string raw=random_bytes(32);
+    if(raw.length()!=32)return false;
+    return android_write_stock(target,string_hash_sha256(raw));
+}
+
+bool prepare_android_files(const string&in assets,const string&in root,const string&in settings,
+                           string[]&out sounds){
+    sounds.resize(0);
+    if(!android_extract_stock(assets,root))return false;
+    string players=root+"server/players";
+    if(!directory_exists(players) and !directory_create(players))return false;
+    if(!android_preview_key(root,settings))return false;
+    android_stock_file@[] files;
+    if(!android_stock_manifest(stock_read(assets+"manifest.txt"),files))return false;
+    for(uint i=0;i<files.length();i++){
+        string name=files[i].name;
+        if(name.starts_with("sounds/") and file_exists(root+name))sounds.insert_last(name.substr(7));
+    }
+    return sounds.find("ui/menuclick.ogg")>=0;
 }
 
 bool prepare_android_preview(const string&in company,const string&in product){
-    if(PLATFORM.lower().find("android")<0)return true;
+#if android
+    // The compiler's target is authoritative. A runtime platform string can
+    // describe the host OS and must not skip Android startup or touch input.
     string root=get_preferences_path("Miropia","NVGT-Android-Private-QA");
-    if(root.empty())return false;if(!root.ends_with("/"))root+="/";
-    if(!android_extract_stock("qa-stock/",root))return false;
-    string players=root+"server/players";
-    if(!directory_exists(players) and !directory_create(players))return false;
+    if(root.empty())return false;
+    if(!root.ends_with("/"))root+="/";
     string prefs=get_preferences_path(company,product);
-    if(prefs.empty() or !android_preview_key(root,prefs+(prefs.ends_with("/")?"":"/")+"settings.ini"))return false;
+    if(prefs.empty())return false;
+    string settings=prefs+(prefs.ends_with("/")?"":"/")+"settings.ini";
+    if(!prepare_android_files("qa-stock/",root,settings,android_sound_paths))return false;
     android_path_root=root;
+#endif
     return true;
 }

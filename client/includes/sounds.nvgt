@@ -51,6 +51,19 @@ class sound_library {
 		scan_directory("");
 	}
 
+	// Packaged Android sounds are known from the stock manifest. Do not
+	// depend on directory globbing to discover a signed package's contents.
+	void scan_manifest(const string&in sounds_root,const string[]&in paths) {
+		root=sounds_root;
+		if(!root.ends_with("/"))root+="/";
+		sets.delete_all();problems.resize(0);
+		for(uint i=0;i<paths.length();i++){
+			int slash=paths[i].find_last("/");
+			if(slash<0)add_file("",paths[i]);
+			else add_file(paths[i].substr(0,slash+1),paths[i].substr(slash+1));
+		}
+	}
+
 	private void scan_directory(const string&in relative) {
 		string[]@ files = find_files(root + relative + "*");
 		if (@files != null) {
